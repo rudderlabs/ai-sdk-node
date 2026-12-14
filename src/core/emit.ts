@@ -77,7 +77,7 @@ const propertiesBytes = (p: unknown): number => {
  * `properties` within {@link MAX_PROPERTIES_BYTES}, so an oversized event keeps its metrics rather
  * than being dropped whole: a call's `input_messages` shrink first (oldest after the system prompt,
  * then the longest strings), then captured text goes (`output_text`, `output_tool_calls`,
- * `response_text`, `prompt_text`, `action_details.feedback_text`), then `tool_breakdown` and `usage_breakdown` entries from the end.
+ * `response_text`, `prompt_text`, an elicitation's `requested_fields`, `action_details.feedback_text`), then `tool_breakdown` and `usage_breakdown` entries from the end.
  */
 export function fitProperties(
   event: string,
@@ -123,7 +123,14 @@ export function fitProperties(
     }
     if (fits()) return trimmed();
   }
-  for (const key of ['output_text', 'output_tool_calls', 'response_text', 'prompt_text']) {
+  for (const key of [
+    'output_text',
+    'output_tool_calls',
+    'response_text',
+    'prompt_text',
+    // Only the SDK's own requested_fields: an app's custom property of that name stays.
+    ...(event === 'mcp_elicitation_completed' ? ['requested_fields'] : []),
+  ]) {
     if (!(key in p)) continue;
     Reflect.deleteProperty(p, key);
     if (fits()) return trimmed();

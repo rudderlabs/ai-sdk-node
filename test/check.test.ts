@@ -7,8 +7,9 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 import { aiInteraction, startInteraction, configure, flush, trackAction } from '../src/index.ts';
+import { load } from '../src/check/capture.ts';
 import { run, USAGE } from '../src/check/index.ts';
-import { parseJson, type Json } from '../src/check/json.ts';
+import { obj, parseJson, type Json } from '../src/check/json.ts';
 import { byCodePoint, dumps, repr, reprTuple } from '../src/check/python.ts';
 import { bundled, CLIENT_FILE, loadSchema, Schemas, SPEC_FILE } from '../src/check/schema.ts';
 import { Recorder } from '../src/testing/index.ts';
@@ -77,6 +78,8 @@ describe('command line', () => {
         '{"type": "strin"}',
         '{"required": "a"}',
         '{"minLength": -1}',
+        '{"minItems": -1}',
+        '{"maxItems": 1.5}',
         '{"anyOf": []}',
         '{"uniqueItems": 1}',
       ]) {
@@ -455,7 +458,7 @@ describe('schema validation', () => {
   const errors = (defs: string, value: string) =>
     new Schemas(doc(defs), client).errors(doc(defs), 'e', parseJson(value));
 
-  it.each(['format', 'minItems', 'propertyNames', 'unevaluatedProperties'])(
+  it.each(['format', 'propertyNames', 'unevaluatedProperties'])(
     'refuses a schema with an unsupported keyword: %s',
     (keyword) => {
       expect(
@@ -481,11 +484,11 @@ describe('schema validation', () => {
         "c": {"oneOf": [{"type": "integer"}, {"type": "number"}]},
         "d": {"maxLength": 1},
         "f": {"maximum": 1},
-        "g": {"items": false},
+        "g": {"items": false, "minItems": 2},
         "h": false,
         "i": {"if": {"type": "string"}, "then": {"pattern": "^x"}, "else": {"minimum": 0}},
         "j": {"$ref": "https://example.com/client#/$defs/c"},
-        "k": {"uniqueItems": true},
+        "k": {"uniqueItems": true, "maxItems": 1},
         "l": {"anyOf": [{"type": "string"}]},
         "m": {"not": {"type": "string"}},
         "n": {"enum": [1, true]},
@@ -506,8 +509,10 @@ describe('schema validation', () => {
       'properties.d: longer than 1',
       'properties.f: greater than 1',
       'properties.g: fails items',
+      'properties.g: fails minItems',
       "properties.i: does not match '^x'",
       'properties.j: not of type integer',
+      'properties.k: fails maxItems',
       'properties.k: items not unique',
       'properties.l: matches none of anyOf',
       'properties.m: matches a schema it must not',
@@ -523,6 +528,35 @@ describe('schema validation', () => {
         parseJson('{"a": "", "z": 1, "i": -1, "n": true, "c": 1.5}'),
       ),
     ).toEqual(['properties.i: less than 0', "properties: unexpected 'z'"]);
+  });
+
+  it.each([
+    ['[]', ['properties: fails minItems']],
+    ['[1]', []],
+    ['[1, 2]', []],
+    ['[1, 2, 3]', ['properties: fails maxItems']],
+    ['"abc"', []],
+  ])('checks array length bounds for %s', (value, expected) => {
+    expect(errors('{"e": {"minItems": 1, "maxItems": 2}}', value)).toEqual(expected);
+  });
+
+  it.each([
+    [0, ['properties.requested_fields: fails minItems']],
+    [1, []],
+    [101, ['properties.requested_fields: fails maxItems']],
+  ])('validates mcp_elicitation_completed with %i requested fields', (count, expected) => {
+    const spec = loadSchema(bundled(SPEC_FILE));
+    const schemas = new Schemas(spec, loadSchema(bundled(CLIENT_FILE)));
+    const name = 'mcp_elicitation_completed';
+    const event = load(capture('mcp_requested_fields')).find(
+      (message) => message.get('event') === name,
+    )!;
+    const properties = obj(event.get('properties'));
+    properties.set(
+      'requested_fields',
+      Array.from({ length: count }, (_, index) => `field${index}`),
+    );
+    expect(schemas.errors(spec, name, properties)).toEqual(expected);
   });
 
   it('reads the bundled schemas', () => {

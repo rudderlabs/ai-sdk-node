@@ -357,6 +357,12 @@ export function check(
         leaked.push('feedback_text');
       if (capture.intentSummary === false && props.has('intent_summary'))
         leaked.push('intent_summary');
+      if (
+        !capture.fallback &&
+        name === 'mcp_elicitation_completed' &&
+        props.has('requested_fields')
+      )
+        leaked.push('requested_fields');
       if (leaked.length) {
         problems.push(`${where}: content sent with capture off: ${list(sorted(leaked))}`);
       }

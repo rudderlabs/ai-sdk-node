@@ -44,7 +44,7 @@ aiInteraction(
 
 | Key                | Sends                                                                                                     |
 | ------------------ | --------------------------------------------------------------------------------------------------------- |
-| `default`          | Every key not set at this level (not `intentSummary` or `spans.http`).                                    |
+| `default`          | Every key not set at this level (not `intentSummary` or `spans.http`), and MCP `requested_fields`.        |
 | `answerText`       | `prompt_text` and `response_text`.                                                                        |
 | `llmCalls`         | `input_messages`, `input_truncated`, `output_text` and `output_tool_calls` (with `emitLlmCalls`).         |
 | `spans`            | Span content: a boolean for all kinds but `http`, or `{ default, messages, toolCalls, http }`, see below. |

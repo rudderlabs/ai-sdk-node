@@ -186,6 +186,37 @@ export function registeredNames(keys: readonly string[], schema: unknown): strin
   return [...new Set(cleaned)].slice(0, MAX_LIST_ITEMS);
 }
 
+/**
+ * `requested_fields` of an `elicitation/create` request (spec/fixtures/mcp-requested-fields-v0.1.json): the
+ * top-level property names of its `requestedSchema` in code point order, each cut to
+ * {@link MAX_LABEL_LENGTH} code points, deduplicated, at most {@link MAX_LIST_ITEMS}. The server
+ * builds this schema at call time, so a name the built-in rules would mask, whole or cut, is left out.
+ */
+export function requestedFields(request: unknown): string[] | undefined {
+  try {
+    const params: unknown = isObject(request) ? request.params : undefined;
+    if (!isObject(params) || params.mode === 'url') return undefined;
+    const props: unknown = isObject(params.requestedSchema)
+      ? params.requestedSchema.properties
+      : undefined;
+    if (!isObject(props)) return undefined;
+    const out: string[] = [];
+    // A name over the masking cap is dropped unscanned, before sorting compares it.
+    for (const name of Object.keys(props)
+      .filter((name) => !overMaskCap(name))
+      .sort(byCodePoint)) {
+      if (out.length === MAX_LIST_ITEMS) break;
+      if (maskText(name) !== name) continue;
+      const cut = cap(name, MAX_LABEL_LENGTH);
+      if (hasSensitive(cut) || cut === out.at(-1)) continue;
+      out.push(cut);
+    }
+    return out.length ? out : undefined;
+  } catch {
+    return undefined; // a throwing getter or proxy in the app's schema costs the names, not the event
+  }
+}
+
 /** Names for a list property: at most {@link MAX_LIST_ITEMS}, each capped at {@link MAX_LABEL_LENGTH}. */
 export const names = (keys: readonly string[]): string[] =>
   keys.slice(0, MAX_LIST_ITEMS).map((k) => cap(k, MAX_LABEL_LENGTH));

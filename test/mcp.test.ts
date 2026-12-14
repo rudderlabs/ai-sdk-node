@@ -1117,6 +1117,184 @@ describe('wrapMcpServer: elicitation (2025-06-18)', () => {
     },
   );
 
+  it('sends requested_fields only with content capture on', async () => {
+    for (const [captureContent, expected] of [
+      [true, ['ok']],
+      [undefined, undefined],
+      [{ callReason: true }, undefined],
+    ] as const) {
+      const server = confirmingServer();
+      const analytics = wrap(server, { captureContent });
+      const client = await connect(server, { capabilities: { elicitation: { form: {} } } });
+      client.setRequestHandler(ElicitRequestSchema, () => ({ action: 'decline' }));
+      await client.callTool({ name: 'create_audience', arguments: {} });
+      expect(props(analytics, 'mcp_elicitation_completed').requested_fields).toEqual(expected);
+      expect(JSON.stringify(analytics.events)).not.toContain('secret-question');
+    }
+  });
+
+  it('follows configure() capture until the answer', async () => {
+    onTestFinished(() => configure({ captureContent: false }));
+    for (const turnOff of [false, true]) {
+      const server = confirmingServer();
+      const analytics = wrap(server);
+      configure({ captureContent: true }); // after wrap: its setup resets configure()
+      const client = await connect(server, { capabilities: { elicitation: { form: {} } } });
+      client.setRequestHandler(ElicitRequestSchema, () => {
+        if (turnOff) configure({ captureContent: false });
+        return { action: 'decline' };
+      });
+      await client.callTool({ name: 'create_audience', arguments: {} });
+      expect(props(analytics, 'mcp_elicitation_completed').requested_fields).toEqual(
+        turnOff ? undefined : ['ok'],
+      );
+    }
+  });
+
+  it('omits requested_fields when capture is off at the answer while identify is pending', async () => {
+    onTestFinished(() => configure({ captureContent: false }));
+    const identity = Promise.withResolvers<{ userId: string }>();
+    const server = confirmingServer();
+    const analytics = wrap(server, { identify: () => identity.promise });
+    const client = await connect(server, { capabilities: { elicitation: { form: {} } } });
+    configure({ captureContent: true });
+    client.setRequestHandler(ElicitRequestSchema, () => {
+      configure({ captureContent: false });
+      return { action: 'decline' };
+    });
+    await client.callTool({ name: 'create_audience', arguments: {} });
+    configure({ captureContent: true });
+    identity.resolve({ userId: 'user' });
+    await vi.waitFor(() => expect(analytics.named('mcp_elicitation_completed')).toHaveLength(1));
+    const event = props(analytics, 'mcp_elicitation_completed');
+    expect(event.elicitation_action).toBe('decline');
+    expect(event).not.toHaveProperty('requested_fields');
+  });
+
+  it('records the elicitation without names when reading its schema throws', async () => {
+    const server = new McpServer({ name: 'elicit-mcp', version: '1.0.0' });
+    server.registerTool('ask', { inputSchema: {} }, async () => {
+      const requestedSchema = {
+        type: 'object',
+        get properties(): never {
+          throw new Error('app getter');
+        },
+      };
+      await server.server
+        .elicitInput({ message: 'q', requestedSchema } as never)
+        .catch(() => undefined);
+      return { content: [] };
+    });
+    const analytics = wrap(server, { captureContent: true });
+    await (await connect(server)).callTool({ name: 'ask', arguments: {} }); // the client cannot elicit
+    const p = props(analytics, 'mcp_elicitation_completed');
+    expect(p).toMatchObject({ error_type: 'invalid_request' });
+    expect(p).not.toHaveProperty('requested_fields');
+  });
+
+  it('sends requested_fields on a client error reply, and none when no name is left', async () => {
+    for (const [properties, expected] of [
+      [{ ok: { type: 'boolean' } }, ['ok']],
+      [{ 'ann@example.com': { type: 'boolean' } }, undefined],
+      [{}, undefined],
+    ] as const) {
+      const server = new McpServer({ name: 'elicit-mcp', version: '1.0.0' });
+      server.registerTool('ask', { inputSchema: {} }, async () => {
+        const requestedSchema = { type: 'object', properties };
+        await server.server
+          .elicitInput({ message: 'q', requestedSchema } as never)
+          .catch(() => undefined);
+        return { content: [] };
+      });
+      const analytics = wrap(server, { captureContent: true });
+      const client = await connect(server, { capabilities: { elicitation: { form: {} } } });
+      client.setRequestHandler(ElicitRequestSchema, () => {
+        throw new McpError(ErrorCode.InternalError, 'ui crashed');
+      });
+      await client.callTool({ name: 'ask', arguments: {} });
+      const p = props(analytics, 'mcp_elicitation_completed');
+      expect(p).toMatchObject({ error_type: 'invalid_request' });
+      if (expected) expect(p.requested_fields).toEqual(expected);
+      else expect(p).not.toHaveProperty('requested_fields');
+    }
+  });
+
+  it('sends requested_fields only when the transport accepted the question before the server gave up', async () => {
+    const server = confirmingServer();
+    const analytics = wrap(server, { captureContent: true });
+    await (await connect(server)).callTool({ name: 'create_audience', arguments: {} });
+    expect(props(analytics, 'mcp_elicitation_completed')).toMatchObject({
+      error_type: 'invalid_request',
+    });
+    expect(props(analytics, 'mcp_elicitation_completed')).not.toHaveProperty('requested_fields');
+    const slow = new McpServer({ name: 'elicit-mcp', version: '1.0.0' });
+    slow.registerTool('ask', { inputSchema: {} }, async () => {
+      await slow.server
+        .elicitInput(
+          {
+            message: 'q',
+            requestedSchema: { type: 'object', properties: { ok: { type: 'boolean' } } },
+          },
+          { timeout: 20 },
+        )
+        .catch(() => undefined);
+      return { content: [] };
+    });
+    const slowAnalytics = wrap(slow, { captureContent: true });
+    const client = await connect(slow, { capabilities: { elicitation: { form: {} } } });
+    client.setRequestHandler(ElicitRequestSchema, () => new Promise(() => undefined));
+    await client.callTool({ name: 'ask', arguments: {} });
+    expect(props(slowAnalytics, 'mcp_elicitation_completed')).toMatchObject({
+      error_type: 'timeout',
+      requested_fields: ['ok'],
+    });
+  });
+
+  it.each(['reject', 'timeout'] as const)(
+    'omits requested_fields on cancellation when the question write verdict is %s',
+    async (verdict) => {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      const server = new McpServer({ name: 'elicit-mcp', version: '1.0.0' });
+      const controller = new AbortController();
+      server.registerTool('ask', { inputSchema: {} }, async () => {
+        await server.server
+          .elicitInput(
+            {
+              message: 'q',
+              requestedSchema: { type: 'object', properties: { ok: { type: 'boolean' } } },
+            },
+            { signal: controller.signal },
+          )
+          .catch(() => undefined);
+        return { content: [] };
+      });
+      const analytics = wrap(server, { captureContent: true });
+      const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+      const attempted = Promise.withResolvers<void>();
+      const send = serverTransport.send.bind(serverTransport);
+      serverTransport.send = async (message, options) => {
+        if ('method' in message && message.method === 'elicitation/create') {
+          attempted.resolve();
+          if (verdict === 'reject') throw new Error('write failed');
+          return new Promise(() => undefined);
+        }
+        return send(message, options);
+      };
+      await server.connect(serverTransport);
+      const client = new Client(CLIENT_INFO, { capabilities: { elicitation: { form: {} } } });
+      await client.connect(clientTransport);
+      closers.push(() => client.close());
+      const call = client.callTool({ name: 'ask', arguments: {} });
+      await attempted.promise;
+      controller.abort('aborted');
+      await call;
+      if (verdict === 'timeout') await vi.advanceTimersByTimeAsync(10_000);
+      const event = props(analytics, 'mcp_elicitation_completed');
+      expect(event).toMatchObject({ elicitation_action: 'cancel', error_type: 'cancelled' });
+      expect(event).not.toHaveProperty('requested_fields');
+    },
+  );
+
   it('records an error when the client cannot elicit', async () => {
     const server = confirmingServer();
     const analytics = wrap(server);

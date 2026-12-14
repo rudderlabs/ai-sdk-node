@@ -65,6 +65,7 @@ import {
   clientVersion,
   eventRequestId,
   registeredNames,
+  requestedFields,
   closedList,
   dropOlderThan,
   errorMessage,
@@ -84,10 +85,14 @@ import {
 } from './util.js';
 import {
   callState,
+  ELICITATION_TTL_MS,
+  inputNamesAllowed,
   memory,
   serverMemory,
   type CallState,
+  type InputReservation,
   type Position,
+  type QuestionWrite,
   type Scope,
 } from './memory.js';
 
@@ -326,8 +331,6 @@ interface Options {
   mcpEvents: boolean;
 }
 
-/** Pending elicitations are forgotten after this long without an answer. */
-const ELICITATION_TTL_MS = 3_600_000;
 /** Most `tools/list` or `prompts/list` pages read to find one name. */
 const MAX_LIST_PAGES = 100;
 
@@ -383,6 +386,18 @@ interface Pending {
   inputSchema?: unknown;
   /** Set while the server's own list handler resolves a name; events wait for it. */
   gate?: Promise<unknown> | undefined;
+}
+
+interface InputQuestion {
+  write: QuestionWrite;
+  entries: Map<
+    string,
+    {
+      coarseKey: string;
+      reservation: InputReservation | undefined;
+      requestedFields: string[] | undefined;
+    }
+  >;
 }
 
 /** What `identify` returned, plus the uncapped values state keys use. */
@@ -813,6 +828,8 @@ class Connection {
       start: number;
       toolName: string | undefined;
       requestId: string | undefined;
+      requestedFields: string[] | undefined;
+      write: QuestionWrite | undefined;
     }
   >('mcp.elicitations');
   /** `tools/list` requests, so the response knows which page it is. */
@@ -994,6 +1011,8 @@ class Connection {
     const params: Json = isObject(message.params) ? message.params : {};
     const meta: Json = isObject(params._meta) ? params._meta : {};
     const caller = message.method === 'tools/call' ? callerModel(meta) : undefined;
+    const retryCapture =
+      message.method === 'tools/call' && isObject(params.inputResponses) && this.capture().fallback;
     // Capture order and the current TTL before identify can resolve or options can be replaced.
     const initialize =
       message.method === 'initialize'
@@ -1097,7 +1116,7 @@ class Connection {
     if (method === 'tools/list') this.listing.set(ctx.requestId, !params.cursor);
     if (method === 'resources/list' || method === 'resources/templates/list')
       this.resourceListing.add(ctx.requestId);
-    if (method === 'tools/call') return this.toolCall(message, params, ctx, extra);
+    if (method === 'tools/call') return this.toolCall(message, params, ctx, extra, retryCapture);
     if (method === 'prompts/get') {
       const registry: unknown = this.wrapped.high._registeredPrompts;
       const known =
@@ -1134,6 +1153,7 @@ class Connection {
     params: Json,
     ctx: RequestCtx,
     extra: unknown,
+    retryCapture: boolean,
   ): { message: Json; ctx?: RequestCtx } | null {
     const name = typeof params.name === 'string' ? params.name : 'unknown';
     const registry: unknown = this.wrapped.high._registeredTools;
@@ -1194,7 +1214,7 @@ class Connection {
     };
     const count = () => {
       const continued = answering
-        ? this.inputResponses(params, ctx, pending.toolName ?? 'unknown')
+        ? this.inputResponses(params, ctx, pending.toolName ?? 'unknown', retryCapture)
         : undefined;
       if (ctx.scope) {
         const key = scopeKey(ctx);
@@ -1547,6 +1567,7 @@ class Connection {
     const code = isObject(message.error) ? errorTypeForCode(message.error.code) : undefined;
     const error = code === 'api_error' ? 'invalid_request' : code;
     const durationMs = Date.now() - pending.start;
+    const requestedFields = this.capture().fallback ? pending.requestedFields : undefined;
     this.afterHeld(pending.ctx, () =>
       elicitationCompleted(pending.ctx, this.wrapped, {
         action: action ?? 'cancel',
@@ -1554,6 +1575,8 @@ class Connection {
         durationMs,
         toolName: pending.toolName,
         requestId: pending.requestId,
+        requestedFields,
+        write: pending.write,
       }),
     );
   }
@@ -1562,7 +1585,12 @@ class Connection {
    * Elicitations a 2026-07-28 retry answers with `inputResponses`. Returns the position of the
    * `input_required` leg it continues, when known.
    */
-  private inputResponses(params: Json, ctx: RequestCtx, toolName: string): Position | undefined {
+  private inputResponses(
+    params: Json,
+    ctx: RequestCtx,
+    toolName: string,
+    retryCapture: boolean,
+  ): Position | undefined {
     const state = str(params.requestState);
     let position: Position | undefined;
     for (const [key, response] of Object.entries(params.inputResponses as Json)) {
@@ -1580,6 +1608,9 @@ class Connection {
         durationMs: pending && Date.now() - pending.start,
         toolName,
         requestId: pending?.requestId,
+        requestedFields: retryCapture ? pending?.requestedFields : undefined,
+        inputServerName: this.server.name,
+        write: pending?.write,
       });
     }
     return position;
@@ -1590,9 +1621,10 @@ class Connection {
     toolName: string,
     key: string,
     requestState: string | undefined,
+    withIdentity = true,
   ): string {
     return JSON.stringify([
-      ...scopeParts(ctx),
+      ...(withIdentity ? scopeParts(ctx) : [this.server.name, ctx.scope ?? '']),
       ...(requestState ? ['state', requestState] : ['tool', toolName]),
       key,
     ]);
@@ -1606,12 +1638,20 @@ class Connection {
       const flag = elicitStore.getStore();
       if (flag) flag.sent = true;
       dropOlderThan(this.elicitations, ELICITATION_TTL_MS, Date.now());
+      const fields = this.capture().fallback ? requestedFields(message) : undefined;
+      const write: QuestionWrite | undefined = fields && Promise.withResolvers<boolean>();
       this.elicitations.set(idKey(message.id), {
         ctx,
         start: Date.now(),
         toolName: ctx?.toolName,
         requestId: ctx?.eventRequestId,
+        requestedFields: fields,
+        write,
       });
+      if (write)
+        this.watchWrite(message, { id: undefined, settle: undefined }, (written) => {
+          write.resolve((write.accepted = written));
+        });
     } else if (message.method === 'notifications/cancelled' && isObject(message.params)) {
       // The server gave up on its own elicitation request (timeout or abort).
       const id = idKey(message.params.requestId);
@@ -1620,6 +1660,7 @@ class Connection {
         this.elicitations.delete(id);
         const reason = String(message.params.reason ?? '').toLowerCase();
         const durationMs = Date.now() - pending.start;
+        const requestedFields = this.capture().fallback ? pending.requestedFields : undefined;
         this.afterHeld(pending.ctx, () =>
           elicitationCompleted(pending.ctx, this.wrapped, {
             action: 'cancel',
@@ -1627,6 +1668,8 @@ class Connection {
             durationMs,
             toolName: pending.toolName,
             requestId: pending.requestId,
+            requestedFields,
+            write: pending.write,
           }),
         );
       }
@@ -1702,6 +1745,7 @@ class Connection {
     this.incoming.delete(id);
     const end = Date.now();
     pending.completedAt = end;
+    const question = safe(() => this.inputQuestion(pending, message), 'mcp');
     const eligible = this.capture().errorMessage
       ? completionEligible(message, pending.method)
       : false;
@@ -1710,7 +1754,7 @@ class Connection {
       let capture: ((written: boolean, delivered?: DeliveredMessage) => void) | undefined;
       let writeResult: boolean | undefined;
       this.afterGate(pending, () => {
-        capture = this.prepareCompletion(pending, copy ?? message);
+        capture = this.prepareCompletion(pending, copy ?? message, question);
         if (writeResult !== undefined) {
           capture(writeResult, observer);
           delete observer.message;
@@ -1734,19 +1778,14 @@ class Connection {
         observer.delivered = done;
       });
       this.observations.set(responseId, observer);
-      observer.settle = (written: boolean) => {
-        if (!observer.settle) return;
-        observer.settle = undefined;
+      this.watchWrite(message, observer, (written) => {
+        question?.write.resolve((question.write.accepted = written));
         this.observations.delete(responseId);
         observer.delivered?.();
         delete observer.delivered;
         delete observer.snapshot;
         delete observer.others;
         if (!written) delete observer.message;
-        const list = (this.writes.get(message) ?? []).filter((o) => o !== observer);
-        if (list.length) this.writes.set(message, list);
-        else this.writes.delete(message);
-        clearTimeout(timer);
         // Release on the write alone: a blocked name lookup must not strand later events. The
         // gate's own continuation was queued first, so with the gate open this event goes first.
         try {
@@ -1759,12 +1798,7 @@ class Connection {
         } finally {
           release();
         }
-      };
-      const timer = setTimeout(() => safe(() => observer.settle?.(false), 'mcp'), 10_000);
-      timer.unref();
-      this.writes.set(message, [...(this.writes.get(message) ?? []), observer]);
-      // A handler may complete after close; a silently resolving send cannot prove a write then.
-      if (this.writeClosed) observer.settle(false);
+      });
       // The next call's gap counts from this response, not from when its write settles.
       this.afterGate(pending, () => {
         this.touchLast(pending, end);
@@ -1787,15 +1821,37 @@ class Connection {
     return observer;
   }
 
+  private watchWrite(
+    message: Json,
+    observer: WriteObserver,
+    settle: (written: boolean) => void,
+  ): void {
+    observer.settle = (written) => {
+      if (!observer.settle) return;
+      observer.settle = undefined;
+      clearTimeout(timer);
+      const list = (this.writes.get(message) ?? []).filter((other) => other !== observer);
+      if (list.length) this.writes.set(message, list);
+      else this.writes.delete(message);
+      settle(written);
+    };
+    const timer = setTimeout(() => safe(() => observer.settle?.(false), 'mcp'), 10_000);
+    timer.unref();
+    this.writes.set(message, [...(this.writes.get(message) ?? []), observer]);
+    // After close, a silently resolving send cannot prove delivery.
+    if (this.writeClosed) observer.settle(false);
+  }
+
   private prepareCompletion(
     pending: Pending,
     message: Json,
+    question: InputQuestion | undefined,
   ): (written: boolean, delivered?: DeliveredMessage) => void {
     const run = (): ((written: boolean, delivered?: DeliveredMessage) => void) => {
       const error = isObject(message.error) ? message.error : undefined;
       const result: Json = isObject(message.result) ? message.result : {};
       if (!error && pending.method === 'tools/call' && result.resultType === 'input_required') {
-        this.inputRequired(pending, result);
+        this.inputRequired(pending, result, question);
         return () => undefined;
       }
       const failed =
@@ -1908,32 +1964,122 @@ class Connection {
     return interaction ? interaction.captureCallback(run) : run();
   }
 
+  private inputQuestion(pending: Pending, message: Json): InputQuestion | undefined {
+    if (pending.method !== 'tools/call') return undefined;
+    const result: unknown = message.result;
+    if (
+      isObject(message.error) ||
+      !isObject(result) ||
+      result.resultType !== 'input_required' ||
+      !isObject(result.inputRequests)
+    )
+      return undefined;
+    const questionCapture = this.capture().fallback;
+    const start = Date.now();
+    const serverName = this.server.name;
+    const { ctx } = pending;
+    const questionScope = ctx.ready ? undefined : scopeKey(ctx);
+    const entries: InputQuestion['entries'] = new Map();
+    dropOlderThan(memory.inputReservations, ELICITATION_TTL_MS, start);
+    dropOlderThan(memory.sharedInputKeys, ELICITATION_TTL_MS, start);
+    for (const [key, request] of Object.entries(result.inputRequests)) {
+      if ((request as Json | null)?.method !== 'elicitation/create') continue;
+      const coarseKey = this.inputKey(ctx, pending.name, key, str(result.requestState), false);
+      const matches = (other: Pick<InputReservation, 'coarseKey' | 'scopeKey'>) =>
+        other.coarseKey === coarseKey &&
+        (questionScope === undefined ||
+          other.scopeKey === undefined ||
+          other.scopeKey === questionScope);
+      let shared = false;
+      for (const other of memory.inputReservations.values()) {
+        if (matches(other)) other.shared = shared = true;
+      }
+      let reservation: InputReservation | undefined;
+      if (pending.gate || shared) {
+        // A resolved question may already be waiting for a retry under this key.
+        for (const [inputKey, entry] of memory.inputRequired) {
+          if (!matches(entry) || start - entry.start > ELICITATION_TTL_MS) continue;
+          entry.requestedFields = undefined;
+          memory.sharedInputKeys.set(inputKey, { serverName, start });
+          shared = true;
+        }
+        reservation = {
+          serverName,
+          start,
+          coarseKey,
+          get scopeKey() {
+            return ctx.ready ? undefined : (questionScope ?? scopeKey(ctx));
+          },
+          shared,
+        };
+        memory.inputReservations.set(reservation, reservation);
+      }
+      // Mask names before the write, without delaying continuation registration at the gate.
+      entries.set(key, {
+        coarseKey,
+        reservation,
+        requestedFields:
+          questionCapture && !reservation?.shared && inputNamesAllowed(serverName)
+            ? requestedFields(request)
+            : undefined,
+      });
+    }
+    return { entries, write: Promise.withResolvers<boolean>() };
+  }
+
   /** A 2026-07-28 `input_required` result: the call goes on in the client's retry. */
-  private inputRequired(pending: Pending, result: Json, start = Date.now()): void {
+  private inputRequired(
+    pending: Pending,
+    result: Json,
+    question: InputQuestion | undefined,
+    start = Date.now(),
+  ): void {
     if (pending.ctx.ready) {
       void pending.ctx.ready.then(() =>
-        safe(() => this.inputRequired(pending, result, start), 'mcp'),
+        safe(() => this.inputRequired(pending, result, question, start), 'mcp'),
       );
       return;
     }
     if (!isObject(result.inputRequests)) return;
+    const serverName = this.server.name;
+    const requestState = str(result.requestState);
+    const questionScope = scopeKey(pending.ctx);
+    dropOlderThan(memory.inputRequired, ELICITATION_TTL_MS, start);
+    dropOlderThan(memory.sharedInputKeys, ELICITATION_TTL_MS, start);
     for (const [key, request] of Object.entries(result.inputRequests)) {
       if ((request as Json | null)?.method !== 'elicitation/create') continue;
+      const captured = question?.entries.get(key);
+      const coarseKey =
+        captured?.coarseKey ?? this.inputKey(pending.ctx, pending.name, key, requestState, false);
+      const reservation = captured?.reservation;
+      if (reservation) memory.inputReservations.delete(reservation);
       const callIndex: unknown = pending.props.call_index;
-      memory.inputRequired.set(
-        this.inputKey(pending.ctx, pending.toolName ?? 'unknown', key, str(result.requestState)),
-        {
-          start,
-          requestId: pending.ctx.eventRequestId,
-          position:
-            typeof callIndex === 'number'
-              ? {
-                  callIndex,
-                  msSincePreviousCall: pending.props.ms_since_previous_call as number | undefined,
-                }
-              : undefined,
-        },
-      );
+      const inputKey = this.inputKey(pending.ctx, pending.toolName ?? 'unknown', key, requestState);
+      const shared =
+        reservation?.shared === true ||
+        memory.inputRequired.has(inputKey) ||
+        memory.sharedInputKeys.has(inputKey);
+      if (shared) memory.sharedInputKeys.set(inputKey, { serverName, start });
+      const entry = {
+        start,
+        serverName,
+        coarseKey,
+        scopeKey: questionScope,
+        requestId: pending.ctx.eventRequestId,
+        write: question?.write,
+        requestedFields: undefined as string[] | undefined,
+        position:
+          typeof callIndex === 'number'
+            ? {
+                callIndex,
+                msSincePreviousCall: pending.props.ms_since_previous_call as number | undefined,
+              }
+            : undefined,
+      };
+      memory.inputRequired.set(inputKey, entry);
+      // The insertion itself can start the eviction cooldown.
+      if (!shared && inputNamesAllowed(serverName))
+        entry.requestedFields = captured?.requestedFields;
     }
   }
 
@@ -2315,8 +2461,18 @@ function elicitationCompleted(
     durationMs: number | undefined;
     toolName: string | undefined;
     requestId: string | undefined;
+    requestedFields: string[] | undefined;
+    inputServerName?: string;
+    write?: QuestionWrite | undefined;
   },
 ): void {
+  const wait =
+    e.requestedFields &&
+    (ctx?.ready ?? (e.write?.accepted === undefined ? e.write?.promise : undefined));
+  if (wait) {
+    void wait.then(() => safe(() => elicitationCompleted(ctx, wrapped, e), 'mcp'));
+    return;
+  }
   const p: Json = { ...(ctx?.base ?? { server_name: serverInfo(wrapped.low).name }) };
   put(p, 'server_version', serverInfo(wrapped.low, wrapped.serverVersion).version);
   p.elicitation_action = e.action;
@@ -2324,6 +2480,14 @@ function elicitationCompleted(
   put(p, 'request_id', e.requestId);
   if (e.durationMs !== undefined) p.duration_ms = Math.round(e.durationMs);
   put(p, 'error_type', e.errorType);
+  // Names kept while capture was on are not sent once it is off.
+  if (
+    e.requestedFields &&
+    e.write?.accepted === true &&
+    (e.inputServerName === undefined || inputNamesAllowed(e.inputServerName)) &&
+    resolveCapture([state.config.captureContent, wrapped.options.captureContent]).fallback
+  )
+    p.requested_fields = e.requestedFields;
   send(
     ctx ?? { wrapped, userId: undefined, anonymousId: undefined },
     'mcp_elicitation_completed',
@@ -2520,6 +2684,7 @@ export function wrapMcpServer<S extends McpServerLike>(
                 durationMs: undefined,
                 toolName: ctx?.toolName,
                 requestId: ctx?.eventRequestId,
+                requestedFields: undefined,
               }),
             );
           throw err;

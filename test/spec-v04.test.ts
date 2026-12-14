@@ -730,6 +730,29 @@ describe('event size budget', () => {
     expect(p.tool_breakdown).toHaveLength(200); // the caller's object is not changed
   });
 
+  it('drops requested_fields that need too much escaping, and keeps the elicitation', () => {
+    setup();
+    const p = {
+      elicitation_action: 'decline',
+      requested_fields: Array.from({ length: 100 }, (_, i) => String(i).padEnd(64, '\u0001')),
+    };
+    expect(fitProperties('mcp_elicitation_completed', p)).toEqual({
+      elicitation_action: 'decline',
+    });
+  });
+
+  it('keeps a custom requested_fields property on other events', () => {
+    setup();
+    const p = {
+      requested_fields: ['kept'],
+      action_details: { feedback_text: 'x'.repeat(40_000) },
+    };
+    expect(fitProperties('ai_user_action', p)).toEqual({
+      requested_fields: ['kept'],
+      action_details: {},
+    });
+  });
+
   it('drops feedback_text from action_details', () => {
     setup();
     const p = {
