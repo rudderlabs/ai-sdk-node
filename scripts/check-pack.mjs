@@ -4,14 +4,19 @@
 // the packed tarball installed without any optional peer; and that the cookie decoder loads only
 // when cookies are read, and that the `rudderstack-ai` bin checks a capture with its bundled schemas.
 // Also checks that ESM flush drains unread spans opened by the CommonJS SDK copy.
-// Run after `npm run build`.
+// Run after `npm run build`, or pass a tarball to check instead.
 import { execFileSync } from 'node:child_process';
 import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 
+const tarball = process.argv[2] && resolve(process.argv[2]);
 const [{ files }] = JSON.parse(
-  execFileSync('npm', ['pack', '--dry-run', '--json', '--ignore-scripts'], { encoding: 'utf8' }),
+  execFileSync(
+    'npm',
+    ['pack', '--dry-run', '--json', '--ignore-scripts', ...(tarball ? [tarball] : [])],
+    { encoding: 'utf8' },
+  ),
 );
 const paths = files.map((f) => f.path).sort();
 
@@ -74,35 +79,48 @@ function bareImports(file, seen = new Set()) {
   }
   return found;
 }
-const leaks = entries.flatMap((e) =>
-  ['mjs', 'cjs'].flatMap((ext) =>
-    bareImports(resolve(`dist/${e}.${ext}`))
-      .filter((spec) => TRACING_ONLY.test(spec))
-      .map((spec) => `dist/${e}.${ext} -> ${spec}`),
-  ),
-);
-const tracingReachesOtel = tracingEntries.every((e) =>
-  bareImports(resolve(`dist/${e}.mjs`)).some((spec) => TRACING_ONLY.test(spec)),
-);
-if (leaks.length || !tracingReachesOtel) {
-  console.error(`OpenTelemetry outside the tracing entries:\n${leaks.join('\n') || '-'}`);
-  if (!tracingReachesOtel)
-    console.error('the import scan found no OpenTelemetry in the tracing entries');
-  process.exit(1);
+function checkImportGraph(dist) {
+  const leaks = entries.flatMap((entry) =>
+    ['mjs', 'cjs'].flatMap((ext) =>
+      bareImports(join(dist, `${entry}.${ext}`))
+        .filter((spec) => TRACING_ONLY.test(spec))
+        .map((spec) => `dist/${entry}.${ext} -> ${spec}`),
+    ),
+  );
+  const tracingReachesOtel = tracingEntries.every((entry) =>
+    bareImports(join(dist, `${entry}.mjs`)).some((spec) => TRACING_ONLY.test(spec)),
+  );
+  if (leaks.length || !tracingReachesOtel) {
+    throw new Error(
+      `OpenTelemetry outside the tracing entries:\n${leaks.join('\n') || '-'}${
+        tracingReachesOtel ? '' : '\nthe import scan found no OpenTelemetry in the tracing entries'
+      }`,
+    );
+  }
+  console.log('no OpenTelemetry import outside the tracing entries');
 }
-console.log('no OpenTelemetry import outside the tracing entries');
 
 // 2. The packed package, installed with no optional peer, loads every entry that needs none,
 // and the tracing entry fails only for want of OpenTelemetry.
 const dir = mkdtempSync(join(tmpdir(), 'rudderstack-ai-smoke-'));
 try {
-  execFileSync('npm', ['pack', '--ignore-scripts', '--pack-destination', dir], { stdio: 'ignore' });
-  const tarball = readdirSync(dir).find((f) => f.endsWith('.tgz'));
+  if (!tarball) {
+    execFileSync('npm', ['pack', '--ignore-scripts', '--pack-destination', dir], {
+      stdio: 'ignore',
+    });
+  }
+  const packageTarball =
+    tarball ??
+    join(
+      dir,
+      readdirSync(dir).find((file) => file.endsWith('.tgz')),
+    );
   writeFileSync(join(dir, 'package.json'), '{"name":"smoke","private":true,"type":"module"}');
-  execFileSync('npm', ['install', '--ignore-scripts', '--no-audit', '--no-fund', `./${tarball}`], {
+  execFileSync('npm', ['install', '--ignore-scripts', '--no-audit', '--no-fund', packageTarball], {
     cwd: dir,
     stdio: 'ignore',
   });
+  checkImportGraph(join(dir, 'node_modules', '@rudderstack', 'ai', 'dist'));
   const smoke = `
     import assert from 'node:assert/strict';
     import { createRequire } from 'node:module';
