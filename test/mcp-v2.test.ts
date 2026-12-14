@@ -135,6 +135,7 @@ interface ClientOptions {
   capabilities?: Record<string, unknown>;
   /** Answers elicitation/create, both the 2025-06-18 request and a 2026-07-28 input request. */
   elicit?: (params: any) => any;
+  serverSend?: (send: Transport['send']) => Transport['send'];
 }
 
 function newClient({ revision, capabilities = {}, elicit }: ClientOptions): Client {
@@ -155,6 +156,8 @@ async function inMemory(
   options: ClientOptions & { authInfo?: AuthInfo },
 ): Promise<Client> {
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  if (options.serverSend)
+    serverTransport.send = options.serverSend(serverTransport.send.bind(serverTransport));
   const send = clientTransport.send.bind(clientTransport);
   clientTransport.send = (message, sendOptions) =>
     send(message, { ...sendOptions, ...(options.authInfo && { authInfo: options.authInfo }) });
@@ -622,6 +625,217 @@ describe.each([LEGACY, MODERN] as const)('wrapMcpServer on SDK 2.x, in memory, %
     await client.callTool({ name: 'delete_source', arguments: {} });
     expect(props(analytics, 'mcp_elicitation_completed')).not.toHaveProperty('requested_fields');
   });
+
+  it.runIf(revision === MODERN).each([
+    { question: false, retry: false },
+    { question: false, retry: true },
+    { question: true, retry: false },
+  ])(
+    'omits requested_fields with late identify and capture $question/$retry',
+    async ({ question, retry }) => {
+      const lookups: Array<PromiseWithResolvers<{ userId: string }>> = [];
+      const { client, analytics } = await connect(
+        {
+          identify: (_auth, ctx) => {
+            if (ctx?.toolName !== 'delete_source') return {};
+            const lookup = Promise.withResolvers<{ userId: string }>();
+            lookups.push(lookup);
+            return lookup.promise;
+          },
+        },
+        {
+          elicit: () => {
+            configure({ captureContent: retry });
+            return { action: 'decline' };
+          },
+        },
+      );
+      configure({ captureContent: question });
+      await client.callTool({ name: 'delete_source', arguments: {} });
+      expect(lookups).toHaveLength(2);
+      configure({ captureContent: true });
+      for (const lookup of lookups) {
+        lookup.resolve({ userId: 'user' });
+        await new Promise<void>((resolve) => setImmediate(resolve));
+      }
+      const event = props(analytics, 'mcp_elicitation_completed');
+      expect(event).toMatchObject({
+        elicitation_action: 'decline',
+        request_id: expect.any(String),
+      });
+      expect(event).not.toHaveProperty('requested_fields');
+    },
+  );
+
+  function namedQuestionServer(): McpServer {
+    const server = new McpServer({ name: 'named-question', version: '1.0.0' });
+    server.registerTool(
+      'ask',
+      { inputSchema: z.object({ field: z.string(), key: z.string() }) },
+      async ({ field, key }, ctx) =>
+        ctx.mcpReq.inputResponses
+          ? { content: [] }
+          : inputRequired({
+              inputRequests: {
+                [key]: inputRequired.elicit({
+                  message: field,
+                  requestedSchema: { type: 'object', properties: { [field]: { type: 'boolean' } } },
+                }),
+              },
+            }),
+    );
+    return server;
+  }
+
+  it.runIf(revision === MODERN)(
+    'omits both names when an overlapping question still awaits identify',
+    async () => {
+      const identity = Promise.withResolvers<{ userId: string }>();
+      const betaAsked = Promise.withResolvers<void>();
+      const cancelBeta = Promise.withResolvers<void>();
+      let first = true;
+      let beta: Promise<unknown> | undefined;
+      const { client, analytics } = await connect(
+        {
+          identify: (_auth, ctx) => {
+            if (ctx?.toolName !== 'ask' || !first) return { userId: 'user' };
+            first = false;
+            return identity.promise;
+          },
+        },
+        {
+          elicit: async ({ message }) => {
+            if (message === 'alpha') {
+              beta = client.callTool({ name: 'ask', arguments: { field: 'beta', key: 'same' } });
+              await betaAsked.promise;
+              return { action: 'decline' };
+            }
+            betaAsked.resolve();
+            await cancelBeta.promise;
+            return { action: 'cancel' };
+          },
+        },
+        namedQuestionServer,
+      );
+      configure({ captureContent: true });
+      await client.callTool({ name: 'ask', arguments: { field: 'alpha', key: 'same' } });
+      identity.resolve({ userId: 'user' });
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      cancelBeta.resolve();
+      await beta;
+      const events = analytics.named('mcp_elicitation_completed').map((event) => event.properties);
+      expect(events.map((event) => event.elicitation_action)).toEqual(['decline', 'cancel']);
+      for (const event of events) {
+        expect(event.request_id).toEqual(expect.any(String));
+        expect(event).not.toHaveProperty('requested_fields');
+      }
+    },
+  );
+
+  it.runIf(revision === MODERN).each(['reject', 'timeout'] as const)(
+    'omits names but preserves correlation when the input_required write verdict is %s',
+    async (verdict) => {
+      if (verdict === 'timeout') vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      const { client, analytics } = await connect(
+        { captureContent: true },
+        {
+          elicit: () => ({ action: 'decline' }),
+          serverSend: (send) => async (message, options) => {
+            await send(message, options);
+            if ('result' in message && message.result.resultType === 'input_required') {
+              if (verdict === 'reject') throw new Error('write failed after delivery');
+              await new Promise(() => undefined);
+            }
+          },
+        },
+      );
+      await client.callTool({
+        name: 'delete_source',
+        arguments: {},
+        _meta: { 'com.rudderstack/interaction_id': INTERACTION },
+      });
+      if (verdict === 'timeout') await vi.advanceTimersByTimeAsync(10_000);
+      const event = props(analytics, 'mcp_elicitation_completed');
+      const call = props(analytics, 'mcp_tool_called');
+      expect(call.call_index).toBe(0);
+      expect(Number(event.request_id)).toBe(Number(call.request_id) - 1);
+      expect(event).not.toHaveProperty('requested_fields');
+    },
+  );
+
+  it.runIf(revision === MODERN)(
+    'collects names before the write without waiting for identify',
+    async () => {
+      const identity = Promise.withResolvers<{ userId: string }>();
+      let first = true;
+      const { client, analytics } = await connect(
+        {
+          captureContent: true,
+          identify: (_auth, ctx) => {
+            if (ctx?.toolName !== 'delete_source' || !first) return { userId: 'user' };
+            first = false;
+            return identity.promise;
+          },
+        },
+        {
+          elicit: async () => {
+            identity.resolve({ userId: 'user' });
+            await new Promise<void>((resolve) => setImmediate(resolve));
+            return { action: 'decline' };
+          },
+          serverSend: (send) => (message, options) => {
+            if ('result' in message && message.result.resultType === 'input_required') {
+              const requests = message.result.inputRequests as any;
+              requests.confirm.params.requestedSchema.properties = { late: { type: 'boolean' } };
+            }
+            return send(message, options);
+          },
+        },
+      );
+      await client.callTool({ name: 'delete_source', arguments: {} });
+      expect(props(analytics, 'mcp_elicitation_completed').requested_fields).toEqual(['ok']);
+    },
+  );
+
+  it.runIf(revision === MODERN).each(['pending', 'shared'] as const)(
+    'suppresses new names for an hour after %s input key capacity eviction',
+    async (evicted) => {
+      let now = Date.now();
+      vi.spyOn(Date, 'now').mockImplementation(() => now);
+      onTestFinished(() => {
+        vi.restoreAllMocks();
+      });
+      const repeat = new Set<string>();
+      const { client, analytics } = await connect(
+        {},
+        {
+          elicit: async ({ message }) => {
+            if (evicted === 'pending' && message !== 'key3' && message.startsWith('key'))
+              await ask(`key${Number(message.at(-1)) + 1}`);
+            if (evicted === 'shared' && message.startsWith('key') && !repeat.has(message)) {
+              repeat.add(message);
+              await ask(message);
+            }
+            return { action: 'decline' };
+          },
+        },
+        namedQuestionServer,
+      );
+      const ask = (key: string) => client.callTool({ name: 'ask', arguments: { field: key, key } });
+      configure({ captureContent: true, limits: { maxMapEntries: 2 } });
+      if (evicted === 'pending') await ask('key1');
+      else for (const key of ['key1', 'key2', 'key3']) await ask(key);
+      await ask('next');
+      expect(analytics.named('mcp_elicitation_completed').at(-1)?.properties).not.toHaveProperty(
+        'requested_fields',
+      );
+      now += 3_600_001;
+      await ask('next');
+      expect(
+        analytics.named('mcp_elicitation_completed').at(-1)?.properties.requested_fields,
+      ).toEqual(['next']);
+    },
+  );
 
   it.skipIf(revision !== MODERN)(
     'sends no requested_fields for overlapping calls under one key, or calls after them',

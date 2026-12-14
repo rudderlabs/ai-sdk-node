@@ -1199,14 +1199,14 @@ describe('wrapMcpServer: elicitation (2025-06-18)', () => {
     }
   });
 
-  it('sends requested_fields when the client cannot elicit or the server gives up', async () => {
+  it('sends requested_fields only when the transport accepted the question before the server gave up', async () => {
     const server = confirmingServer();
     const analytics = wrap(server, { captureContent: true });
     await (await connect(server)).callTool({ name: 'create_audience', arguments: {} });
     expect(props(analytics, 'mcp_elicitation_completed')).toMatchObject({
       error_type: 'invalid_request',
-      requested_fields: ['ok'],
     });
+    expect(props(analytics, 'mcp_elicitation_completed')).not.toHaveProperty('requested_fields');
     const slow = new McpServer({ name: 'elicit-mcp', version: '1.0.0' });
     slow.registerTool('ask', { inputSchema: {} }, async () => {
       await slow.server
@@ -1229,6 +1229,51 @@ describe('wrapMcpServer: elicitation (2025-06-18)', () => {
       requested_fields: ['ok'],
     });
   });
+
+  it.each(['reject', 'timeout'] as const)(
+    'omits requested_fields on cancellation when the question write verdict is %s',
+    async (verdict) => {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      const server = new McpServer({ name: 'elicit-mcp', version: '1.0.0' });
+      const controller = new AbortController();
+      server.registerTool('ask', { inputSchema: {} }, async () => {
+        await server.server
+          .elicitInput(
+            {
+              message: 'q',
+              requestedSchema: { type: 'object', properties: { ok: { type: 'boolean' } } },
+            },
+            { signal: controller.signal },
+          )
+          .catch(() => undefined);
+        return { content: [] };
+      });
+      const analytics = wrap(server, { captureContent: true });
+      const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+      const attempted = Promise.withResolvers<void>();
+      const send = serverTransport.send.bind(serverTransport);
+      serverTransport.send = async (message, options) => {
+        if ('method' in message && message.method === 'elicitation/create') {
+          attempted.resolve();
+          if (verdict === 'reject') throw new Error('write failed');
+          return new Promise(() => undefined);
+        }
+        return send(message, options);
+      };
+      await server.connect(serverTransport);
+      const client = new Client(CLIENT_INFO, { capabilities: { elicitation: { form: {} } } });
+      await client.connect(clientTransport);
+      closers.push(() => client.close());
+      const call = client.callTool({ name: 'ask', arguments: {} });
+      await attempted.promise;
+      controller.abort('aborted');
+      await call;
+      if (verdict === 'timeout') await vi.advanceTimersByTimeAsync(10_000);
+      const event = props(analytics, 'mcp_elicitation_completed');
+      expect(event).toMatchObject({ elicitation_action: 'cancel', error_type: 'cancelled' });
+      expect(event).not.toHaveProperty('requested_fields');
+    },
+  );
 
   it('records an error when the client cannot elicit', async () => {
     const server = confirmingServer();

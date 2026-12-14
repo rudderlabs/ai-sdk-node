@@ -1,6 +1,41 @@
 /** Process-wide MCP state, keyed by server name. Not exported from the package. */
 
 import { BoundedMap, BoundedSet } from '../core/bounded.js';
+import { dropOlderThan } from './util.js';
+
+export const ELICITATION_TTL_MS = 3_600_000;
+
+export type QuestionWrite = PromiseWithResolvers<boolean> & { accepted?: boolean };
+
+interface InputMarker {
+  start: number;
+  serverName: string;
+}
+
+export interface InputReservation extends InputMarker {
+  count: number;
+  shared: boolean;
+}
+
+let evictedDeadline = 0;
+const inputEvictions = new BoundedMap<string, { start: number }>(
+  'mcp.inputEvictions',
+  undefined,
+  // A dropped deadline must not re-enable names before it expires.
+  ({ start }) => (evictedDeadline = Math.max(evictedDeadline, start + ELICITATION_TTL_MS)),
+);
+
+function inputEvicted({ serverName }: InputMarker): void {
+  const now = Date.now();
+  dropOlderThan(inputEvictions, ELICITATION_TTL_MS, now);
+  inputEvictions.set(serverName, { start: now });
+}
+
+export function inputNamesAllowed(serverName: string): boolean {
+  const start = inputEvictions.get(serverName)?.start;
+  const now = Date.now();
+  return now >= evictedDeadline && (start === undefined || now >= start + ELICITATION_TTL_MS);
+}
 
 /** Tool-call position and last activity per account, user and scope. */
 export interface Scope {
@@ -52,15 +87,29 @@ export const memory = {
   /** 2026-07-28 `input_required` elicitations awaiting the client's retry. */
   inputRequired: new BoundedMap<
     string,
-    {
-      start: number;
+    InputMarker & {
+      coarseKey: string;
       requestId: string | undefined;
       position?: Position | undefined;
       requestedFields?: string[] | undefined;
+      write?: QuestionWrite | undefined;
     }
-  >('mcp.inputRequired'),
+  >('mcp.inputRequired', undefined, inputEvicted),
   /** When calls last waited under one `inputRequired` key at once. */
-  sharedInputKeys: new BoundedMap<string, number>('mcp.inputRequired'),
+  sharedInputKeys: new BoundedMap<string, InputMarker>(
+    'mcp.inputRequired',
+    undefined,
+    inputEvicted,
+  ),
+  /** Questions awaiting identity, grouped by the same key without identity. */
+  unresolvedInputs: new BoundedMap<string, InputReservation>(
+    'mcp.inputRequired',
+    undefined,
+    (group) => {
+      group.shared = true;
+      inputEvicted(group);
+    },
+  ),
   /** Expiry timers of MCP Events subscriptions; a timer dropped at the cap is cleared. */
   expiries: new BoundedMap<string, ReturnType<typeof setTimeout>>(
     'mcp.expiries',
@@ -105,6 +154,9 @@ export function resetMcpMemory(): void {
   memory.calls.clear();
   memory.inputRequired.clear();
   memory.sharedInputKeys.clear();
+  memory.unresolvedInputs.clear();
+  inputEvictions.clear();
+  evictedDeadline = 0;
   for (const timer of memory.expiries.values()) clearTimeout(timer);
   memory.expiries.clear();
 }
