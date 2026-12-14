@@ -217,10 +217,11 @@ const AUTH: AuthInfo = {
 async function statelessHttp(
   options: WrapMcpServerOptions,
   build: () => McpServer = workspaceServer,
+  auth: (request: Request) => AuthInfo = () => AUTH,
 ): Promise<URL> {
   const handler = createMcpHandler(() => wrapMcpServer(build(), options));
   closers.push(() => handler.close());
-  return listen((request) => handler.fetch(request, { authInfo: AUTH }));
+  return listen((request) => handler.fetch(request, { authInfo: auth(request) }));
 }
 
 async function httpClient(
@@ -1455,14 +1456,60 @@ describe('wrapMcpServer on SDK 2.x: Streamable HTTP', () => {
     ]);
   });
 
-  it('derives no session from a blank user ID alone', async () => {
+  it('counts calls of one inactivity session alike whether the user ID is blank or empty', async () => {
     const analytics = setup();
-    const url = await statelessHttp({
-      identify: () => ({ userId: ' ', oauthClientId: ' ' }),
-    });
+    const url = await statelessHttp(
+      {
+        identify: (auth) => ({
+          userId: auth?.extra?.user === 'blank' ? '  ' : '',
+          anonymousId: 'anon-a',
+        }),
+      },
+      workspaceServer,
+      (request) => ({ ...AUTH, extra: { user: request.headers.get('x-user') ?? '' } }),
+    );
+    for (const user of ['blank', 'empty']) {
+      const client = await httpClient(url, { revision: LEGACY }, { 'x-user': user });
+      await client.callTool({ name: 'list_destinations', arguments: { workspace_id: 'w' } });
+    }
+    const events = analytics.named('mcp_tool_called').map((e) => e.properties);
+    expect(events[0]?.mcp_session_id).toBe(events[1]?.mcp_session_id);
+    expect(events.map((p) => [p.call_index, p.retry_count])).toEqual([
+      [0, 0],
+      [1, 1],
+    ]);
+  });
+
+  it('derives no session from blank IDs with no token client ID', async () => {
+    const analytics = setup();
+    const url = await statelessHttp(
+      { identify: () => ({ userId: ' ', oauthClientId: ' ' }) },
+      workspaceServer,
+      () => ({ ...AUTH, clientId: '' }),
+    );
     const client = await httpClient(url, { revision: LEGACY });
     await client.callTool({ name: 'list_destinations', arguments: { workspace_id: 'w' } });
     expect(props(analytics, 'mcp_tool_called')).not.toHaveProperty('mcp_session_id');
+  });
+
+  it('keys the session on the token client ID when identify returns a blank one', async () => {
+    const analytics = setup();
+    const url = await statelessHttp(
+      { identify: () => ({ userId: 'u', oauthClientId: ' ' }) },
+      workspaceServer,
+      (request) => ({ ...AUTH, clientId: request.headers.get('x-app') ?? '' }),
+    );
+    for (const app of ['app-a', 'app-b']) {
+      const client = await httpClient(url, { revision: LEGACY }, { 'x-app': app });
+      await client.callTool({ name: 'list_destinations', arguments: { workspace_id: 'w' } });
+    }
+    const calls = analytics.named('mcp_tool_called').map((e) => e.properties);
+    expect(calls.map((p) => p.oauth_client_id)).toEqual(['app-a', 'app-b']);
+    expect(calls[0]?.mcp_session_id).not.toBe(calls[1]?.mcp_session_id);
+    expect(calls.map((p) => [p.call_index, p.retry_count])).toEqual([
+      [0, 0],
+      [0, 0],
+    ]);
   });
 
   it('records a 2026-07-28 call cancelled by closing its request stream', async () => {

@@ -468,7 +468,8 @@ function withDefaults(found: unknown, authInfo: McpAuthInfo | undefined): Resolv
         )
           raw[key] = text;
       }
-  if (raw.oauthClientId === undefined && typeof authInfo?.clientId === 'string')
+  // Like the emitted ID, a blank override falls back to the token's raw client ID.
+  if (!trimWhiteSpace(raw.oauthClientId ?? '') && typeof authInfo?.clientId === 'string')
     raw.oauthClientId = authInfo.clientId;
   const given: unknown = isObject(found) ? found.tokenScopes : undefined;
   const scopes: unknown = Array.isArray(given) ? given : authInfo?.scopes;
@@ -880,13 +881,12 @@ class Connection {
     if (ctx.base.mcp_session_id !== undefined) return;
     if (trimWhiteSpace(this.wrapped.adapter.header(extra, 'mcp-session-id') ?? '')) return;
     const conversation = conversationSessionId(ctx.base.client_name, meta);
+    // A blank value (empty or only White_Space) is absent; a present one keeps its raw text.
+    const [account, rawUser, rawAnon, rawOauth] = rawIdentity(id);
+    const present = (v: string): string => (trimWhiteSpace(v) ? v : '');
+    const [user, anon, oauth] = [present(rawUser), present(rawAnon), present(rawOauth)];
     let derived = conversation;
     if (!derived) {
-      // A blank value (empty or only White_Space) is absent; a present one keeps its raw text.
-      const [account, rawUser, rawAnon, rawOauth] = rawIdentity(id);
-      const [user, anon, oauth] = [rawUser, rawAnon, rawOauth].map((v) =>
-        trimWhiteSpace(v) ? v : '',
-      );
       if (!user && !anon && !oauth) return;
       derived = inactivitySession(
         this.wrapped.state.inactivity,
@@ -899,6 +899,11 @@ class Connection {
         ]),
         Date.now(),
       );
+    }
+    // The derived session's counters pick the caller the same way.
+    if (ctx.scope === undefined) {
+      ctx.userKey = user;
+      ctx.anonKey = user ? '' : anon;
     }
     ctx.base.mcp_session_id = derived;
     ctx.base.mcp_session_id_source = conversation ? 'client_conversation' : 'inactivity';
