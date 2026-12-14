@@ -193,19 +193,25 @@ export function registeredNames(keys: readonly string[], schema: unknown): strin
  * builds this schema at call time, so a name the built-in rules would mask, whole or cut, is left out.
  */
 export function requestedFields(params: unknown): string[] | undefined {
-  if (!isObject(params) || params.mode === 'url') return undefined;
-  const props: unknown = isObject(params.requestedSchema)
-    ? params.requestedSchema.properties
-    : undefined;
-  if (!isObject(props)) return undefined;
-  const out: string[] = [];
-  for (const name of Object.keys(props).sort(byCodePoint)) {
-    if (out.length === MAX_LIST_ITEMS) break;
-    const cut = cap(name, MAX_LABEL_LENGTH);
-    if (maskText(name) !== name || hasSensitive(cut) || cut === out.at(-1)) continue;
-    out.push(cut);
+  try {
+    if (!isObject(params) || params.mode === 'url') return undefined;
+    const props: unknown = isObject(params.requestedSchema)
+      ? params.requestedSchema.properties
+      : undefined;
+    if (!isObject(props)) return undefined;
+    const out: string[] = [];
+    for (const name of Object.keys(props).sort(byCodePoint)) {
+      if (out.length === MAX_LIST_ITEMS) break;
+      // Masking first: it rejects a name over 32,000 code points before the cut expands it.
+      if (maskText(name) !== name) continue;
+      const cut = cap(name, MAX_LABEL_LENGTH);
+      if (hasSensitive(cut) || cut === out.at(-1)) continue;
+      out.push(cut);
+    }
+    return out.length ? out : undefined;
+  } catch {
+    return undefined; // a throwing getter or proxy in the app's schema costs the names, not the event
   }
-  return out.length ? out : undefined;
 }
 
 /** Names for a list property: at most {@link MAX_LIST_ITEMS}, each capped at {@link MAX_LABEL_LENGTH}. */

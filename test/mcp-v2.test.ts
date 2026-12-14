@@ -20,13 +20,14 @@ import { StdioServerTransport, serveStdio } from '@modelcontextprotocol/server/s
 import { createServer, type IncomingMessage } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { PassThrough } from 'node:stream';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { z } from 'zod';
 import {
   trackMcpEventSubscription,
   wrapMcpServer,
   type WrapMcpServerOptions,
 } from '../src/mcp/index.ts';
+import { configure } from '../src/index.ts';
 import { resetMcpMemory, serverMemory } from '../src/mcp/memory.ts';
 import { setup, type FakeAnalytics } from './helpers.ts';
 import { wrapTestMcpServer } from './mcp-helpers.ts';
@@ -604,6 +605,22 @@ describe.each([LEGACY, MODERN] as const)('wrapMcpServer on SDK 2.x, in memory, %
       expect(props(analytics, 'mcp_elicitation_completed').requested_fields).toEqual(expected);
       expect(JSON.stringify(analytics.events)).not.toContain('secret-source');
     }
+  });
+
+  it('does not send requested_fields once capture is turned off before the answer', async () => {
+    onTestFinished(() => configure({ captureContent: false }));
+    const { client, analytics } = await connect(
+      {},
+      {
+        elicit: () => {
+          configure({ captureContent: false });
+          return { action: 'decline' };
+        },
+      },
+    );
+    configure({ captureContent: true }); // after connect: its setup resets configure()
+    await client.callTool({ name: 'delete_source', arguments: {} });
+    expect(props(analytics, 'mcp_elicitation_completed')).not.toHaveProperty('requested_fields');
   });
 
   it('matches an elicitation retry without request state by client, user and tool', async () => {

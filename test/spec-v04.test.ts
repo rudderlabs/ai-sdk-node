@@ -741,6 +741,18 @@ describe('event size budget', () => {
     });
   });
 
+  it('keeps a custom requested_fields property on other events', () => {
+    setup();
+    const p = {
+      requested_fields: ['kept'],
+      action_details: { feedback_text: 'x'.repeat(40_000) },
+    };
+    expect(fitProperties('ai_user_action', p)).toEqual({
+      requested_fields: ['kept'],
+      action_details: {},
+    });
+  });
+
   it('drops feedback_text from action_details', () => {
     setup();
     const p = {

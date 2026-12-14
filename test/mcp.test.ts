@@ -1133,6 +1133,45 @@ describe('wrapMcpServer: elicitation (2025-06-18)', () => {
     }
   });
 
+  it('follows configure() capture until the answer', async () => {
+    onTestFinished(() => configure({ captureContent: false }));
+    for (const turnOff of [false, true]) {
+      const server = confirmingServer();
+      const analytics = wrap(server);
+      configure({ captureContent: true }); // after wrap: its setup resets configure()
+      const client = await connect(server, { capabilities: { elicitation: { form: {} } } });
+      client.setRequestHandler(ElicitRequestSchema, () => {
+        if (turnOff) configure({ captureContent: false });
+        return { action: 'decline' };
+      });
+      await client.callTool({ name: 'create_audience', arguments: {} });
+      expect(props(analytics, 'mcp_elicitation_completed').requested_fields).toEqual(
+        turnOff ? undefined : ['ok'],
+      );
+    }
+  });
+
+  it('records the elicitation without names when reading its schema throws', async () => {
+    const server = new McpServer({ name: 'elicit-mcp', version: '1.0.0' });
+    server.registerTool('ask', { inputSchema: {} }, async () => {
+      const requestedSchema = {
+        type: 'object',
+        get properties(): never {
+          throw new Error('app getter');
+        },
+      };
+      await server.server
+        .elicitInput({ message: 'q', requestedSchema } as never)
+        .catch(() => undefined);
+      return { content: [] };
+    });
+    const analytics = wrap(server, { captureContent: true });
+    await (await connect(server)).callTool({ name: 'ask', arguments: {} }); // the client cannot elicit
+    const p = props(analytics, 'mcp_elicitation_completed');
+    expect(p).toMatchObject({ error_type: 'invalid_request' });
+    expect(p).not.toHaveProperty('requested_fields');
+  });
+
   it('sends requested_fields when the client cannot elicit or the server gives up', async () => {
     const server = confirmingServer();
     const analytics = wrap(server, { captureContent: true });

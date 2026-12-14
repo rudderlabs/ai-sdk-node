@@ -2333,7 +2333,12 @@ function elicitationCompleted(
   put(p, 'request_id', e.requestId);
   if (e.durationMs !== undefined) p.duration_ms = Math.round(e.durationMs);
   put(p, 'error_type', e.errorType);
-  if (e.requestedFields) p.requested_fields = e.requestedFields;
+  // Names kept while capture was on are not sent once it is off.
+  if (
+    e.requestedFields &&
+    resolveCapture([state.config.captureContent, wrapped.options.captureContent]).fallback
+  )
+    p.requested_fields = e.requestedFields;
   send(
     ctx ?? { wrapped, userId: undefined, anonymousId: undefined },
     'mcp_elicitation_completed',
