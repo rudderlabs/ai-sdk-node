@@ -59,6 +59,8 @@ export const memory = {
       requestedFields?: string[] | undefined;
     }
   >('mcp.inputRequired'),
+  /** When calls last waited under one `inputRequired` key at once. */
+  sharedInputKeys: new BoundedMap<string, number>('mcp.inputRequired'),
   /** Expiry timers of MCP Events subscriptions; a timer dropped at the cap is cleared. */
   expiries: new BoundedMap<string, ReturnType<typeof setTimeout>>(
     'mcp.expiries',
@@ -102,6 +104,7 @@ export function resetMcpMemory(): void {
   memory.servers.clear();
   memory.calls.clear();
   memory.inputRequired.clear();
+  memory.sharedInputKeys.clear();
   for (const timer of memory.expiries.values()) clearTimeout(timer);
   memory.expiries.clear();
 }

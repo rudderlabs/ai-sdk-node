@@ -1933,9 +1933,13 @@ class Connection {
         key,
         str(result.requestState),
       );
-      // Calls waiting under one key can't tell their retries apart: no names, not another call's.
-      const waiting = memory.inputRequired.get(inputKey);
-      const shared = waiting !== undefined && start - waiting.start <= ELICITATION_TTL_MS;
+      // Calls waiting under one key can't tell their retries apart, nor can later calls while one
+      // of them may still retry: no names, not another call's.
+      const shared = [
+        memory.inputRequired.get(inputKey)?.start,
+        memory.sharedInputKeys.get(inputKey),
+      ].some((at) => at !== undefined && start - at <= ELICITATION_TTL_MS);
+      if (shared) memory.sharedInputKeys.set(inputKey, start);
       memory.inputRequired.set(inputKey, {
         start,
         requestId: pending.ctx.eventRequestId,

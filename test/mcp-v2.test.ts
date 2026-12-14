@@ -624,17 +624,28 @@ describe.each([LEGACY, MODERN] as const)('wrapMcpServer on SDK 2.x, in memory, %
   });
 
   it.skipIf(revision !== MODERN)(
-    'sends no requested_fields for overlapping calls waiting under one key',
+    'sends no requested_fields for overlapping calls under one key, or calls after them',
     async () => {
       onTestFinished(() => configure({ captureContent: false }));
-      let nested = false;
+      let asked = 0;
+      let charlie: Promise<unknown> | undefined;
+      let charlieAsked!: () => void;
+      let alphaDone!: () => void;
+      const charlieWaiting = new Promise<void>((resolve) => (charlieAsked = resolve));
+      const alphaFinished = new Promise<void>((resolve) => (alphaDone = resolve));
       const { client, analytics } = await connect(
         {},
         {
           elicit: async () => {
-            if (!nested) {
-              nested = true;
+            asked += 1;
+            if (asked === 1) {
+              // Bravo waits under Alpha's key and retries first; Charlie asks before Alpha retries.
               await client.callTool({ name: 'delete_source', arguments: {} });
+              charlie = client.callTool({ name: 'delete_source', arguments: {} });
+              await charlieWaiting;
+            } else if (asked === 3) {
+              charlieAsked();
+              await alphaFinished;
             }
             return { action: 'decline' };
           },
@@ -642,8 +653,10 @@ describe.each([LEGACY, MODERN] as const)('wrapMcpServer on SDK 2.x, in memory, %
       );
       configure({ captureContent: true });
       await client.callTool({ name: 'delete_source', arguments: {} });
+      alphaDone();
+      await charlie;
       const events = analytics.named('mcp_elicitation_completed');
-      expect(events).toHaveLength(2);
+      expect(events).toHaveLength(3);
       for (const e of events) expect(e.properties).not.toHaveProperty('requested_fields');
     },
   );
