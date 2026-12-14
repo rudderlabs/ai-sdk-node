@@ -13,7 +13,8 @@ interface InputMarker {
 }
 
 export interface InputReservation extends InputMarker {
-  count: number;
+  coarseKey: string;
+  readonly scopeKey: string | undefined;
   shared: boolean;
 }
 
@@ -25,7 +26,7 @@ const inputEvictions = new BoundedMap<string, { start: number }>(
   ({ start }) => (evictedDeadline = Math.max(evictedDeadline, start + ELICITATION_TTL_MS)),
 );
 
-function inputEvicted({ serverName }: InputMarker): void {
+function inputEvicted({ serverName }: Pick<InputMarker, 'serverName'>): void {
   const now = Date.now();
   dropOlderThan(inputEvictions, ELICITATION_TTL_MS, now);
   inputEvictions.set(serverName, { start: now });
@@ -45,6 +46,7 @@ export interface Scope {
 
 /** The `mcp_client_seen` window and the tool-call counters of one server name. */
 export interface CallState {
+  serverName: string;
   /** `mcp_client_seen` keys to when their window ends. */
   clientSeen: BoundedMap<string, number>;
   /** Initialize order shared by all connections and instances of this server name. */
@@ -68,6 +70,7 @@ export interface Position {
 
 /** Learned from registered tools and list responses, per server name. */
 export interface ServerMemory {
+  serverName: string;
   /** Original JSON input schemas, by tool name; `tools/list` refreshes them. */
   toolSchemas: BoundedMap<string, unknown>;
   /** Tools that define `request_context` themselves: never stripped. */
@@ -81,14 +84,15 @@ export interface ServerMemory {
  * MCP SDK 2.x) keeps its client window and counters. Every map is capped at `limits.maxMapEntries`.
  */
 export const memory = {
-  servers: new BoundedMap<string, ServerMemory>('mcp.servers'),
+  servers: new BoundedMap<string, ServerMemory>('mcp.servers', undefined, inputEvicted),
   /** Call state per server name. */
-  calls: new BoundedMap<string, CallState>('mcp.servers'),
+  calls: new BoundedMap<string, CallState>('mcp.servers', undefined, inputEvicted),
   /** 2026-07-28 `input_required` elicitations awaiting the client's retry. */
   inputRequired: new BoundedMap<
     string,
     InputMarker & {
       coarseKey: string;
+      scopeKey: string;
       requestId: string | undefined;
       position?: Position | undefined;
       requestedFields?: string[] | undefined;
@@ -101,13 +105,13 @@ export const memory = {
     undefined,
     inputEvicted,
   ),
-  /** Questions awaiting identity, grouped by the same key without identity. */
-  unresolvedInputs: new BoundedMap<string, InputReservation>(
+  /** Questions awaiting identity or the tool catalog. */
+  inputReservations: new BoundedMap<InputReservation, InputReservation>(
     'mcp.inputRequired',
     undefined,
-    (group) => {
-      group.shared = true;
-      inputEvicted(group);
+    (reservation) => {
+      reservation.shared = true;
+      inputEvicted(reservation);
     },
   ),
   /** Expiry timers of MCP Events subscriptions; a timer dropped at the cap is cleared. */
@@ -123,6 +127,7 @@ export function callState(name: string): CallState {
   let state = memory.calls.get(name);
   if (!state) {
     state = {
+      serverName: name,
       clientSeen: new BoundedMap('mcp.clientSeen'),
       initializeSequence: 0,
       clients: new BoundedMap('mcp.clients'),
@@ -138,6 +143,7 @@ export function serverMemory(name: string): ServerMemory {
   let m = memory.servers.get(name);
   if (!m) {
     m = {
+      serverName: name,
       toolSchemas: new BoundedMap('mcp.toolSchemas'),
       nativeContext: new BoundedSet('mcp.nativeContext'),
       resources: new BoundedMap('mcp.resources'),
@@ -154,7 +160,7 @@ export function resetMcpMemory(): void {
   memory.calls.clear();
   memory.inputRequired.clear();
   memory.sharedInputKeys.clear();
-  memory.unresolvedInputs.clear();
+  memory.inputReservations.clear();
   inputEvictions.clear();
   evictedDeadline = 0;
   for (const timer of memory.expiries.values()) clearTimeout(timer);

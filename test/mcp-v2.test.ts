@@ -28,7 +28,7 @@ import {
   type WrapMcpServerOptions,
 } from '../src/mcp/index.ts';
 import { configure } from '../src/index.ts';
-import { resetMcpMemory, serverMemory } from '../src/mcp/memory.ts';
+import { callState, resetMcpMemory, serverMemory } from '../src/mcp/memory.ts';
 import { setup, type FakeAnalytics } from './helpers.ts';
 import { wrapTestMcpServer } from './mcp-helpers.ts';
 
@@ -804,6 +804,7 @@ describe.each([LEGACY, MODERN] as const)('wrapMcpServer on SDK 2.x, in memory, %
       vi.spyOn(Date, 'now').mockImplementation(() => now);
       onTestFinished(() => {
         vi.restoreAllMocks();
+        configure({ limits: null });
       });
       const repeat = new Set<string>();
       const { client, analytics } = await connect(
@@ -823,8 +824,12 @@ describe.each([LEGACY, MODERN] as const)('wrapMcpServer on SDK 2.x, in memory, %
       );
       const ask = (key: string) => client.callTool({ name: 'ask', arguments: { field: key, key } });
       configure({ captureContent: true, limits: { maxMapEntries: 2 } });
-      if (evicted === 'pending') await ask('key1');
-      else for (const key of ['key1', 'key2', 'key3']) await ask(key);
+      if (evicted === 'pending') {
+        await ask('key1');
+        const [, retained] = analytics.named('mcp_elicitation_completed');
+        expect(retained?.properties).toMatchObject({ request_id: expect.any(String) });
+        expect(retained?.properties).not.toHaveProperty('requested_fields');
+      } else for (const key of ['key1', 'key2', 'key3']) await ask(key);
       await ask('next');
       expect(analytics.named('mcp_elicitation_completed').at(-1)?.properties).not.toHaveProperty(
         'requested_fields',
@@ -836,6 +841,30 @@ describe.each([LEGACY, MODERN] as const)('wrapMcpServer on SDK 2.x, in memory, %
       ).toEqual(['next']);
     },
   );
+
+  it.runIf(revision === MODERN).each([
+    { cache: 'server memory', getState: serverMemory },
+    { cache: 'call state', getState: callState },
+  ])('omits pending names after $cache is evicted and rebuilt', async ({ getState }) => {
+    onTestFinished(() => configure({ limits: null }));
+    const { client, analytics } = await connect(
+      {},
+      {
+        elicit: () => {
+          const before = getState('named-question');
+          getState('other-server');
+          expect(getState('named-question')).not.toBe(before);
+          return { action: 'cancel' };
+        },
+      },
+      namedQuestionServer,
+    );
+    configure({ captureContent: true, limits: { maxMapEntries: 1 } });
+    await client.callTool({ name: 'ask', arguments: { field: 'alpha', key: 'alpha' } });
+    const event = props(analytics, 'mcp_elicitation_completed');
+    expect(event).toMatchObject({ elicitation_action: 'cancel', request_id: expect.any(String) });
+    expect(event).not.toHaveProperty('requested_fields');
+  });
 
   it.skipIf(revision !== MODERN)(
     'sends no requested_fields for overlapping calls under one key, or calls after them',
@@ -1008,54 +1037,98 @@ describe('wrapMcpServer on SDK 2.x: 2025-06-18 push elicitation', () => {
 });
 
 describe('wrapMcpServer on SDK 2.x: low-level Server', () => {
+  function gatedQuestionServer(firstListing: Promise<void>, options: WrapMcpServerOptions = {}) {
+    let first = true;
+    const server = new Server(
+      { name: 'low-mcp', version: '2.0.0' },
+      { capabilities: { tools: {} } },
+    );
+    server.setRequestHandler('tools/list', async () => {
+      if (first) {
+        first = false;
+        await firstListing;
+      }
+      return { tools: [{ name: 'ask', inputSchema: { type: 'object' as const } }] };
+    });
+    server.setRequestHandler('tools/call', ({ params }, ctx) => {
+      if (ctx.mcpReq.inputResponses) return { content: [] };
+      const field = String(params.arguments?.field);
+      return inputRequired({
+        inputRequests: {
+          confirm: inputRequired.elicit({
+            message: field,
+            requestedSchema: { type: 'object', properties: { [field]: { type: 'boolean' } } },
+          }),
+        },
+      });
+    });
+    return wrapMcpServer(server, { captureContent: true, ...options });
+  }
+
+  it.each(['sync', 'async'])(
+    'keeps requested fields and avoids a cooldown for different users with %s identify',
+    async (identifyMode) => {
+      vi.useFakeTimers({ toFake: ['Date'] });
+      const analytics = setup();
+      const firstListing = Promise.withResolvers<void>();
+      const aliceIdentity = Promise.withResolvers<{ userId: string }>();
+      const client = await inMemory(
+        () =>
+          gatedQuestionServer(firstListing.promise, {
+            identify: (_auth, ctx) => {
+              const userId = String(ctx?.arguments?.userId ?? '');
+              return identifyMode === 'async' && userId === 'alice'
+                ? aliceIdentity.promise
+                : { userId };
+            },
+          }),
+        {
+          revision: MODERN,
+          elicit: async ({ message }) => {
+            if (message === 'alpha') {
+              if (identifyMode === 'async') {
+                aliceIdentity.resolve({ userId: 'alice' });
+                await new Promise<void>((resolve) => setImmediate(resolve));
+              }
+              await client.callTool({ name: 'ask', arguments: { field: 'beta', userId: 'bob' } });
+              firstListing.resolve();
+              await new Promise<void>((resolve) => setImmediate(resolve));
+            }
+            return { action: 'decline' };
+          },
+        },
+      );
+      await client.callTool({ name: 'ask', arguments: { field: 'alpha', userId: 'alice' } });
+      vi.setSystemTime(Date.now() + 59 * 60_000);
+      await client.callTool({ name: 'ask', arguments: { field: 'next', userId: 'bob' } });
+      const events = analytics.named('mcp_elicitation_completed');
+      expect(events.map((event) => event.properties.requested_fields)).toEqual([
+        ['beta'],
+        ['alpha'],
+        ['next'],
+      ]);
+    },
+  );
+
   it('omits both names when an overlapping question still awaits tools/list', async () => {
     const analytics = setup();
     const firstListing = Promise.withResolvers<void>();
     const betaAsked = Promise.withResolvers<void>();
     const cancelBeta = Promise.withResolvers<void>();
-    let first = true;
     let beta: Promise<unknown> | undefined;
-    const client = await inMemory(
-      () => {
-        const server = new Server(
-          { name: 'low-mcp', version: '2.0.0' },
-          { capabilities: { tools: {} } },
-        );
-        server.setRequestHandler('tools/list', async () => {
-          if (first) {
-            first = false;
-            await firstListing.promise;
-          }
-          return { tools: [{ name: 'ask', inputSchema: { type: 'object' as const } }] };
-        });
-        server.setRequestHandler('tools/call', ({ params }, ctx) => {
-          if (ctx.mcpReq.inputResponses) return { content: [] };
-          const field = String(params.arguments?.field);
-          return inputRequired({
-            inputRequests: {
-              confirm: inputRequired.elicit({
-                message: field,
-                requestedSchema: { type: 'object', properties: { [field]: { type: 'boolean' } } },
-              }),
-            },
-          });
-        });
-        return wrapMcpServer(server, { captureContent: true });
+    const client = await inMemory(() => gatedQuestionServer(firstListing.promise), {
+      revision: MODERN,
+      elicit: async ({ message }) => {
+        if (message === 'alpha') {
+          beta = client.callTool({ name: 'ask', arguments: { field: 'beta' } });
+          await betaAsked.promise;
+          return { action: 'decline' };
+        }
+        betaAsked.resolve();
+        await cancelBeta.promise;
+        return { action: 'cancel' };
       },
-      {
-        revision: MODERN,
-        elicit: async ({ message }) => {
-          if (message === 'alpha') {
-            beta = client.callTool({ name: 'ask', arguments: { field: 'beta' } });
-            await betaAsked.promise;
-            return { action: 'decline' };
-          }
-          betaAsked.resolve();
-          await cancelBeta.promise;
-          return { action: 'cancel' };
-        },
-      },
-    );
+    });
     await client.callTool({ name: 'ask', arguments: { field: 'alpha' } });
     firstListing.resolve();
     await new Promise<void>((resolve) => setImmediate(resolve));

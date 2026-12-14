@@ -1609,6 +1609,7 @@ class Connection {
         toolName,
         requestId: pending?.requestId,
         requestedFields: retryCapture ? pending?.requestedFields : undefined,
+        inputServerName: this.server.name,
         write: pending?.write,
       });
     }
@@ -1976,34 +1977,42 @@ class Connection {
     const questionCapture = this.capture().fallback;
     const start = Date.now();
     const serverName = this.server.name;
+    const { ctx } = pending;
+    const questionScope = ctx.ready ? undefined : scopeKey(ctx);
     const entries: InputQuestion['entries'] = new Map();
-    dropOlderThan(memory.unresolvedInputs, ELICITATION_TTL_MS, start);
+    dropOlderThan(memory.inputReservations, ELICITATION_TTL_MS, start);
     dropOlderThan(memory.sharedInputKeys, ELICITATION_TTL_MS, start);
     for (const [key, request] of Object.entries(result.inputRequests)) {
       if ((request as Json | null)?.method !== 'elicitation/create') continue;
-      const coarseKey = this.inputKey(
-        pending.ctx,
-        pending.name,
-        key,
-        str(result.requestState),
-        false,
-      );
-      let reservation = memory.unresolvedInputs.get(coarseKey);
-      if (reservation) reservation.shared = true;
-      if (pending.gate || reservation) {
-        if (!reservation) {
-          reservation = { serverName, start, count: 0, shared: false };
-          // A resolved question may already be waiting for a retry under this key.
-          for (const [inputKey, entry] of memory.inputRequired) {
-            if (entry.coarseKey !== coarseKey || start - entry.start > ELICITATION_TTL_MS) continue;
-            entry.requestedFields = undefined;
-            memory.sharedInputKeys.set(inputKey, { serverName, start });
-            reservation.shared = true;
-          }
+      const coarseKey = this.inputKey(ctx, pending.name, key, str(result.requestState), false);
+      const matches = (other: Pick<InputReservation, 'coarseKey' | 'scopeKey'>) =>
+        other.coarseKey === coarseKey &&
+        (questionScope === undefined ||
+          other.scopeKey === undefined ||
+          other.scopeKey === questionScope);
+      let shared = false;
+      for (const other of memory.inputReservations.values()) {
+        if (matches(other)) other.shared = shared = true;
+      }
+      let reservation: InputReservation | undefined;
+      if (pending.gate || shared) {
+        // A resolved question may already be waiting for a retry under this key.
+        for (const [inputKey, entry] of memory.inputRequired) {
+          if (!matches(entry) || start - entry.start > ELICITATION_TTL_MS) continue;
+          entry.requestedFields = undefined;
+          memory.sharedInputKeys.set(inputKey, { serverName, start });
+          shared = true;
         }
-        reservation.count++;
-        reservation.start = start;
-        memory.unresolvedInputs.set(coarseKey, reservation);
+        reservation = {
+          serverName,
+          start,
+          coarseKey,
+          get scopeKey() {
+            return ctx.ready ? undefined : (questionScope ?? scopeKey(ctx));
+          },
+          shared,
+        };
+        memory.inputReservations.set(reservation, reservation);
       }
       // Mask names before the write, without delaying continuation registration at the gate.
       entries.set(key, {
@@ -2034,6 +2043,7 @@ class Connection {
     if (!isObject(result.inputRequests)) return;
     const serverName = this.server.name;
     const requestState = str(result.requestState);
+    const questionScope = scopeKey(pending.ctx);
     dropOlderThan(memory.inputRequired, ELICITATION_TTL_MS, start);
     dropOlderThan(memory.sharedInputKeys, ELICITATION_TTL_MS, start);
     for (const [key, request] of Object.entries(result.inputRequests)) {
@@ -2042,12 +2052,7 @@ class Connection {
       const coarseKey =
         captured?.coarseKey ?? this.inputKey(pending.ctx, pending.name, key, requestState, false);
       const reservation = captured?.reservation;
-      if (
-        reservation &&
-        --reservation.count === 0 &&
-        memory.unresolvedInputs.get(coarseKey) === reservation
-      )
-        memory.unresolvedInputs.delete(coarseKey);
+      if (reservation) memory.inputReservations.delete(reservation);
       const callIndex: unknown = pending.props.call_index;
       const inputKey = this.inputKey(pending.ctx, pending.toolName ?? 'unknown', key, requestState);
       const shared =
@@ -2059,6 +2064,7 @@ class Connection {
         start,
         serverName,
         coarseKey,
+        scopeKey: questionScope,
         requestId: pending.ctx.eventRequestId,
         write: question?.write,
         requestedFields: undefined as string[] | undefined,
@@ -2456,6 +2462,7 @@ function elicitationCompleted(
     toolName: string | undefined;
     requestId: string | undefined;
     requestedFields: string[] | undefined;
+    inputServerName?: string;
     write?: QuestionWrite | undefined;
   },
 ): void {
@@ -2477,6 +2484,7 @@ function elicitationCompleted(
   if (
     e.requestedFields &&
     e.write?.accepted === true &&
+    (e.inputServerName === undefined || inputNamesAllowed(e.inputServerName)) &&
     resolveCapture([state.config.captureContent, wrapped.options.captureContent]).fallback
   )
     p.requested_fields = e.requestedFields;
