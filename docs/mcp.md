@@ -153,7 +153,7 @@ Every event of a request carries `mcp_session_id` and `mcp_session_id_source` (n
 1. `transport`: the transport's own session ID, as is.
 2. `client_header`: the client's `Mcp-Session-Id` header, only when it is a UUID or 32 hex digits. Any other non-blank header sends no `mcp_session_id` and stops here.
 3. `client_conversation`: the conversation ID the client puts in the request's `params._meta`, under the key for its `client_name` (ignoring ASCII case). `mcp_session_id` is `sha256:` plus the first 16 hex digits of the SHA-256 of `<key>:<value>`; the raw value is never sent or logged.
-4. `inactivity`: a UUID the SDK mints per server name, client name (from any source), OAuth client ID, user (else anonymous ID) and account, kept while that key's requests arrive less than 30 minutes apart; the next one after a longer gap gets a new UUID. Only requests that reach this step count. It needs a `userId`, `anonymousId` or OAuth client ID from `identify`; without one there is no `mcp_session_id`.
+4. `inactivity`: a UUID the SDK mints per server name, client name (from any source), OAuth client ID, user (else anonymous ID) and account, kept while that key's requests arrive less than 30 minutes apart; the next one after a longer gap gets a new UUID. Only requests that reach this step count. It needs a `userId`, `anonymousId` or OAuth client ID from `identify`; a value that is empty or only White_Space counts as absent, and without one there is no `mcp_session_id`.
 
 The client's key is read only for the matching `client_name`, resolved from every source (the User-Agent included) after `identify`; another client's key is ignored.
 
@@ -342,7 +342,7 @@ A run the update starts on the receiving side is an `aiTask` with `triggerSource
 - 2026-07-28 needs `@modelcontextprotocol/server` 2.x. The 1.x line negotiates up to 2025-11-25, and its Streamable HTTP transport rejects a 2026-07-28 `Mcp-Protocol-Version` header before the integration sees the request.
 - `serveStdio` passes no auth info to its servers: over stdio `identify` receives `undefined` as its first argument, as on 1.x; tool calls still include `toolName` and `arguments` in its second argument.
 - State is kept in memory per server name, per process: at most 10,000 entries each for `mcp_client_seen` windows, `inactivity` sessions, remembered clients, call-counter scopes and pending 2026-07-28 elicitations (the oldest is dropped first), and 1,000 argument hashes per scope for `retry_count`. Tool schemas, resource names and templates learned from list responses are kept for the life of the process. Replicas and restarts each report a client once per window and restart their counters ([Setup](#setup)).
-- A 2026-07-28 request that waits for input and is answered 30 minutes or more later starts a new `inactivity` session: the retry carries the new `mcp_session_id`.
+- A 2026-07-28 request that waits for input and is answered 30 minutes or more later starts a new `inactivity` session: the retry carries the new `mcp_session_id` and takes that session's next `call_index`, with no `retry_count`.
 - `resource_name` needs the resource list or template list from a `resources/list` or `resources/templates/list` this process answered; otherwise it is `unknown`.
 
 ## Successful response writes

@@ -1411,6 +1411,60 @@ describe('wrapMcpServer on SDK 2.x: Streamable HTTP', () => {
     });
   });
 
+  it('numbers a late 2026-07-28 input answer in its new session, without a retry', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const analytics = setup();
+    const url = await statelessHttp({});
+    const client = await httpClient(url, {
+      revision: MODERN,
+      elicit: () => {
+        vi.setSystemTime(Date.now() + 31 * 60_000);
+        return { action: 'accept' };
+      },
+    });
+    await client.callTool({ name: 'list_destinations', arguments: { workspace_id: 'w' } });
+    await client.callTool({ name: 'delete_source', arguments: {} });
+    await client.callTool({ name: 'list_destinations', arguments: { workspace_id: 'w' } });
+    const calls = analytics.named('mcp_tool_called').map((e) => e.properties);
+    // The answered leg is the first call of the new session; the next call follows it.
+    expect(calls.map((p) => [p.tool_name, p.call_index, p.retry_count])).toEqual([
+      ['list_destinations', 0, 0],
+      ['delete_source', 0, undefined],
+      ['list_destinations', 1, 0],
+    ]);
+    expect(calls[1]?.mcp_session_id).toBe(calls[2]?.mcp_session_id);
+    expect(calls[1]?.mcp_session_id).not.toBe(calls[0]?.mcp_session_id);
+  });
+
+  it('treats a blank user ID as absent when deriving the session', async () => {
+    const analytics = setup();
+    const url = await statelessHttp({
+      identify: (_auth, ctx) => ({
+        userId: ' ',
+        anonymousId: ctx?.arguments?.workspace_id as string | undefined,
+      }),
+    });
+    const client = await httpClient(url, { revision: LEGACY });
+    for (const workspace of ['anon-a', 'anon-b'])
+      await client.callTool({ name: 'list_destinations', arguments: { workspace_id: workspace } });
+    const calls = analytics.named('mcp_tool_called').map((e) => e.properties);
+    expect(calls[0]?.mcp_session_id).not.toBe(calls[1]?.mcp_session_id);
+    expect(calls.map((p) => [p.call_index, p.retry_count])).toEqual([
+      [0, 0],
+      [0, 0],
+    ]);
+  });
+
+  it('derives no session from a blank user ID alone', async () => {
+    const analytics = setup();
+    const url = await statelessHttp({
+      identify: () => ({ userId: ' ', oauthClientId: ' ' }),
+    });
+    const client = await httpClient(url, { revision: LEGACY });
+    await client.callTool({ name: 'list_destinations', arguments: { workspace_id: 'w' } });
+    expect(props(analytics, 'mcp_tool_called')).not.toHaveProperty('mcp_session_id');
+  });
+
   it('records a 2026-07-28 call cancelled by closing its request stream', async () => {
     const analytics = setup();
     let started!: () => void;

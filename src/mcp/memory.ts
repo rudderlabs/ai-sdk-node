@@ -68,6 +68,8 @@ export interface CallState {
 export interface Position {
   callIndex: number;
   msSincePreviousCall: number | undefined;
+  /** The counter key it was allocated in; reused only where the answer counts in the same one. */
+  counterKey: string | undefined;
 }
 
 /** Learned from registered tools and list responses, per server name. */

@@ -882,7 +882,11 @@ class Connection {
     const conversation = conversationSessionId(ctx.base.client_name, meta);
     let derived = conversation;
     if (!derived) {
-      const [account, user, anon, oauth] = rawIdentity(id);
+      // A blank value (empty or only White_Space) is absent; a present one keeps its raw text.
+      const [account, rawUser, rawAnon, rawOauth] = rawIdentity(id);
+      const [user, anon, oauth] = [rawUser, rawAnon, rawOauth].map((v) =>
+        trimWhiteSpace(v) ? v : '',
+      );
       if (!user && !anon && !oauth) return;
       derived = inactivitySession(
         this.wrapped.state.inactivity,
@@ -890,7 +894,7 @@ class Connection {
           this.server.name,
           str(ctx.base.client_name) ?? '',
           oauth,
-          user || anon,
+          user === '' ? anon : user,
           account,
         ]),
         Date.now(),
@@ -1265,7 +1269,7 @@ class Connection {
       if (parts) {
         const key = JSON.stringify(parts);
         const entry: Scope = this.wrapped.state.scopes.get(key) ?? { calls: 0, last: undefined };
-        if (continued) {
+        if (continued?.counterKey === key) {
           props.call_index = continued.callIndex;
           put(props, 'ms_since_previous_call', continued.msSincePreviousCall);
         } else {
@@ -1274,6 +1278,7 @@ class Connection {
             props.ms_since_previous_call = Math.max(0, start - entry.last);
         }
         entry.last = Math.max(entry.last ?? start, start);
+        // A late answer in a new scope takes the next position there, without counting as a retry.
         if (!answering) {
           const hashKey = JSON.stringify([...parts, hash]);
           const earlier = this.wrapped.state.argHashes.get(hashKey) ?? 0;
@@ -2123,6 +2128,7 @@ class Connection {
             ? {
                 callIndex,
                 msSincePreviousCall: pending.props.ms_since_previous_call as number | undefined,
+                counterKey: JSON.stringify(counterParts(pending.ctx) ?? null),
               }
             : undefined,
       };
