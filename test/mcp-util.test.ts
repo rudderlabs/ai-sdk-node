@@ -15,6 +15,7 @@ import {
   joinIds,
   MAX_LABEL_LENGTH,
   MAX_TEXT_LENGTH,
+  requestedFields,
   resultStats,
   sessionIdFrom,
   templateMatcher,
@@ -330,5 +331,41 @@ describe('agent-text fixture (mcp-agent-text-v0.1.json)', () => {
   it.each(AGENT_TEXT.cases.map((c) => [c.name, c] as const))('%s', (_name, c) => {
     configure({ redact: c.redaction === 'on' });
     expect(agentText(c.text, AGENT_TEXT.max_chars[c.field] ?? 0) ?? null).toBe(c.expected);
+  });
+});
+
+const REQUESTED_FIELDS = JSON.parse(
+  readFileSync(new URL('../spec/fixtures/mcp-requested-fields-v0.1.json', import.meta.url), 'utf8'),
+) as {
+  max_chars: number;
+  max_items: number;
+  cases: { name: string; params: unknown; expected: string[] | null }[];
+};
+
+describe('requested-fields fixture (mcp-requested-fields-v0.1.json)', () => {
+  afterEach(() => configure({ redact: true }));
+
+  it('limits match the SDK', () => {
+    expect(REQUESTED_FIELDS.max_chars).toBe(MAX_LABEL_LENGTH);
+    expect(REQUESTED_FIELDS.max_items).toBe(100);
+  });
+
+  it.each(REQUESTED_FIELDS.cases.map((c) => [c.name, c] as const))('%s', (_name, c) => {
+    expect(requestedFields(c.params) ?? null).toEqual(c.expected);
+  });
+
+  it('runs only the built-in rules, with redaction off or a hook too', () => {
+    const params = {
+      requestedSchema: { properties: { 'ann@example.com': {}, ok: {} } },
+    };
+    configure({ redact: false });
+    expect(requestedFields(params)).toEqual(['ok']);
+    configure({ redact: () => 'hooked' });
+    expect(requestedFields(params)).toEqual(['ok']);
+  });
+
+  it('leaves out a name over 32,000 code points without scanning it', () => {
+    const params = { requestedSchema: { properties: { ['a'.repeat(32_001)]: {}, ok: {} } } };
+    expect(requestedFields(params)).toEqual(['ok']);
   });
 });

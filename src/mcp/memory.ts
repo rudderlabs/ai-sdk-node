@@ -56,6 +56,7 @@ export const memory = {
       start: number;
       requestId: string | undefined;
       position?: Position | undefined;
+      requestedFields?: string[] | undefined;
     }
   >('mcp.inputRequired'),
   /** Expiry timers of MCP Events subscriptions; a timer dropped at the cap is cleared. */

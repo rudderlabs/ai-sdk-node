@@ -1117,6 +1117,53 @@ describe('wrapMcpServer: elicitation (2025-06-18)', () => {
     },
   );
 
+  it('sends requested_fields only with content capture on', async () => {
+    for (const [captureContent, expected] of [
+      [true, ['ok']],
+      [undefined, undefined],
+      [{ callReason: true }, undefined],
+    ] as const) {
+      const server = confirmingServer();
+      const analytics = wrap(server, { captureContent });
+      const client = await connect(server, { capabilities: { elicitation: { form: {} } } });
+      client.setRequestHandler(ElicitRequestSchema, () => ({ action: 'decline' }));
+      await client.callTool({ name: 'create_audience', arguments: {} });
+      expect(props(analytics, 'mcp_elicitation_completed').requested_fields).toEqual(expected);
+      expect(JSON.stringify(analytics.events)).not.toContain('secret-question');
+    }
+  });
+
+  it('sends requested_fields when the client cannot elicit or the server gives up', async () => {
+    const server = confirmingServer();
+    const analytics = wrap(server, { captureContent: true });
+    await (await connect(server)).callTool({ name: 'create_audience', arguments: {} });
+    expect(props(analytics, 'mcp_elicitation_completed')).toMatchObject({
+      error_type: 'invalid_request',
+      requested_fields: ['ok'],
+    });
+    const slow = new McpServer({ name: 'elicit-mcp', version: '1.0.0' });
+    slow.registerTool('ask', { inputSchema: {} }, async () => {
+      await slow.server
+        .elicitInput(
+          {
+            message: 'q',
+            requestedSchema: { type: 'object', properties: { ok: { type: 'boolean' } } },
+          },
+          { timeout: 20 },
+        )
+        .catch(() => undefined);
+      return { content: [] };
+    });
+    const slowAnalytics = wrap(slow, { captureContent: true });
+    const client = await connect(slow, { capabilities: { elicitation: { form: {} } } });
+    client.setRequestHandler(ElicitRequestSchema, () => new Promise(() => undefined));
+    await client.callTool({ name: 'ask', arguments: {} });
+    expect(props(slowAnalytics, 'mcp_elicitation_completed')).toMatchObject({
+      error_type: 'timeout',
+      requested_fields: ['ok'],
+    });
+  });
+
   it('records an error when the client cannot elicit', async () => {
     const server = confirmingServer();
     const analytics = wrap(server);

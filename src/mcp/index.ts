@@ -65,6 +65,7 @@ import {
   clientVersion,
   eventRequestId,
   registeredNames,
+  requestedFields,
   closedList,
   dropOlderThan,
   errorMessage,
@@ -813,6 +814,7 @@ class Connection {
       start: number;
       toolName: string | undefined;
       requestId: string | undefined;
+      requestedFields: string[] | undefined;
     }
   >('mcp.elicitations');
   /** `tools/list` requests, so the response knows which page it is. */
@@ -1554,6 +1556,7 @@ class Connection {
         durationMs,
         toolName: pending.toolName,
         requestId: pending.requestId,
+        requestedFields: pending.requestedFields,
       }),
     );
   }
@@ -1580,6 +1583,7 @@ class Connection {
         durationMs: pending && Date.now() - pending.start,
         toolName,
         requestId: pending?.requestId,
+        requestedFields: pending?.requestedFields,
       });
     }
     return position;
@@ -1611,6 +1615,7 @@ class Connection {
         start: Date.now(),
         toolName: ctx?.toolName,
         requestId: ctx?.eventRequestId,
+        requestedFields: this.capture().fallback ? requestedFields(message.params) : undefined,
       });
     } else if (message.method === 'notifications/cancelled' && isObject(message.params)) {
       // The server gave up on its own elicitation request (timeout or abort).
@@ -1627,6 +1632,7 @@ class Connection {
             durationMs,
             toolName: pending.toolName,
             requestId: pending.requestId,
+            requestedFields: pending.requestedFields,
           }),
         );
       }
@@ -1917,6 +1923,7 @@ class Connection {
       return;
     }
     if (!isObject(result.inputRequests)) return;
+    const capture = this.capture().fallback;
     for (const [key, request] of Object.entries(result.inputRequests)) {
       if ((request as Json | null)?.method !== 'elicitation/create') continue;
       const callIndex: unknown = pending.props.call_index;
@@ -1925,6 +1932,7 @@ class Connection {
         {
           start,
           requestId: pending.ctx.eventRequestId,
+          requestedFields: capture ? requestedFields((request as Json).params) : undefined,
           position:
             typeof callIndex === 'number'
               ? {
@@ -2315,6 +2323,7 @@ function elicitationCompleted(
     durationMs: number | undefined;
     toolName: string | undefined;
     requestId: string | undefined;
+    requestedFields: string[] | undefined;
   },
 ): void {
   const p: Json = { ...(ctx?.base ?? { server_name: serverInfo(wrapped.low).name }) };
@@ -2324,6 +2333,7 @@ function elicitationCompleted(
   put(p, 'request_id', e.requestId);
   if (e.durationMs !== undefined) p.duration_ms = Math.round(e.durationMs);
   put(p, 'error_type', e.errorType);
+  if (e.requestedFields) p.requested_fields = e.requestedFields;
   send(
     ctx ?? { wrapped, userId: undefined, anonymousId: undefined },
     'mcp_elicitation_completed',
@@ -2520,6 +2530,12 @@ export function wrapMcpServer<S extends McpServerLike>(
                 durationMs: undefined,
                 toolName: ctx?.toolName,
                 requestId: ctx?.eventRequestId,
+                requestedFields: resolveCapture([
+                  state.config.captureContent,
+                  wrapped.options.captureContent,
+                ]).fallback
+                  ? requestedFields(args[0])
+                  : undefined,
               }),
             );
           throw err;

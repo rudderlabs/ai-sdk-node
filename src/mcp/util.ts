@@ -186,6 +186,28 @@ export function registeredNames(keys: readonly string[], schema: unknown): strin
   return [...new Set(cleaned)].slice(0, MAX_LIST_ITEMS);
 }
 
+/**
+ * `requested_fields` of a form elicitation (spec/fixtures/mcp-requested-fields-v0.1.json): the
+ * top-level property names of its `requestedSchema` in code point order, each cut to
+ * {@link MAX_LABEL_LENGTH} code points, deduplicated, at most {@link MAX_LIST_ITEMS}. The server
+ * builds this schema at call time, so a name the built-in rules would mask, whole or cut, is left out.
+ */
+export function requestedFields(params: unknown): string[] | undefined {
+  if (!isObject(params) || params.mode === 'url') return undefined;
+  const props: unknown = isObject(params.requestedSchema)
+    ? params.requestedSchema.properties
+    : undefined;
+  if (!isObject(props)) return undefined;
+  const out: string[] = [];
+  for (const name of Object.keys(props).sort(byCodePoint)) {
+    if (out.length === MAX_LIST_ITEMS) break;
+    const cut = cap(name, MAX_LABEL_LENGTH);
+    if (maskText(name) !== name || hasSensitive(cut) || cut === out.at(-1)) continue;
+    out.push(cut);
+  }
+  return out.length ? out : undefined;
+}
+
 /** Names for a list property: at most {@link MAX_LIST_ITEMS}, each capped at {@link MAX_LABEL_LENGTH}. */
 export const names = (keys: readonly string[]): string[] =>
   keys.slice(0, MAX_LIST_ITEMS).map((k) => cap(k, MAX_LABEL_LENGTH));

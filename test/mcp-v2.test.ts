@@ -590,6 +590,22 @@ describe.each([LEGACY, MODERN] as const)('wrapMcpServer on SDK 2.x, in memory, %
     },
   );
 
+  it('sends requested_fields of an input_required elicitation only with content capture on', async () => {
+    for (const [captureContent, expected] of [
+      [true, ['ok']],
+      [undefined, undefined],
+      [{ callReason: true }, undefined],
+    ] as const) {
+      const { client, analytics } = await connect(
+        { captureContent },
+        { elicit: () => ({ action: 'decline' }) },
+      );
+      await client.callTool({ name: 'delete_source', arguments: {} });
+      expect(props(analytics, 'mcp_elicitation_completed').requested_fields).toEqual(expected);
+      expect(JSON.stringify(analytics.events)).not.toContain('secret-source');
+    }
+  });
+
   it('matches an elicitation retry without request state by client, user and tool', async () => {
     const { client, analytics } = await connect({}, { elicit: () => ({ action: 'accept' }) });
     await client.callTool({ name: 'confirm', arguments: {} });
