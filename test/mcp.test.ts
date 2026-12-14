@@ -1172,6 +1172,33 @@ describe('wrapMcpServer: elicitation (2025-06-18)', () => {
     expect(p).not.toHaveProperty('requested_fields');
   });
 
+  it('sends requested_fields on a client error reply, and none when no name is left', async () => {
+    for (const [properties, expected] of [
+      [{ ok: { type: 'boolean' } }, ['ok']],
+      [{ 'ann@example.com': { type: 'boolean' } }, undefined],
+      [{}, undefined],
+    ] as const) {
+      const server = new McpServer({ name: 'elicit-mcp', version: '1.0.0' });
+      server.registerTool('ask', { inputSchema: {} }, async () => {
+        const requestedSchema = { type: 'object', properties };
+        await server.server
+          .elicitInput({ message: 'q', requestedSchema } as never)
+          .catch(() => undefined);
+        return { content: [] };
+      });
+      const analytics = wrap(server, { captureContent: true });
+      const client = await connect(server, { capabilities: { elicitation: { form: {} } } });
+      client.setRequestHandler(ElicitRequestSchema, () => {
+        throw new McpError(ErrorCode.InternalError, 'ui crashed');
+      });
+      await client.callTool({ name: 'ask', arguments: {} });
+      const p = props(analytics, 'mcp_elicitation_completed');
+      expect(p).toMatchObject({ error_type: 'invalid_request' });
+      if (expected) expect(p.requested_fields).toEqual(expected);
+      else expect(p).not.toHaveProperty('requested_fields');
+    }
+  });
+
   it('sends requested_fields when the client cannot elicit or the server gives up', async () => {
     const server = confirmingServer();
     const analytics = wrap(server, { captureContent: true });

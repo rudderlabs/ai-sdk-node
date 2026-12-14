@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { sdkV1, sdkV2 } from '../src/mcp/adapters.ts';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { configure } from '../src/index.ts';
 import {
   agentText,
@@ -376,5 +376,16 @@ describe('requested-fields fixture (mcp-requested-fields-v0.1.json)', () => {
   it('leaves out a name over 32,000 code points without scanning it', () => {
     const params = { requestedSchema: { properties: { ['a'.repeat(32_001)]: {}, ok: {} } } };
     expect(requestedFields({ params })).toEqual(['ok']);
+  });
+
+  it('drops overlong names before sorting compares them', () => {
+    const long = 'a'.repeat(200_000);
+    const params = {
+      requestedSchema: { properties: { [`${long}x`]: {}, [`${long}y`]: {}, ok: {} } },
+    };
+    const reads = vi.spyOn(String.prototype, 'codePointAt');
+    onTestFinished(() => reads.mockRestore());
+    expect(requestedFields({ params })).toEqual(['ok']);
+    expect(reads.mock.calls.length).toBeLessThan(1_000);
   });
 });

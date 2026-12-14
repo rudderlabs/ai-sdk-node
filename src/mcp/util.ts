@@ -201,9 +201,11 @@ export function requestedFields(request: unknown): string[] | undefined {
       : undefined;
     if (!isObject(props)) return undefined;
     const out: string[] = [];
-    for (const name of Object.keys(props).sort(byCodePoint)) {
+    // A name over the masking cap is dropped unscanned, before sorting compares it.
+    for (const name of Object.keys(props)
+      .filter((name) => !overMaskCap(name))
+      .sort(byCodePoint)) {
       if (out.length === MAX_LIST_ITEMS) break;
-      // Masking first: it rejects a name over 32,000 code points before the cut expands it.
       if (maskText(name) !== name) continue;
       const cut = cap(name, MAX_LABEL_LENGTH);
       if (hasSensitive(cut) || cut === out.at(-1)) continue;
