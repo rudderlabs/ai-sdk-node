@@ -1,6 +1,7 @@
 import { expect, it } from 'vitest';
 import { startInteraction } from '../src/index.ts';
 import { contentProjection } from '../src/core/capture-value.ts';
+import { withCallDetails } from '../src/core/interaction.ts';
 import { retainedReceivers } from './serializer-heap-reachability.ts';
 import { setup } from './helpers.ts';
 
@@ -69,6 +70,58 @@ it.each(
     i.end();
     if (report !== 'call')
       expect(a.one('lookup_done').properties.value).toEqual({ public: 'visible' });
+  },
+);
+
+it.each([
+  { inline: false, ruled: false },
+  { inline: true, ruled: false },
+  { inline: false, ruled: true },
+])(
+  'tool span capture releases budget-cut bytes (inline=$inline, ruled=$ruled)',
+  async ({ inline, ruled }) => {
+    const analytics = setup({
+      captureContent: true,
+      emitSpans: true,
+      ...(ruled && {
+        eventRules: {
+          tools: { lookup: { event: 'lookup_done', properties: () => ({ ok: true }) } },
+        },
+      }),
+    });
+    const interaction = startInteraction({ userId: 'u' });
+    let bytes: WeakRef<Buffer> | undefined;
+    const result = {
+      calls: 0,
+      toJSON() {
+        this.calls++;
+        const buffer = Buffer.alloc(8 * 1024 * 1024);
+        bytes = new WeakRef(buffer);
+        return { buffer, rows: Array(100_000).fill(0) };
+      },
+    };
+    const captureResolved = (resolve: (value: unknown) => unknown) => {
+      resolve(result);
+    };
+    if (inline) {
+      withCallDetails({ captureResolved }, () =>
+        interaction.recordToolCall(1, [{ id: 't', name: 'lookup', result }]),
+      );
+    } else {
+      interaction.recordToolCall(1, [{ id: 't', name: 'lookup' }]);
+      if (ruled) interaction.pause();
+      withCallDetails({ captureResolved }, () => interaction.recordToolResult('t', { result }));
+    }
+    expect(bytes).toBeDefined();
+    expect(analytics.named('lookup_done')).toHaveLength(0);
+    for (let attempt = 0; attempt < 6; attempt++) {
+      await new Promise((resolve) => setImmediate(resolve));
+      global.gc!();
+    }
+    expect(bytes?.deref() === undefined).toBe(true);
+    expect(result.calls).toBe(1);
+    interaction.end();
+    if (ruled) expect(analytics.one('lookup_done').properties.ok).toBe(true);
   },
 );
 

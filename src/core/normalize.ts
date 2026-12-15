@@ -52,8 +52,11 @@ const MEDIA_TYPES = new Set([
 ]);
 
 /** Native byte buffers and the serialized `{ type: 'Buffer', data: [...] }` shape. */
-function isBytes(v: unknown): boolean {
-  if (v instanceof ArrayBuffer || ArrayBuffer.isView(v)) return true;
+function isBytes(v: unknown, byteViews?: WeakSet<object>): boolean {
+  const native = byteViews
+    ? v !== null && typeof v === 'object' && byteViews.has(v)
+    : v instanceof ArrayBuffer || ArrayBuffer.isView(v);
+  if (native) return true;
   if (!isObject(v)) return false;
   const byte = (n: unknown): boolean =>
     Number.isInteger(n) && (n as number) >= 0 && (n as number) <= 255;
@@ -66,7 +69,11 @@ function isBytes(v: unknown): boolean {
  * `mime_type`, `mimeType`, `media_type`, `mediaType` or `source_type` key, or a media
  * `type`) loses its `data`, `bytes`, `base64` and `b64_json` keys.
  */
-function stripNormal(value: unknown, shared?: WeakMap<object, unknown>): unknown {
+function stripNormal(
+  value: unknown,
+  shared?: WeakMap<object, unknown>,
+  byteViews?: WeakSet<object>,
+): unknown {
   if (typeof value === 'string') {
     const uri = DATA_URI.exec(value);
     return uri ? `data:${uri[1] ?? ''}` : value;
@@ -88,8 +95,8 @@ function stripNormal(value: unknown, shared?: WeakMap<object, unknown>): unknown
     const indices = shared && reportArrayIndices.get(value);
     value.forEach((item: unknown, index) => {
       const key = indices?.[index] ?? index;
-      const bytes = isBytes(item);
-      const stripped = bytes ? undefined : stripNormal(item, shared);
+      const bytes = isBytes(item, byteViews);
+      const stripped = bytes ? undefined : stripNormal(item, shared, byteViews);
       note(key, item, stripped);
       if (!bytes) items.push(stripped);
     });
@@ -97,9 +104,9 @@ function stripNormal(value: unknown, shared?: WeakMap<object, unknown>): unknown
   } else {
     out = Object.fromEntries(
       Object.entries(value)
-        .filter(([key, item]) => !isBytes(item) && !(media && PAYLOAD_KEYS.has(key)))
+        .filter(([key, item]) => !isBytes(item, byteViews) && !(media && PAYLOAD_KEYS.has(key)))
         .map(([key, item]) => {
-          const stripped = stripNormal(item, shared);
+          const stripped = stripNormal(item, shared, byteViews);
           note(key, item, stripped);
           return [key, stripped];
         }),
@@ -544,8 +551,12 @@ export function stripEntry(value: unknown, bag: object): { present: boolean; val
 }
 
 /** {@link stripBinary} of an already captured value, each distinct container stripped once (see `shared`). */
-export function stripShared(value: unknown, shared: WeakMap<object, unknown>): unknown {
-  return isBytes(value) ? undefined : stripNormal(value, shared);
+export function stripShared(
+  value: unknown,
+  shared: WeakMap<object, unknown>,
+  byteViews?: WeakSet<object>,
+): unknown {
+  return isBytes(value, byteViews) ? undefined : stripNormal(value, shared, byteViews);
 }
 
 /** {@link stripBinary} of each entry on its own, so each has its own budget; undefined entries go. */

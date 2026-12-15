@@ -30,27 +30,17 @@ interface Resolved {
 
 export type ReportCopy = (value: object) => ReportValue | undefined;
 
-type ReportOverride = ReportValue | { partial: unknown; shared: WeakMap<object, unknown> };
-const reportOverrides = new WeakMap<WeakMap<object, unknown>, WeakMap<object, ReportOverride>>();
-
-function reportOf(value: unknown, shared: WeakMap<object, unknown>): ReportValue {
-  const stripped = stripShared(value, shared);
-  return { value: stripped, placeholder: typeof value === 'string' && value !== stripped };
-}
+const reportOverrides = new WeakMap<WeakMap<object, unknown>, WeakMap<object, ReportValue>>();
 
 export function rememberedReportCopy(
   remembered: WeakMap<object, unknown> | undefined,
   value: object,
 ): ReportValue | undefined {
   if (!remembered) return undefined;
-  const overrides = reportOverrides.get(remembered);
-  const override = overrides?.get(value);
-  if (override && 'partial' in override) {
-    const report = reportOf(override.partial, override.shared);
-    overrides?.set(value, report);
-    return report;
-  }
-  return override ?? (remembered.has(value) ? { value: remembered.get(value) } : undefined);
+  return (
+    reportOverrides.get(remembered)?.get(value) ??
+    (remembered.has(value) ? { value: remembered.get(value) } : undefined)
+  );
 }
 
 interface RuleCapture {
@@ -322,6 +312,7 @@ export function captureValue<T = unknown>(
   rule?: RuleCapture,
 ): T {
   const toolCache = cache instanceof WeakMap ? undefined : cache?.toolValues;
+  const byteViews = toolCache && new WeakSet<object>();
   const seeded = new Map<object, Resolved>(
     captured instanceof WeakMap
       ? []
@@ -416,7 +407,7 @@ export function captureValue<T = unknown>(
     ) {
       const saved = seeded.get(value);
       if (saved) return saved;
-      const delivered = dispatch ? rule.deliveredCopy?.(value) : undefined;
+      const delivered = rule.deliveredCopy?.(value);
       if (delivered) return { value: delivered.value, json: delivered.value };
     }
     const ownReport = object && dispatch ? rule?.reportCopy?.(value) : undefined;
@@ -433,6 +424,7 @@ export function captureValue<T = unknown>(
     }
     if (ArrayBuffer.isView(value) || value instanceof ArrayBuffer) {
       // Native bytes remain in the pass view only. Sizing converts them without toJSON.
+      byteViews?.add(value);
       return { value, json: value };
     }
     if (running.has(value)) return { value: null, json: null };
@@ -708,10 +700,14 @@ export function captureValue<T = unknown>(
     },
   };
   const shared = new WeakMap<object, unknown>();
+  const reportOf = (value: unknown): ReportValue => {
+    const stripped = stripShared(value, shared, byteViews);
+    return { value: stripped, placeholder: typeof value === 'string' && value !== stripped };
+  };
   const copyOf: ReportCopy = (value) => {
     const output = memo.get(value) ?? partial?.get(value);
-    if (output) return reportOf(output.value, shared);
-    return sized?.has(value) ? reportOf(resolve(value), shared) : undefined;
+    if (output) return reportOf(output.value);
+    return sized?.has(value) ? reportOf(resolve(value)) : undefined;
   };
   try {
     const resolved = resolve(value);
@@ -721,18 +717,18 @@ export function captureValue<T = unknown>(
     // re-walk it with their own budget and depth cap.
     if (toolCache) {
       let overrides = reportOverrides.get(toolCache);
-      const override = (key: object, report: ReportOverride): void => {
+      const override = (key: object, report: ReportValue): void => {
         if (!overrides) reportOverrides.set(toolCache, (overrides = new WeakMap()));
         overrides.set(key, report);
       };
       for (const [key, output] of memo) {
-        const report = reportOf(output.value, shared);
+        const report = reportOf(output.value);
         toolCache.set(key, report.value);
         if (report.placeholder) override(key, report);
         else overrides?.delete(key);
       }
       for (const [key, output] of partial ?? [])
-        if (!memo.has(key) && !toolCache.has(key)) override(key, { partial: output.value, shared });
+        if (!memo.has(key) && !toolCache.has(key)) override(key, reportOf(output.value));
     } else if (cache instanceof WeakMap) {
       for (const [key, output] of memo) cache.set(key, stripShared(output.value, shared));
     }

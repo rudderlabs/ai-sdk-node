@@ -220,6 +220,32 @@ it('MCP in-memory writes reuse a delivered child also returned by its parent ser
   }
 });
 
+it('MCP rule serializer returns reuse delivered identities without redispatch', async () => {
+  const toJSON = vi.fn(() => ({ display: 'public' }));
+  const shared = { display: 'public', private: 'HIDDEN', toJSON };
+  const h = await harness(false, 'memory', () => ({
+    direct: shared,
+    projected: { toJSON: () => shared },
+  }));
+  try {
+    await h.call(1);
+    const write = h.t.send({
+      jsonrpc: '2.0',
+      id: 1,
+      result: { content: [], structuredContent: { toJSON: () => shared } },
+    });
+    h.release();
+    await write;
+    await tick();
+    const properties = h.a.one('lookup_done').properties;
+    expect(properties.direct).toEqual({ display: 'public' });
+    expect(properties.projected).toEqual({ display: 'public' });
+    expect(toJSON).toHaveBeenCalledOnce();
+  } finally {
+    await h.close();
+  }
+});
+
 it('MCP delayed identity does not read result before when()', async () => {
   let identify!: (identity: { userId: string }) => void;
   const identity = new Promise<{ userId: string }>((resolve) => (identify = resolve));

@@ -730,12 +730,12 @@ describe('wrapMcpServer: request_context', () => {
 });
 
 describe('wrapMcpServer: declared tool events and capability requests', () => {
-  it('does not redispatch a delivered identity returned by a rule serializer', async () => {
+  it('does not redispatch an undelivered identity returned by a rule serializer', async () => {
     const shared = { display: 'safe', toJSON: () => ({ value: 'PRIVATE' }) };
     const server = new McpServer({ name: 'projection-mcp', version: '1.0.0' });
     server.registerTool('lookup', {}, () => ({
       content: [],
-      structuredContent: { toJSON: () => shared },
+      structuredContent: { display: 'delivered' },
     }));
     const analytics = wrap(server, {
       eventRules: {
