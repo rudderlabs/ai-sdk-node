@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import shipped from '../spec/model-prices-v1.json' with { type: 'json' };
 import {
   clearPrices,
+  configure,
   estimateCost,
   registerPrice,
   startInteraction,
@@ -32,7 +33,21 @@ const call = (over: Partial<LlmCall> = {}): LlmCall => ({
 });
 
 beforeEach(() => clearPrices());
-afterEach(() => setDefaultPrices([]));
+afterEach(() => {
+  configure({ defaultPrices: true });
+  setDefaultPrices([]);
+});
+
+it('uses default prices only when enabled', () => {
+  setDefaultPrices([entry('m')]);
+  configure({ defaultPrices: false });
+  expect(estimateCost('openai', 'm', 1e6, 0)).toBeUndefined();
+  registerPrice('m', { inputPerMtok: 3, outputPerMtok: 8 });
+  expect(estimateCost('openai', 'm', 1e6, 0)).toBe(3);
+  clearPrices();
+  configure({ defaultPrices: true });
+  expect(estimateCost('openai', 'm', 1e6, 0)).toBe(2);
+});
 
 describe('the shipped table', () => {
   it.each([
