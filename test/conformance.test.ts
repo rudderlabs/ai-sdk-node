@@ -97,6 +97,7 @@ interface Scenario {
     emit_task_started?: boolean;
     tool_breakdown?: boolean;
     identity_from_cookies?: boolean;
+    default_prices?: boolean;
     redact?: boolean;
     event_rules?: { tools: Record<string, string | FixtureToolRule> };
     azure_deployment_models?: Record<string, string>;
@@ -1021,6 +1022,7 @@ describe('cross-SDK conformance fixture', () => {
       emitTaskStarted: scenario.config.emit_task_started ?? false,
       toolBreakdown: scenario.config.tool_breakdown ?? false,
       identityFromCookies: scenario.config.identity_from_cookies ?? true,
+      defaultPrices: scenario.config.default_prices ?? true,
       redact: scenario.config.redact ?? true,
       eventRules: eventRules(scenario.config.event_rules),
       classifier: classifier(scenario.config.classifier),

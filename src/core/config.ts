@@ -25,6 +25,8 @@ export interface ConfigureOptions {
    * {@link clearPrices} first to start from an empty table.
    */
   prices?: Record<string, ModelPrice>;
+  /** Use the SDK's default list prices when no cost was reported or registered. On by default. */
+  defaultPrices?: boolean;
   /**
    * Prices each successful model call in your own credits: `(call) => credits`, given the call's
    * provider, model, tokens, USD cost and app-set fields. Return a number >= 0, or `undefined` when
@@ -225,6 +227,7 @@ export function configure(options: ConfigureOptions = {}): void {
   if ('flushOnExit' in options) state.config.flushOnExit = options.flushOnExit ?? true;
   if ('serverFeedback' in options) state.config.serverFeedback = options.serverFeedback ?? true;
   if ('prices' in options) registerPrices(options.prices);
+  if ('defaultPrices' in options) state.config.defaultPrices = options.defaultPrices ?? true;
   if ('credits' in options) state.config.credits = options.credits ?? null;
   if (azureDeploymentModels) state.config.azureDeploymentModels = azureDeploymentModels;
   if (sampleRates) state.config.sampleRates = sampleRates;

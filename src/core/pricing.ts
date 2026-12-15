@@ -295,6 +295,7 @@ function lookupPrice(
   if (slash >= 0 && slash < m.length - 1) candidates.push(m.slice(slash + 1));
   const registered = bestPrice(state.prices, p, candidates);
   if (registered) return { price: registered, source: 'registered' };
+  if (!state.config.defaultPrices) return undefined;
   const fallback = bestDefaultPrice(p, candidates);
   return fallback && { price: fallback, source: 'default' };
 }
@@ -362,7 +363,7 @@ export function reportedCost(value: unknown): number | undefined {
 
 /**
  * Estimates the cost of a call in USD from a registered price, else the SDK's default list
- * prices. `inputTokens` includes cached and cache-write
+ * prices if enabled. `inputTokens` includes cached and cache-write
  * tokens; `cacheWrite1hTokens` is the part of `cacheWriteTokens` written to the 1-hour cache.
  * Applies the price's long-context rates, the service tier's multiplier and, when every kind
  * used is priced, server-tool fees. Returns `undefined` for an unpriced model so totals are
