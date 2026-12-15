@@ -16,6 +16,23 @@
 - SDK-5992: per-event sampling with stable interaction draws and `sample_rate` on kept events; answers remain unsampled by default.
 - SDK-5991: repeated pause/resume segments, JSON snapshot restoration and optional `ai_task_started` for new background runs.
 
+## [0.21.0](https://github.com/rudderlabs/ai-sdk-node/compare/v0.20.0...v0.21.0) (2026-12-15)
+
+
+### Features
+
+* **pricing:** let registered prices win over a reported cost [SDK-7695] ([#239](https://github.com/rudderlabs/ai-sdk-node/issues/239)) ([84099ce](https://github.com/rudderlabs/ai-sdk-node/commit/84099ce0ab2398bfd9cd21894414562f89f78c63))
+
+
+### Miscellaneous
+
+* align publish jobs and verify each release [SDK-7637, SDK-7638] ([#231](https://github.com/rudderlabs/ai-sdk-node/issues/231)) ([06a3ab8](https://github.com/rudderlabs/ai-sdk-node/commit/06a3ab8f1fcca1f57f0d11de3ea20b37bc1e3705))
+
+
+### Documentation
+
+* note that tool-rule properties send the report-time copy ([#242](https://github.com/rudderlabs/ai-sdk-node/issues/242)) ([e164e23](https://github.com/rudderlabs/ai-sdk-node/commit/e164e23d83b9ffbea01f9ae4e199862d8a1cbbc2))
+
 ## [0.20.0](https://github.com/rudderlabs/ai-sdk-node/compare/v0.19.2...v0.20.0) (2026-12-15)
 
 
