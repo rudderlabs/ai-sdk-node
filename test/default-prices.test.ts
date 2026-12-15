@@ -424,9 +424,9 @@ describe('cost_source', () => {
   it.each([undefined, 0])(
     'prices the merged call when the reporting twin arrives during the wrapper hook (explicit credits %s)',
     (explicitCredits) => {
-      const credits = vi.fn(({ costSource, inputTokens }: CreditCall) => {
+      const credits = vi.fn(({ costSource, inputTokens, serviceTier }: CreditCall) => {
         if (costSource === 'registered') i.recordCall(span);
-        return inputTokens;
+        return serviceTier === 'fast' ? inputTokens * 2 : inputTokens;
       });
       const a = setup({ emitLlmCalls: true, credits });
       registerPrice('m', { inputPerMtok: 2, outputPerMtok: 0 });
@@ -435,12 +435,20 @@ describe('cost_source', () => {
         responseId: 'twin',
         startedAt: 100,
         inputTokens: 10,
+        serviceTier: 'priority',
         costUsd: 0.5,
         credits: explicitCredits,
         callPurpose: 'answer',
       });
       const i = startInteraction({ userId: 'u' });
-      i.recordCall(call({ integration: 'openai', inputTokens: 100, responseId: 'twin' }));
+      i.recordCall(
+        call({
+          integration: 'openai',
+          inputTokens: 100,
+          responseId: 'twin',
+          serviceTier: 'default',
+        }),
+      );
       i.end();
       const amounts = { cost_usd: 0.5, cost_source: 'reported', credits: explicitCredits ?? 100 };
       expect(a.named('ai_llm_response_received').map((event) => event.properties)).toMatchObject([
@@ -460,10 +468,58 @@ describe('cost_source', () => {
             inputTokens: 100,
             costUsd: 0.5,
             costSource: 'reported',
+            serviceTier: 'standard',
             callPurpose: 'answer',
           }),
         );
       } else expect(credits).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  const failureOrders = ['wrapper first', 'span first', 'overlap', 'overlap with explicit zero'];
+  it.each(
+    failureOrders.flatMap((order) => ['throw', 'NaN'].map((failure) => ({ order, failure }))),
+  )(
+    'merged hook failure ($failure, $order) adds no credits and preserves explicit zero',
+    ({ order, failure }) => {
+      const a = setup({
+        emitLlmCalls: true,
+        credits: ({ costSource, inputTokens }) => {
+          if (costSource === 'registered' && order.startsWith('overlap')) i.recordCall(span);
+          if (costSource !== 'reported' || inputTokens !== 100) return inputTokens;
+          if (order === 'overlap with explicit zero')
+            i.recordCall({ ...span, callPurpose: 'answer', credits: 0 });
+          if (failure === 'throw') throw new Error('credits hook failed');
+          return NaN;
+        },
+      });
+      registerPrice('m', { inputPerMtok: 2, outputPerMtok: 0 });
+      const span = call({
+        integration: 'tracing',
+        startedAt: 100,
+        inputTokens: 10,
+        responseId: 'twin',
+        costUsd: 0.5,
+      });
+      const wrapper = call({ integration: 'openai', inputTokens: 100, responseId: 'twin' });
+      const i = startInteraction({ userId: 'u' });
+      if (order === 'span first') i.recordCall(span);
+      i.recordCall(wrapper);
+      if (order === 'wrapper first') i.recordCall(span);
+      i.end();
+
+      const response = a.response();
+      const amounts = { cost_usd: 0.5, cost_source: 'reported', input_tokens: 100 };
+      const expected = order === 'overlap with explicit zero' ? 0 : undefined;
+      expect(response.total_credits).toBe(expected);
+      expect(response.usage_breakdown).toMatchObject([amounts]);
+      const [usage] = response.usage_breakdown as Array<Record<string, unknown>>;
+      expect(usage?.credits).toBe(expected);
+      if (order.startsWith('overlap')) {
+        const event = a.one('ai_llm_response_received').properties;
+        expect(event).toMatchObject(amounts);
+        expect(event.credits).toBe(expected);
+      }
     },
   );
 

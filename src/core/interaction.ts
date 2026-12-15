@@ -1944,8 +1944,8 @@ export class Interaction {
       retained.pricingRevision = (retained.pricingRevision ?? 0) + 1;
     }
 
-    // What the latest attempt priced: a retry can move past the merged basis and metadata.
-    let priced:
+    // The latest attempt's basis, even on failure, supersedes stale credits from a twin's hook.
+    let attempted:
       { b: typeof basis; meta: typeof merged; reportedCost: number | undefined } | undefined;
     const price = (b: typeof basis, calls: number): number | undefined => {
       if (!hook || b.errorType || !b.usageKnown || (!repeat && call.errorType)) return undefined;
@@ -1984,7 +1984,7 @@ export class Interaction {
             ...meta,
           };
           const sent = retryInput ?? initialInput;
-          priced = {
+          attempted = {
             b,
             meta,
             reportedCost: sent.costSource === 'reported' ? sent.costUsd : undefined,
@@ -2006,8 +2006,6 @@ export class Interaction {
               }
               currentInput = {
                 ...initialInput,
-                model: initialInput.model ?? twin.model,
-                serviceTier: twin.serviceTier ?? initialInput.serviceTier,
                 costUsd: twin.costUsd,
                 costSource: 'reported',
                 callCount: Math.max(calls, twin.callCount),
@@ -2091,7 +2089,7 @@ export class Interaction {
       costSource: costUsd === undefined ? undefined : costSource,
       credits,
       creditsExplicit,
-      ...(priced?.meta ?? merged),
+      ...(attempted?.meta ?? merged),
       latencyMs: timed ? Math.round(endedAt - startedAt) : undefined,
       timeToFirstTokenMs:
         timed &&
@@ -2137,7 +2135,7 @@ export class Interaction {
       if (earlier) {
         this.#holdFirstToken(earlier, answerFirstTokenAt);
         if (earlier.fromSpan !== fromSpan && !earlier.matched) {
-          this.#mergeTwin(earlier, recorded, priced?.reportedCost);
+          this.#mergeTwin(earlier, recorded, attempted?.reportedCost);
           return !fromSpan;
         } else {
           const repriced =
@@ -2157,7 +2155,7 @@ export class Interaction {
           }
           if (!earlier.creditsExplicit) {
             earlier.credits =
-              repeat || repriced || (hook && priced?.b === earlier)
+              repeat || repriced || (hook && attempted?.b === earlier)
                 ? recorded.credits
                 : (earlier.credits ?? recorded.credits);
             earlier.creditsExplicit = recorded.creditsExplicit;
@@ -2172,7 +2170,7 @@ export class Interaction {
     const twin = this.#twin(call, fromSpan, startedAt, endedAt);
     if (twin) {
       this.#holdFirstToken(twin, answerFirstTokenAt);
-      this.#mergeTwin(twin, recorded, priced?.reportedCost);
+      this.#mergeTwin(twin, recorded, attempted?.reportedCost);
       return !fromSpan;
     }
     this.#callCount++;
@@ -2242,7 +2240,7 @@ export class Interaction {
   #mergeTwin(
     kept: RecordedCall,
     later: RecordedCall,
-    pricedReportedCost: number | undefined,
+    attemptedReportedCost: number | undefined,
   ): void {
     if (this.#answerSource === later) this.#answerSource = kept;
     if (this.#spanResponseSource === later) this.#spanResponseSource = kept;
@@ -2250,7 +2248,7 @@ export class Interaction {
     this.#callSeq += Math.max(0, later.callCount - kept.callCount);
     kept.pricingRevision = (kept.pricingRevision ?? 0) + 1;
     const named = !nonEmpty(kept.agentName);
-    mergeTwin(kept, later, pricedReportedCost);
+    mergeTwin(kept, later, attemptedReportedCost);
     if (named && nonEmpty(kept.agentName)) this.#restampCall(kept);
     // Without advancing the count, replace a generic app hint with the latest specific error hint.
     if (
@@ -4266,7 +4264,7 @@ function creditedTotal(calls: readonly RecordedCall[]): number | undefined {
 function mergeTwin(
   kept: RecordedCall,
   later: RecordedCall,
-  pricedReportedCost: number | undefined,
+  attemptedReportedCost: number | undefined,
 ): void {
   // Capture reported amounts before authoritative usage replaces either report's pricing.
   const reportedCost = later.costExplicit
@@ -4280,7 +4278,6 @@ function mergeTwin(
       ? kept.credits
       : undefined;
   const keptReportedCredits = kept.costExplicit && !later.costExplicit ? kept.credits : undefined;
-  const keptReportedCreditsExplicit = keptReportedCredits !== undefined && kept.creditsExplicit;
   kept.matched = true;
   kept.spanId ??= later.spanId;
   kept.spanSource ??= later.spanSource;
@@ -4348,15 +4345,10 @@ function mergeTwin(
     kept.costExplicit = true;
     kept.costSource = 'reported';
     kept.serverToolCostUsd = undefined;
-    if (!kept.creditsExplicit) {
-      if (later.creditsExplicit || pricedReportedCost === reportedCost) {
-        kept.credits = later.credits;
-        kept.creditsExplicit = later.creditsExplicit;
-      } else {
-        kept.credits = keptReportedCredits;
-        kept.creditsExplicit = keptReportedCreditsExplicit;
-      }
-    }
+    kept.credits =
+      reportedCredits ??
+      (attemptedReportedCost === reportedCost ? later.credits : keptReportedCredits);
+    kept.creditsExplicit = reportedCredits !== undefined;
   } else if (kept.credits === undefined && !kept.usageKnown) {
     kept.credits = later.credits;
     kept.creditsExplicit = later.creditsExplicit;
