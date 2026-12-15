@@ -48,7 +48,7 @@ import {
 import { samplingProperties } from './sample.js';
 import { answerEnd, normalizeToolErrorType, statusForErrorType } from './errors.js';
 import { appValues, mergeAppMaps, ownCopy, stripBinary } from './normalize.js';
-import { creditsOf, priceCall, round8, type CostSource } from './pricing.js';
+import { creditsOf, priceCall, round8, type CostSource, type CreditCall } from './pricing.js';
 import {
   canonicalModel,
   isVersionOf,
@@ -1950,6 +1950,7 @@ export class Interaction {
     const price = (b: typeof basis, calls: number): number | undefined => {
       if (!hook || b.errorType || !b.usageKnown || (!repeat && call.errorType)) return undefined;
       let meta = merged;
+      let retryInput: CreditCall | undefined;
       for (let attempt = 0; attempt < 3; attempt++) {
         if (b.errorType || !b.usageKnown) return undefined;
         if (retained?.creditsExplicit && !replacesTwin) return retained.credits;
@@ -1968,28 +1969,64 @@ export class Interaction {
               ? other.costUsd
               : undefined;
           const source = twinCost === undefined ? b.costSource : 'reported';
-          const hookCost = twinCost ?? b.costUsd;
-          priced = { b, meta, reportedCost: source === 'reported' ? hookCost : undefined };
+          const initialInput: CreditCall = {
+            provider: b.provider,
+            model: b.rawModel ?? b.model,
+            inputTokens: b.inputTokens,
+            outputTokens: b.outputTokens,
+            reasoningTokens: b.reasoningTokens,
+            cachedInputTokens: b.cachedInputTokens,
+            cacheWriteTokens: b.cacheWriteTokens,
+            serviceTier: b.serviceTier,
+            costUsd: twinCost ?? b.costUsd,
+            ...(source && { costSource: source }),
+            callCount: calls,
+            ...meta,
+          };
+          const sent = retryInput ?? initialInput;
+          priced = {
+            b,
+            meta,
+            reportedCost: sent.costSource === 'reported' ? sent.costUsd : undefined,
+          };
           const raw = withCallDetails({ ...currentCallDetails(), wrapperSpan: undefined }, () =>
-            hook({
-              provider: b.provider,
-              model: b.rawModel ?? b.model,
-              inputTokens: b.inputTokens,
-              outputTokens: b.outputTokens,
-              reasoningTokens: b.reasoningTokens,
-              cachedInputTokens: b.cachedInputTokens,
-              cacheWriteTokens: b.cacheWriteTokens,
-              serviceTier: b.serviceTier,
-              costUsd: hookCost,
-              ...(source && { costSource: source }),
-              callCount: calls,
-              ...meta,
-            }),
+            hook({ ...sent }),
           );
           if (raw != null && creditsOf(raw) === undefined)
             throw new TypeError(
               'credits must return a finite non-negative number, null or undefined',
             );
+          if (!retained && !fromSpan && !costExplicit && responseKey) {
+            const twin = this.#seen.get(responseKey);
+            let currentInput = initialInput;
+            if (twin?.fromSpan && !twin.matched && twin.costSource === 'reported') {
+              if (twin.creditsExplicit) {
+                creditsExplicit = true;
+                return twin.credits;
+              }
+              currentInput = {
+                ...initialInput,
+                model: initialInput.model ?? twin.model,
+                serviceTier: twin.serviceTier ?? initialInput.serviceTier,
+                costUsd: twin.costUsd,
+                costSource: 'reported',
+                callCount: Math.max(calls, twin.callCount),
+                agentName: twin.agentName ?? initialInput.agentName,
+                callPurpose: twin.callPurpose ?? initialInput.callPurpose,
+                fallbackUsed: twin.fallbackUsed ?? initialInput.fallbackUsed,
+                byok: twin.byok ?? initialInput.byok,
+              };
+            }
+            if (
+              currentInput !== sent &&
+              (Object.keys({ ...sent, ...currentInput }) as Array<keyof CreditCall>).some(
+                (key) => currentInput[key] !== sent[key],
+              )
+            ) {
+              retryInput = currentInput;
+              continue;
+            }
+          }
           if (version === retained?.pricingRevision) return creditsOf(raw);
           // Rebuild the prospective final basis; a nested result may use discarded usage.
           if (retained) {

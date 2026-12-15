@@ -13,6 +13,7 @@ import {
   modelPriceOf,
   setDefaultPrices,
   SHIPPED_DEFAULT_PRICES,
+  type CreditCall,
   type DefaultPriceEntry,
 } from '../src/core/pricing.ts';
 import { setup } from './helpers.ts';
@@ -420,24 +421,51 @@ describe('cost_source', () => {
     },
   );
 
-  it('uses the reporting twin’s credits if it arrived during the wrapper hook', () => {
-    const a = setup({
-      emitLlmCalls: true,
-      credits: ({ costUsd }) => {
-        if (costUsd === 2) i.recordCall(span);
-        return costUsd;
-      },
-    });
-    registerPrice('m', { inputPerMtok: 2, outputPerMtok: 0 });
-    const span = call({ integration: 'tracing', costUsd: 7, responseId: 'twin', startedAt: 100 });
-    const i = startInteraction({ userId: 'u' });
-    i.recordCall(call({ integration: 'openai', inputTokens: 1e6, responseId: 'twin' }));
-    i.end();
-    expect(a.response()).toMatchObject({ total_cost_usd: 7, total_credits: 7 });
-    expect(a.named('ai_llm_response_received').map((event) => event.properties)).toMatchObject([
-      { cost_usd: 7, cost_source: 'reported', credits: 7 },
-    ]);
-  });
+  it.each([undefined, 0])(
+    'prices the merged call when the reporting twin arrives during the wrapper hook (explicit credits %s)',
+    (explicitCredits) => {
+      const credits = vi.fn(({ costSource, inputTokens }: CreditCall) => {
+        if (costSource === 'registered') i.recordCall(span);
+        return inputTokens;
+      });
+      const a = setup({ emitLlmCalls: true, credits });
+      registerPrice('m', { inputPerMtok: 2, outputPerMtok: 0 });
+      const span = call({
+        integration: 'tracing',
+        responseId: 'twin',
+        startedAt: 100,
+        inputTokens: 10,
+        costUsd: 0.5,
+        credits: explicitCredits,
+        callPurpose: 'answer',
+      });
+      const i = startInteraction({ userId: 'u' });
+      i.recordCall(call({ integration: 'openai', inputTokens: 100, responseId: 'twin' }));
+      i.end();
+      const amounts = { cost_usd: 0.5, cost_source: 'reported', credits: explicitCredits ?? 100 };
+      expect(a.named('ai_llm_response_received').map((event) => event.properties)).toMatchObject([
+        { ...amounts, input_tokens: 100 },
+      ]);
+      expect(a.response()).toMatchObject({
+        total_input_tokens: 100,
+        total_cost_usd: 0.5,
+        total_cost_source: 'reported',
+        total_credits: amounts.credits,
+        usage_breakdown: [{ ...amounts, input_tokens: 100 }],
+      });
+      if (explicitCredits === undefined) {
+        expect(credits).toHaveBeenCalledTimes(3);
+        expect(credits).toHaveBeenLastCalledWith(
+          expect.objectContaining({
+            inputTokens: 100,
+            costUsd: 0.5,
+            costSource: 'reported',
+            callPurpose: 'answer',
+          }),
+        );
+      } else expect(credits).toHaveBeenCalledTimes(1);
+    },
+  );
 
   it.each([
     [false, false],
