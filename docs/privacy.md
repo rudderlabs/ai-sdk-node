@@ -67,6 +67,7 @@ App message context (including pause snapshots), response extra properties, acti
 Custom content names such as `promptText`, `PromptText` and `prompt-text` follow the same capture rule as `prompt_text`; warnings name the original key once. Unrelated metadata such as `promptLength` and `cardKinds` is kept.
 
 - `maskText(text): string | undefined` from `@rudderstack/ai` applies the same patterns to text you send yourself, such as free text a [declared tool event](events.md#declared-tool-events) rule's `properties` returns: the SDK sends those as returned. It ignores `configure({ redact })` and the hooks; `undefined` means the text is over 32,000 code points, which you should not send.
+- A value `properties` returns from a reported argument or result is sent as its report-time copy. Changes made after the report, including keys the rule deletes, are not sent; build a new object to change what is sent.
 
 ## Captured serializers
 
