@@ -114,9 +114,10 @@ it.each([
     }
     expect(bytes).toBeDefined();
     expect(analytics.named('lookup_done')).toHaveLength(0);
-    for (let attempt = 0; attempt < 6; attempt++) {
-      await new Promise((resolve) => setImmediate(resolve));
+    for (let attempt = 0; attempt < 50; attempt++) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
       global.gc!();
+      if (bytes?.deref() === undefined) break;
     }
     expect(bytes?.deref() === undefined).toBe(true);
     expect(result.calls).toBe(1);

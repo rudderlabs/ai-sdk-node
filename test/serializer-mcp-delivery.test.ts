@@ -224,9 +224,32 @@ it('MCP rule serializer returns reuse delivered identities without redispatch', 
   const toJSON = vi.fn(() => ({ display: 'public' }));
   const shared = { display: 'public', private: 'HIDDEN', toJSON };
   const h = await harness(false, 'memory', () => ({
-    direct: shared,
     projected: { toJSON: () => shared },
+    direct: shared,
   }));
+  try {
+    await h.call(1);
+    const write = h.t.send({
+      jsonrpc: '2.0',
+      id: 1,
+      result: { content: [], structuredContent: { toJSON: () => ({ shared }) } },
+    });
+    h.release();
+    await write;
+    await tick();
+    const properties = h.a.one('lookup_done').properties;
+    expect(properties.direct).toEqual({ display: 'public' });
+    expect(properties.projected).toEqual({ display: 'public' });
+    expect(toJSON).toHaveBeenCalledOnce();
+  } finally {
+    await h.close();
+  }
+});
+
+it('MCP rule serializer returns do not dispatch a delivered serializer return', async () => {
+  const toJSON = vi.fn(() => ({ display: 'public', private: 'HIDDEN' }));
+  const shared = { display: 'public', toJSON };
+  const h = await harness(false, 'memory', () => ({ projected: { toJSON: () => shared } }));
   try {
     await h.call(1);
     const write = h.t.send({
@@ -237,10 +260,8 @@ it('MCP rule serializer returns reuse delivered identities without redispatch', 
     h.release();
     await write;
     await tick();
-    const properties = h.a.one('lookup_done').properties;
-    expect(properties.direct).toEqual({ display: 'public' });
-    expect(properties.projected).toEqual({ display: 'public' });
-    expect(toJSON).toHaveBeenCalledOnce();
+    expect(h.a.one('lookup_done').properties.projected).toEqual({ display: 'public' });
+    expect(toJSON).not.toHaveBeenCalled();
   } finally {
     await h.close();
   }

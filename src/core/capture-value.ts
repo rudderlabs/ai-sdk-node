@@ -148,7 +148,7 @@ class StrictFail extends Error {}
 function exactJsonSize(
   root: unknown,
   hooks: SizeHooks,
-  seen?: WeakSet<object>,
+  seen?: WeakMap<object, boolean>,
 ): number | undefined | typeof CAPPED {
   const done = new Map<object, { size: number; height: number }>();
   const bytesDone = new Map<object, number>();
@@ -174,7 +174,7 @@ function exactJsonSize(
     // Native bytes are leaves: the walk lets them past the depth cap.
     if (isBytes(value)) return { size: bytesSize(value, bytesDone), height: -1 };
     if (running.has(value)) return NULL;
-    if (depth < 64) seen?.add(value);
+    if (depth < 64 && seen && !seen.has(value)) seen.set(value, dispatch);
     const prior = done.get(value);
     if (prior) return depth + prior.height >= 64 ? { size: fail('invalid'), height: 0 } : prior;
     if (path.has(value) || depth >= 64) return { size: fail('invalid'), height: 0 };
@@ -298,8 +298,12 @@ export function captureValue<T = unknown>(
   value: unknown,
   build?: (
     resolved: unknown,
-    resolve: (value: unknown) => unknown,
-    size: (value: unknown, stringAsText?: boolean, seen?: WeakSet<object>) => number | undefined,
+    resolve: (value: unknown, dispatch?: boolean) => unknown,
+    size: (
+      value: unknown,
+      stringAsText?: boolean,
+      seen?: WeakMap<object, boolean>,
+    ) => number | undefined,
     walkFailed: boolean,
     /** Reads the top-level fields of the whole value as the copy has them, without copying it. */
     top: TopLevel,
@@ -610,9 +614,9 @@ export function captureValue<T = unknown>(
       path.delete(value);
     }
   };
-  const resolve = (value: unknown): unknown => {
+  const resolve = (value: unknown, dispatch = true): unknown => {
     try {
-      return root(() => walk(value).value);
+      return root(() => walk(value, '', 0, false, dispatch).value);
     } catch {
       walkFailed = true;
       return undefined;
@@ -643,11 +647,11 @@ export function captureValue<T = unknown>(
     }
     return jsonBytes(value);
   };
-  let sized: WeakSet<object> | undefined;
+  let sized: WeakMap<object, boolean> | undefined;
   const size = (
     value: unknown,
     stringAsText = false,
-    seen?: WeakSet<object>,
+    seen?: WeakMap<object, boolean>,
   ): number | undefined => {
     sized = seen;
     if (stringAsText && typeof value === 'string') return Buffer.byteLength(value, 'utf8');
@@ -707,7 +711,8 @@ export function captureValue<T = unknown>(
   const copyOf: ReportCopy = (value) => {
     const output = memo.get(value) ?? partial?.get(value);
     if (output) return reportOf(output.value);
-    return sized?.has(value) ? reportOf(resolve(value)) : undefined;
+    const dispatch = sized?.get(value);
+    return dispatch === undefined ? undefined : reportOf(resolve(value, dispatch));
   };
   try {
     const resolved = resolve(value);

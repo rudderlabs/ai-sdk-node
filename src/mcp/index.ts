@@ -1996,7 +1996,7 @@ class Connection {
             // No eager copy: size and signals read only what completion needs.
             undefined,
             (_unused, resolve, size, _failed, top, reportCopy) => {
-              const seen = declaredBuilder ? new WeakSet<object>() : undefined;
+              const seen = declaredBuilder ? new WeakMap<object, boolean>() : undefined;
               // Sizing walks the result in document order, so each serializer is first called as the
               // copy's walk would have; the signals and the error text then reuse those outputs.
               const bytes = error ? undefined : size(captured, false, seen);
@@ -2023,7 +2023,7 @@ class Connection {
                     aliases,
                     deliveredCopy: (item) =>
                       wire && captured === result && seen?.has(item)
-                        ? { value: resolve(item) }
+                        ? { value: resolve(item, seen.get(item)) }
                         : undefined,
                   }),
                 wire && isObject(wire.result) ? wire.result : undefined,
