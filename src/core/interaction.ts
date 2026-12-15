@@ -4258,7 +4258,10 @@ function mergeTwin(kept: RecordedCall, later: RecordedCall): void {
     kept.finishReason = nonEmpty(later.finishReason) ?? kept.finishReason;
   else if (FINISH_ERRORS.get(String(later.finishReason)) === 'length')
     kept.finishReason = later.finishReason;
-  const keepRegistered = state.config.preferRegisteredPrices && kept.costSource === 'registered';
+  const keepRegistered =
+    state.config.preferRegisteredPrices &&
+    kept.costSource === 'registered' &&
+    kept.inputTokens + kept.outputTokens > 0;
   if (kept.errorType) {
     const keepReplaced = kept.errorType !== 'cancelled' && replacedCost !== undefined;
     kept.costUsd = keepReplaced ? replacedCost : reportedCost;

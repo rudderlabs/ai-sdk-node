@@ -310,6 +310,38 @@ describe('cost_source', () => {
     },
   );
 
+  it.each(['span first', 'wrapper first'])(
+    'keeps a twin’s reported cost over a zero-token registered estimate (%s)',
+    (order) => {
+      const credits = vi.fn((_call: CreditCall) => undefined);
+      const analytics = setup({ preferRegisteredPrices: true, credits });
+      registerPrice('m', { inputPerMtok: 5, outputPerMtok: 20 });
+      const interaction = startInteraction({ userId: 'u' });
+      const span = call({
+        integration: 'tracing',
+        responseId: 'twin',
+        usageKnown: false,
+        costUsd: 0.5,
+      });
+      const wrapper = call({
+        integration: 'openai',
+        responseId: 'twin',
+        inputTokens: 0,
+        outputTokens: 0,
+      });
+      for (const report of order === 'span first' ? [span, wrapper] : [wrapper, span])
+        interaction.recordCall(report);
+      interaction.end();
+
+      const { total, entries } = sourcesOf(analytics);
+      expect(total).toEqual([0.5, 'reported']);
+      expect(entries).toEqual([['m', 0.5, 'reported']]);
+      expect(credits).toHaveBeenLastCalledWith(
+        expect.objectContaining({ costUsd: 0.5, costSource: 'reported' }),
+      );
+    },
+  );
+
   it('drops the registered cost when a merged call failed and neither twin reported a cost', () => {
     const analytics = setup({ preferRegisteredPrices: true });
     registerPrice('m', { inputPerMtok: 5, outputPerMtok: 20 });
