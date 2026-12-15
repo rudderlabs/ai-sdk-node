@@ -285,7 +285,7 @@ A high-level `McpServer` tool that already has a `request_context` argument keep
 
 `when()` returning false or throwing sends nothing; `properties()` throwing sends the event without its output. The event's properties have a 30,000-byte budget (serialized JSON, UTF-8), as every event does: when `properties()` output takes it over, the event is sent without that output and a warning is logged once.
 
-A value `properties` returns from a reported argument or result is sent as its report-time copy. On an observed write, the copy is the one the client received. Changes made after the report, including keys the rule deletes, are not sent; build a new object to change what is sent.
+A value `properties` returns from a reported argument or result is sent as its report-time copy. Changes made after the report, including keys the rule deletes, are not sent; build a new object to change what is sent.
 
 ## Server feedback: submit_feedback
 
