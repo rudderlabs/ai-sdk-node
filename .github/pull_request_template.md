@@ -10,7 +10,7 @@ Linear task link
 
 - [ ] Tests added or updated (unit tests, and the examples if behaviour visible to users changed)
 - [ ] Events still validate against `spec/ai-events-v0.4.schema.json`
-- [ ] Behaviour and event payloads match the Python SDK (`rudderlabs/ai-sdk-python`)
+- [ ] Behaviour and event payloads match across the Node.js, Python, Go and .NET SDKs (`rudderlabs/ai-sdk-node`, `rudderlabs/ai-sdk-python`, `rudderlabs/ai-sdk-go`, `rudderlabs/ai-sdk-dotnet`)
 - [ ] README updated if the public API changed
 
 ## Security

@@ -17,4 +17,5 @@ The emitted event payloads (with `RUDDERSTACK_AI_DEBUG=1` logs if relevant). Rem
 
 - `@rudderstack/ai` version:
 - Integration (openai / anthropic / vercel-ai-sdk / langchain / claude-agent-sdk) and its version:
+- `@rudderstack/rudder-sdk-node` version:
 - Node.js version:

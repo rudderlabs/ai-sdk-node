@@ -1492,24 +1492,68 @@ describe('wrapMcpServer on SDK 2.x: Streamable HTTP', () => {
     expect(props(analytics, 'mcp_tool_called')).not.toHaveProperty('mcp_session_id');
   });
 
-  it('keys the session on the token client ID when identify returns a blank one', async () => {
+  it.each([
+    ['empty', ''],
+    ['whitespace-only', ' \t '],
+    ['Unicode whitespace-only', '\u0085\u2003'],
+  ])(
+    'omits the OAuth client ID and session when identify returns a blank ID (%s)',
+    async (_kind, oauthClientId) => {
+      const analytics = setup();
+      const url = await statelessHttp(
+        { identify: () => ({ oauthClientId }) },
+        workspaceServer,
+        () => ({ token: 't', clientId: 'token-client', scopes: [] }),
+      );
+      const client = await httpClient(url, { revision: LEGACY });
+      await client.callTool({ name: 'list_destinations', arguments: { workspace_id: 'w' } });
+      const called = props(analytics, 'mcp_tool_called');
+      expect(called).not.toHaveProperty('oauth_client_id');
+      expect(called).not.toHaveProperty('mcp_session_id');
+      expect(props(analytics, 'mcp_client_seen')).not.toHaveProperty('oauth_client_id');
+    },
+  );
+
+  it('keeps two OAuth apps apart for client state when identify returns a blank ID', async () => {
     const analytics = setup();
     const url = await statelessHttp(
-      { identify: () => ({ userId: 'u', oauthClientId: ' ' }) },
+      { identify: () => ({ userId: 'u', accountId: 'w', oauthClientId: '' }) },
       workspaceServer,
-      (request) => ({ ...AUTH, clientId: request.headers.get('x-app') ?? '' }),
+      (request) => ({ token: 't', clientId: request.headers.get('x-app') ?? '', scopes: [] }),
     );
-    for (const app of ['app-a', 'app-b']) {
-      const client = await httpClient(url, { revision: LEGACY }, { 'x-app': app });
-      await client.callTool({ name: 'list_destinations', arguments: { workspace_id: 'w' } });
-    }
-    const calls = analytics.named('mcp_tool_called').map((e) => e.properties);
-    expect(calls.map((p) => p.oauth_client_id)).toEqual(['app-a', 'app-b']);
-    expect(calls[0]?.mcp_session_id).not.toBe(calls[1]?.mcp_session_id);
-    expect(calls.map((p) => [p.call_index, p.retry_count])).toEqual([
-      [0, 0],
-      [0, 0],
-    ]);
+    const connect = async (name: string) => {
+      const client = new Client(
+        { name, version: '1.0.0' },
+        { supportedProtocolVersions: [LEGACY] },
+      );
+      closers.push(() => client.close());
+      const requestInit = { headers: { 'x-app': name } };
+      await client.connect(new StreamableHTTPClientTransport(url, { requestInit }));
+      return client;
+    };
+    const first = await connect('client-a');
+    await connect('client-b');
+    await first.callTool({ name: 'list_destinations', arguments: { workspace_id: 'w' } });
+    const called = props(analytics, 'mcp_tool_called');
+    expect(called).toHaveProperty('client_name', 'client-a');
+    expect(called).not.toHaveProperty('oauth_client_id');
+  });
+
+  it('uses the token client ID for events and inactivity when identify omits it', async () => {
+    const analytics = setup();
+    const url = await statelessHttp({ identify: () => ({}) }, workspaceServer, () => ({
+      token: 't',
+      clientId: 'token-client',
+      scopes: [],
+    }));
+    const client = await httpClient(url, { revision: LEGACY });
+    await client.callTool({ name: 'list_destinations', arguments: { workspace_id: 'w' } });
+    expect(props(analytics, 'mcp_tool_called')).toMatchObject({
+      oauth_client_id: 'token-client',
+      mcp_session_id: expect.any(String),
+      mcp_session_id_source: 'inactivity',
+    });
+    expect(props(analytics, 'mcp_client_seen')).toHaveProperty('oauth_client_id', 'token-client');
   });
 
   it('records a 2026-07-28 call cancelled by closing its request stream', async () => {
