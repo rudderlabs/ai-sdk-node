@@ -1288,6 +1288,7 @@ export class Interaction {
   #accepted: RecordedCall | undefined; // its length cap no longer decides the outcome (acceptOutput)
   #lastOk: { call: RecordedCall; seq: number } | undefined;
   readonly #seen = new Map<string, RecordedCall | undefined>();
+  readonly #twinPricingByResponse = new Map<string, boolean>();
   readonly #tools: RecordedTool[] = [];
   /** Tool calls past `maxCallsPerInteraction`, folded per breakdown identity. */
   readonly #toolOverflow = new Map<string, RecordedTool>();
@@ -1928,8 +1929,23 @@ export class Interaction {
       this.#seen.get(responseKey) === retained &&
       retained.fromSpan !== fromSpan &&
       !retained.matched;
+    const eligibleTwinPricing = (span: boolean, report: typeof basis) =>
+      span
+        ? report.costSource === 'reported'
+        : report.costSource !== 'reported' && report.usageKnown && !report.errorType;
+    const pricingFromSpan = responseKey ? this.#twinPricingByResponse.get(responseKey) : undefined;
+    const overlappingPricing =
+      !retained &&
+      pricingFromSpan !== undefined &&
+      pricingFromSpan !== fromSpan &&
+      eligibleTwinPricing(fromSpan, own);
+    const pricingKey =
+      !retained && pricingFromSpan === undefined && eligibleTwinPricing(fromSpan, own)
+        ? responseKey
+        : undefined;
     const hook =
       credits === undefined &&
+      !overlappingPricing &&
       !retained?.pricingActive &&
       (replacesTwin || !retained?.creditsExplicit)
         ? creditsFn
@@ -1947,6 +1963,16 @@ export class Interaction {
     // The latest attempt's basis, even on failure, supersedes stale credits from a twin's hook.
     let attempted:
       { b: typeof basis; meta: typeof merged; reportedCost: number | undefined } | undefined;
+    const usageOf = (b: typeof basis) => ({
+      provider: b.provider,
+      model: b.rawModel ?? b.model,
+      inputTokens: b.inputTokens,
+      outputTokens: b.outputTokens,
+      reasoningTokens: b.reasoningTokens,
+      cachedInputTokens: b.cachedInputTokens,
+      cacheWriteTokens: b.cacheWriteTokens,
+      serviceTier: b.serviceTier,
+    });
     const price = (b: typeof basis, calls: number): number | undefined => {
       if (!hook || b.errorType || !b.usageKnown || (!repeat && call.errorType)) return undefined;
       let meta = merged;
@@ -1970,14 +1996,7 @@ export class Interaction {
               : undefined;
           const source = twinCost === undefined ? b.costSource : 'reported';
           const initialInput: CreditCall = {
-            provider: b.provider,
-            model: b.rawModel ?? b.model,
-            inputTokens: b.inputTokens,
-            outputTokens: b.outputTokens,
-            reasoningTokens: b.reasoningTokens,
-            cachedInputTokens: b.cachedInputTokens,
-            cacheWriteTokens: b.cacheWriteTokens,
-            serviceTier: b.serviceTier,
+            ...usageOf(b),
             costUsd: twinCost ?? b.costUsd,
             ...(source && { costSource: source }),
             callCount: calls,
@@ -1996,17 +2015,23 @@ export class Interaction {
             throw new TypeError(
               'credits must return a finite non-negative number, null or undefined',
             );
-          if (!retained && !fromSpan && !costExplicit && responseKey) {
-            const twin = this.#seen.get(responseKey);
+          if (pricingKey) {
+            const twin = this.#seen.get(pricingKey);
             let currentInput = initialInput;
-            if (twin?.fromSpan && !twin.matched && twin.costSource === 'reported') {
+            if (
+              twin &&
+              twin.fromSpan !== fromSpan &&
+              !twin.matched &&
+              eligibleTwinPricing(twin.fromSpan, twin)
+            ) {
               if (twin.creditsExplicit) {
                 creditsExplicit = true;
                 return twin.credits;
               }
               currentInput = {
                 ...initialInput,
-                costUsd: twin.costUsd,
+                ...(fromSpan ? usageOf(twin) : undefined),
+                costUsd: fromSpan ? costUsd : twin.costUsd,
                 costSource: 'reported',
                 callCount: Math.max(calls, twin.callCount),
                 agentName: twin.agentName ?? initialInput.agentName,
@@ -2054,7 +2079,18 @@ export class Interaction {
     const pricedCalls = repeat
       ? basis.callCount
       : Math.max(basis.callCount, callCount, retained?.callCount ?? 1);
-    if (hook) credits = price(basis, pricedCalls);
+    if (hook) {
+      if (pricingKey) this.#twinPricingByResponse.set(pricingKey, fromSpan);
+      try {
+        credits = price(basis, pricedCalls);
+      } finally {
+        if (pricingKey) {
+          this.#twinPricingByResponse.delete(pricingKey);
+          const twin = this.#seen.get(pricingKey);
+          if (twin?.pricingActive) twin.pricingActive = false;
+        }
+      }
+    }
     if (this.ended) return false;
     // A retained key (restored from a snapshot) has no record to merge into.
     if (responseKey && this.#seen.has(responseKey) && !this.#seen.get(responseKey) && !liveTwin)
@@ -2104,6 +2140,7 @@ export class Interaction {
       responseId: call.responseId,
       usageKnown: call.usageKnown !== false,
       fromSpan,
+      pricingActive: overlappingPricing || undefined,
       startedAt,
       endedAt,
       matched: false,

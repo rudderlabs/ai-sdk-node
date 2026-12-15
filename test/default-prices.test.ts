@@ -462,7 +462,7 @@ describe('cost_source', () => {
         usage_breakdown: [{ ...amounts, input_tokens: 100 }],
       });
       if (explicitCredits === undefined) {
-        expect(credits).toHaveBeenCalledTimes(3);
+        expect(credits).toHaveBeenCalledTimes(2);
         expect(credits).toHaveBeenLastCalledWith(
           expect.objectContaining({
             inputTokens: 100,
@@ -475,6 +475,131 @@ describe('cost_source', () => {
       } else expect(credits).toHaveBeenCalledTimes(1);
     },
   );
+
+  it.each([
+    { explicit: undefined, fails: false, expected: 100 },
+    { explicit: undefined, fails: true, expected: undefined },
+    { explicit: 0, fails: false, expected: 0 },
+  ])(
+    'retries a span hook with wrapper usage (explicit $explicit, throws $fails)',
+    ({ explicit, fails, expected }) => {
+      const credits = vi.fn(({ inputTokens }: CreditCall) => {
+        if (inputTokens === 10) i.recordCall(wrapper);
+        if (inputTokens === 100 && fails) throw new Error('wrapper pricing failed');
+        return inputTokens;
+      });
+      const a = setup({ emitLlmCalls: true, credits });
+      const span = call({
+        integration: 'tracing',
+        startedAt: 100,
+        inputTokens: 10,
+        responseId: 'twin',
+        costUsd: 0.5,
+      });
+      const wrapper = call({
+        integration: 'openai',
+        inputTokens: 100,
+        responseId: 'twin',
+        credits: explicit,
+      });
+      const i = startInteraction({ userId: 'u' });
+      i.recordCall(span);
+      i.end();
+
+      const usage = { input_tokens: 100, cost_usd: 0.5, cost_source: 'reported' };
+      const event = a.one('ai_llm_response_received').properties;
+      const response = a.response();
+      expect(event).toMatchObject(usage);
+      expect(event.credits).toBe(expected);
+      expect(response).toMatchObject({ total_cost_usd: 0.5, usage_breakdown: [usage] });
+      expect(response.total_credits).toBe(expected);
+      expect((response.usage_breakdown as Array<Record<string, unknown>>)[0]?.credits).toBe(
+        expected,
+      );
+      expect(credits).toHaveBeenCalledTimes(explicit === undefined ? 2 : 1);
+      if (explicit === undefined)
+        expect(credits).toHaveBeenLastCalledWith(
+          expect.objectContaining({ inputTokens: 100, costUsd: 0.5, costSource: 'reported' }),
+        );
+    },
+  );
+
+  it('drops span credits when pricing the retained wrapper usage throws', () => {
+    const credits = vi.fn(({ inputTokens }: CreditCall) => {
+      if (inputTokens === 100) throw new Error('wrapper pricing failed');
+      return inputTokens;
+    });
+    const onError = vi.fn();
+    const a = setup({ emitLlmCalls: true, credits, onError });
+    const i = startInteraction({ userId: 'u' });
+    i.recordCall(
+      call({
+        integration: 'tracing',
+        startedAt: 100,
+        inputTokens: 10,
+        responseId: 'twin',
+        costUsd: 3,
+      }),
+    );
+    i.recordCall(call({ integration: 'openai', inputTokens: 100, responseId: 'twin' }));
+    i.end();
+
+    expect(credits.mock.results.map(({ type }) => type)).toEqual(['return', 'throw']);
+    expect(onError).toHaveBeenCalledWith(expect.any(Error), {
+      kind: 'user_callback',
+      where: 'credits',
+    });
+    const usage = { input_tokens: 100, cost_usd: 3, cost_source: 'reported' };
+    const event = a.one('ai_llm_response_received').properties;
+    expect(event).toMatchObject(usage);
+    expect(event).not.toHaveProperty('credits');
+    expect(a.response()).toMatchObject({ total_cost_usd: 3, usage_breakdown: [usage] });
+    expect(a.response()).not.toHaveProperty('total_credits');
+    expect(a.response().usage_breakdown).not.toHaveProperty('0.credits');
+  });
+
+  it('shares three credits attempts across a reentrant reported twin and flag changes', () => {
+    let wrapperAttempts = 0;
+    const credits = vi.fn(({ inputTokens, byok }: CreditCall) => {
+      if (inputTokens === 100) {
+        wrapperAttempts++;
+        if (wrapperAttempts === 1) i.recordCall(span);
+        else if (wrapperAttempts <= 3) i.recordCall({ ...span, byok: !byok });
+      }
+      return inputTokens;
+    });
+    const onError = vi.fn();
+    const a = setup({ emitLlmCalls: true, credits, onError });
+    const span = call({
+      integration: 'tracing',
+      startedAt: 100,
+      inputTokens: 10,
+      responseId: 'twin',
+      costUsd: 0.5,
+    });
+    const i = startInteraction({ userId: 'u' });
+    i.recordCall(call({ integration: 'openai', inputTokens: 100, responseId: 'twin' }));
+    i.end();
+
+    expect(
+      credits.mock.calls.map(([input]) => [input.inputTokens, input.costSource, input.byok]),
+    ).toEqual([
+      [100, undefined, undefined],
+      [100, 'reported', undefined],
+      [100, 'reported', true],
+    ]);
+    expect(onError).toHaveBeenCalledExactlyOnceWith(expect.any(Error), {
+      kind: 'credits_unstable',
+      where: 'credits',
+    });
+    const usage = { input_tokens: 100, cost_usd: 0.5, cost_source: 'reported' };
+    const event = a.one('ai_llm_response_received').properties;
+    expect(event).toMatchObject(usage);
+    expect(event).not.toHaveProperty('credits');
+    expect(a.response()).toMatchObject({ total_cost_usd: 0.5, usage_breakdown: [usage] });
+    expect(a.response()).not.toHaveProperty('total_credits');
+    expect(a.response().usage_breakdown).not.toHaveProperty('0.credits');
+  });
 
   const failureOrders = ['wrapper first', 'span first', 'overlap', 'overlap with explicit zero'];
   it.each(
