@@ -689,12 +689,15 @@ it.each(['openai', 'tracing'] as const)(
     });
     expect(hookCalls).toBe(1);
     expect(analytics.named('ai_llm_response_received')).toHaveLength(1);
+    const explicitCredits = integration === 'openai' ? 0.2 : 2;
     expect(analytics.response()).toMatchObject({
       llm_call_count: 1,
       total_input_tokens: 10,
       total_tokens: 10,
-      total_credits: 2,
-      usage_breakdown: [expect.objectContaining({ call_count: 1, input_tokens: 10, credits: 2 })],
+      total_credits: explicitCredits,
+      usage_breakdown: [
+        expect.objectContaining({ call_count: 1, input_tokens: 10, credits: explicitCredits }),
+      ],
     });
   },
 );
@@ -921,9 +924,9 @@ describe('same-response twins and enrichment', () => {
   it.each([
     ['1-token span, wrapper 10 tokens', { inputTokens: 1 }, { inputTokens: 10 }, 10],
     ['unknown-usage span', { usageKnown: false }, { inputTokens: 10 }, 10],
-    ['explicit-credit span', { inputTokens: 1, credits: 99 }, { inputTokens: 10 }, 10],
+    ['explicit-credit span', { inputTokens: 1, credits: 99 }, { inputTokens: 10 }, 99],
   ])(
-    'prices a span-first twin from the wrapper that replaces it (%s)',
+    'prices a span-first twin using wrapper usage unless credits are explicit (%s)',
     async (_n, span, wrapper, credits) => {
       const analytics = setup({ credits: (c) => c.inputTokens });
       await aiInteraction({ userId: 'u' }, (i) => {

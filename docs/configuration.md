@@ -218,15 +218,13 @@ Token totals follow the spec: `input_tokens` includes cached and cache-write tok
 
 ### Credits
 
-Credits retries preserve the newest retained call usage and metadata when a hook re-enters and matches a twin. The published credits belong to that same usage and metadata.
-
-A capture callback that enriches a twin invalidates its earlier credit price, so the published credits still match the final usage and metadata.
+When a wrapper and a tracing span report the same call, their calculated credits are discarded. The credits hook prices the merged usage and metadata, with any reported USD cost. Explicit credits from either report, including zero, take precedence over the hook. A wrapper call event already sent before its span arrives cannot be updated; the response breakdown and totals use the merged call.
 
 `configure({ credits: (call) => credits })` prices each successful call in your own credits, beside USD. `call` has `provider`, `model`, `inputTokens`, `outputTokens`, `reasoningTokens`, `cachedInputTokens`, `cacheWriteTokens`, `serviceTier`, `costUsd` (when priced), `callCount`, `agentName`, `callPurpose`, `fallbackUsed` and `byok`; return a number >= 0, or `undefined` when the call has no credit price. Credits are sent as `credits` on `ai_llm_response_received` and `usage_breakdown` entries, and as `total_credits` on the answer, only when every successful call has credits (return `0` for a free call). Credits passed to `recordCall({ credits })` win over the hook. The hook is never asked about failed calls or calls with unknown usage; a cancelled call has no credits. A hook that throws or returns anything else leaves the call without credits (reported as `user_callback`, see [Errors](#errors)). `null` turns it off.
 
 When `costUsd` is known, `call.costSource` tells you whether it is `reported`, `registered` or `default`. For example, return `undefined` for `default` if you don't want to convert list-price estimates to credits.
 
-The credits hook must be side-effect free and idempotent: it can run more than once for one call if usage or pricing metadata changes while it runs, through re-entrant enrichment inside the hook. After 3 attempts, continued changes omit the call's credits and report `credits_unstable` through the error hook (with `where: credits`), distinct from a throwing hook's `user_callback`.
+The credits hook must be side-effect free and idempotent. Each pricing episode allows up to three attempts. A twin report or enrichment that arrives while pricing is in flight shares the remaining attempts; a change after pricing settles starts a fresh episode. Only the result for the current input is used. If the input still needs pricing after three attempts, the SDK omits calculated credits and reports `credits_unstable` (with `where: credits`), distinct from a throwing hook's `user_callback`.
 
 ```ts
 configure({ credits: (call) => (call.costUsd === undefined ? undefined : call.costUsd * 1000) });
