@@ -49,6 +49,7 @@ export const CONTENT_ATTRIBUTE_KEYS: readonly string[] = [
   'gen_ai.tool.call.result',
   'gen_ai.retrieval.documents',
   'gen_ai.retrieval.query.text',
+  'anthropic.tool_result.content',
   // OpenInference
   'input.value',
   'output.value',
@@ -220,6 +221,7 @@ export const CONTENT_EVENT_NAME_PATTERN = /^gen_ai\..+\.message$/;
 export const TOOL_CALL_CONTENT_ATTRIBUTE_KEYS: readonly string[] = [
   'gen_ai.tool.call.arguments',
   'gen_ai.tool.call.result',
+  'anthropic.tool_result.content',
   'ai.toolCall.args',
   'ai.toolCall.result',
   'tool_arguments',
