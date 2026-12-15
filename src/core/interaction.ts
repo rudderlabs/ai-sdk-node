@@ -48,7 +48,7 @@ import {
 import { samplingProperties } from './sample.js';
 import { answerEnd, normalizeToolErrorType, statusForErrorType } from './errors.js';
 import { appValues, mergeAppMaps, ownCopy, stripBinary } from './normalize.js';
-import { creditsOf, priceCall, round8, type CostSource, type CreditCall } from './pricing.js';
+import { creditsOf, priceCall, round8, type CostSource } from './pricing.js';
 import {
   canonicalModel,
   isVersionOf,
@@ -1288,7 +1288,7 @@ export class Interaction {
   #accepted: RecordedCall | undefined; // its length cap no longer decides the outcome (acceptOutput)
   #lastOk: { call: RecordedCall; seq: number } | undefined;
   readonly #seen = new Map<string, RecordedCall | undefined>();
-  readonly #twinPricingByResponse = new Map<string, boolean>();
+  readonly #pricingReports = new Map<RecordedCall, () => void>();
   readonly #tools: RecordedTool[] = [];
   /** Tool calls past `maxCallsPerInteraction`, folded per breakdown identity. */
   readonly #toolOverflow = new Map<string, RecordedTool>();
@@ -1772,7 +1772,6 @@ export class Interaction {
     const endedAt = call.endedAt ?? Date.now();
     const startedAt = Math.min(call.startedAt ?? endedAt, endedAt);
     let responseKey: string | undefined;
-    let retained: RecordedCall | undefined;
     if (call.responseId) {
       // Response IDs are unique per provider only.
       const key = JSON.stringify([call.provider ?? '', call.responseId]);
@@ -1793,11 +1792,13 @@ export class Interaction {
           if (call.agentName && !earlier.agentName) earlier.agentName = call.agentName;
           return false;
         }
-        retained = earlier;
       }
       responseKey = key;
     }
-    retained ??= this.#twin(call, fromSpan, startedAt, endedAt);
+    const retained = () =>
+      (responseKey ? this.#seen.get(responseKey) : undefined) ??
+      this.#twin(call, fromSpan, startedAt, endedAt);
+    const beforeCapture = retained();
     const inputTokens = count(call.inputTokens);
     const outputTokens = count(call.outputTokens);
     // Unknown stays absent; a reported 0 is kept. Never more than output, which already holds it,
@@ -1871,232 +1872,11 @@ export class Interaction {
     completion.content = content;
     completion.captured = true;
     if (this.ended) return false;
-    // A repeat that enriches a retained report is priced from the merged report.
-    const callPurpose =
-      retained?.callPurpose ??
-      nonEmpty(call.callPurpose) ??
-      nonEmpty(currentCallDetails()?.callPurpose);
-    const flag = (v: unknown, fallback: unknown) =>
-      typeof v === 'boolean' ? v : typeof fallback === 'boolean' ? fallback : undefined;
-    const twinFlags = retained !== undefined && retained.fromSpan !== fromSpan && !retained.matched;
-    const incomingFallback = flag(call.fallbackUsed, currentCallDetails()?.fallbackUsed);
-    const incomingByok = flag(call.byok, currentCallDetails()?.byok);
-    const fallbackUsed = twinFlags
-      ? (retained?.fallbackUsed ?? incomingFallback)
-      : (incomingFallback ?? retained?.fallbackUsed);
-    const byok = twinFlags ? (retained?.byok ?? incomingByok) : (incomingByok ?? retained?.byok);
-    const agentName = retained?.agentName ?? call.agentName;
-    // Credits follow the cost rules: reported amounts survive; the hook requires success.
-    let credits = creditsOf(call.credits);
-    const creditsFn = state.config.credits;
-    // A repeat enriching a retained report is priced from the retained usage, cost and status.
-    // A wrapper (or known usage over unknown) replacing a span twin is priced from itself.
-    const replacesTwin =
-      retained !== undefined &&
-      retained.fromSpan !== fromSpan &&
-      !retained.matched &&
-      call.usageKnown !== false &&
-      !call.errorType &&
-      (!fromSpan || (!retained.usageKnown && !retained.errorType));
-    const own = {
-      provider: call.provider,
-      model: call.model,
-      rawModel: call.model,
-      inputTokens,
-      outputTokens,
-      reasoningTokens,
-      cachedInputTokens,
-      cacheWriteTokens,
-      serviceTier,
-      costUsd,
-      costSource,
-      callCount,
-      errorType: call.errorType,
-      usageKnown: call.usageKnown !== false,
-    };
-    const basis = (replacesTwin ? undefined : retained) ?? own;
-    const repeat = retained !== undefined && (retained.fromSpan === fromSpan || retained.matched);
-    if (repeat && basis.errorType === 'cancelled') credits = undefined;
-    let creditsExplicit = credits !== undefined;
-    if (credits === undefined && basis.errorType && retained?.creditsExplicit) {
-      credits = retained.credits;
-      if (repeat) creditsExplicit = true;
-    }
-    // A hook that pauses detaches a live twin into the closed segment; this report is then a new call.
-    const liveTwin =
-      responseKey !== undefined &&
-      retained !== undefined &&
-      this.#seen.get(responseKey) === retained &&
-      retained.fromSpan !== fromSpan &&
-      !retained.matched;
-    const eligibleTwinPricing = (span: boolean, report: typeof basis) =>
-      span
-        ? report.costSource === 'reported'
-        : report.costSource !== 'reported' && report.usageKnown && !report.errorType;
-    const pricingFromSpan = responseKey ? this.#twinPricingByResponse.get(responseKey) : undefined;
-    const overlappingPricing =
-      !retained &&
-      pricingFromSpan !== undefined &&
-      pricingFromSpan !== fromSpan &&
-      eligibleTwinPricing(fromSpan, own);
-    const pricingKey =
-      !retained && pricingFromSpan === undefined && eligibleTwinPricing(fromSpan, own)
-        ? responseKey
-        : undefined;
-    const hook =
-      credits === undefined &&
-      !overlappingPricing &&
-      !retained?.pricingActive &&
-      (replacesTwin || !retained?.creditsExplicit)
-        ? creditsFn
-        : undefined;
-    const merged = { agentName, callPurpose, fallbackUsed, byok };
-
-    // Publish the enrichment before invoking user code so nested repeats price all metadata.
-    if (repeat && retained) {
-      const named = !nonEmpty(retained.agentName);
-      Object.assign(retained, merged);
-      if (named && nonEmpty(retained.agentName)) this.#restampCall(retained);
-      retained.pricingRevision = (retained.pricingRevision ?? 0) + 1;
-    }
-
-    // The latest attempt's basis, even on failure, supersedes stale credits from a twin's hook.
-    let attempted:
-      { b: typeof basis; meta: typeof merged; reportedCost: number | undefined } | undefined;
-    const usageOf = (b: typeof basis) => ({
-      provider: b.provider,
-      model: b.rawModel ?? b.model,
-      inputTokens: b.inputTokens,
-      outputTokens: b.outputTokens,
-      reasoningTokens: b.reasoningTokens,
-      cachedInputTokens: b.cachedInputTokens,
-      cacheWriteTokens: b.cacheWriteTokens,
-      serviceTier: b.serviceTier,
-    });
-    const price = (b: typeof basis, calls: number): number | undefined => {
-      if (!hook || b.errorType || !b.usageKnown || (!repeat && call.errorType)) return undefined;
-      let meta = merged;
-      let retryInput: CreditCall | undefined;
-      for (let attempt = 0; attempt < 3; attempt++) {
-        if (b.errorType || !b.usageKnown) return undefined;
-        if (retained?.creditsExplicit && !replacesTwin) return retained.credits;
-        const version = retained?.pricingRevision;
-        if (retained) {
-          retained.pricingActive = true;
-          if (repeat) retained.credits = undefined;
-        }
-        try {
-          const other = b === own ? retained : own;
-          const twinCost =
-            twinFlags &&
-            !retained?.matched &&
-            b.costSource !== 'reported' &&
-            other?.costSource === 'reported'
-              ? other.costUsd
-              : undefined;
-          const source = twinCost === undefined ? b.costSource : 'reported';
-          const initialInput: CreditCall = {
-            ...usageOf(b),
-            costUsd: twinCost ?? b.costUsd,
-            ...(source && { costSource: source }),
-            callCount: calls,
-            ...meta,
-          };
-          const sent = retryInput ?? initialInput;
-          attempted = {
-            b,
-            meta,
-            reportedCost: sent.costSource === 'reported' ? sent.costUsd : undefined,
-          };
-          const raw = withCallDetails({ ...currentCallDetails(), wrapperSpan: undefined }, () =>
-            hook({ ...sent }),
-          );
-          if (raw != null && creditsOf(raw) === undefined)
-            throw new TypeError(
-              'credits must return a finite non-negative number, null or undefined',
-            );
-          if (pricingKey) {
-            const twin = this.#seen.get(pricingKey);
-            let currentInput = initialInput;
-            if (
-              twin &&
-              twin.fromSpan !== fromSpan &&
-              !twin.matched &&
-              eligibleTwinPricing(twin.fromSpan, twin)
-            ) {
-              if (twin.creditsExplicit) {
-                creditsExplicit = true;
-                return twin.credits;
-              }
-              currentInput = {
-                ...initialInput,
-                ...(fromSpan ? usageOf(twin) : undefined),
-                costUsd: fromSpan ? costUsd : twin.costUsd,
-                costSource: 'reported',
-                callCount: Math.max(calls, twin.callCount),
-                agentName: twin.agentName ?? initialInput.agentName,
-                callPurpose: twin.callPurpose ?? initialInput.callPurpose,
-                fallbackUsed: twin.fallbackUsed ?? initialInput.fallbackUsed,
-                byok: twin.byok ?? initialInput.byok,
-              };
-            }
-            if (
-              currentInput !== sent &&
-              (Object.keys({ ...sent, ...currentInput }) as Array<keyof CreditCall>).some(
-                (key) => currentInput[key] !== sent[key],
-              )
-            ) {
-              retryInput = currentInput;
-              continue;
-            }
-          }
-          if (version === retained?.pricingRevision) return creditsOf(raw);
-          // Rebuild the prospective final basis; a nested result may use discarded usage.
-          if (retained) {
-            b = replacesTwin && !retained.matched ? own : retained;
-            calls = repeat ? b.callCount : Math.max(b.callCount, callCount, retained.callCount);
-            meta = {
-              agentName: retained.agentName ?? merged.agentName,
-              callPurpose: retained.callPurpose ?? merged.callPurpose,
-              fallbackUsed: retained.fallbackUsed ?? merged.fallbackUsed,
-              byok: retained.byok ?? merged.byok,
-            };
-          }
-        } catch (err) {
-          reportError('user_callback', 'credits', err);
-          return undefined;
-        } finally {
-          if (retained) retained.pricingActive = false;
-        }
-      }
-      reportError(
-        'credits_unstable',
-        'credits',
-        new Error('pricing basis changed during three credits attempts'),
-      );
-      return undefined;
-    };
-    const pricedCalls = repeat
-      ? basis.callCount
-      : Math.max(basis.callCount, callCount, retained?.callCount ?? 1);
-    if (hook) {
-      if (pricingKey) this.#twinPricingByResponse.set(pricingKey, fromSpan);
-      try {
-        credits = price(basis, pricedCalls);
-      } finally {
-        if (pricingKey) {
-          this.#twinPricingByResponse.delete(pricingKey);
-          const twin = this.#seen.get(pricingKey);
-          if (twin?.pricingActive) twin.pricingActive = false;
-        }
-      }
-    }
-    if (this.ended) return false;
-    // A retained key (restored from a snapshot) has no record to merge into.
-    if (responseKey && this.#seen.has(responseKey) && !this.#seen.get(responseKey) && !liveTwin)
-      return false;
-    const recordedWhilePaused = this.#pausedAt !== undefined;
-    this.resume();
+    const credits = creditsOf(call.credits);
+    const details = currentCallDetails();
+    const callPurpose = nonEmpty(call.callPurpose) ?? nonEmpty(details?.callPurpose);
+    const flag = (value: unknown, fallback: unknown) =>
+      typeof value === 'boolean' ? value : typeof fallback === 'boolean' ? fallback : undefined;
     const timed =
       typeof call.startedAt === 'number' &&
       Number.isFinite(call.startedAt) &&
@@ -2124,8 +1904,11 @@ export class Interaction {
       costExplicit: costUsd === undefined ? undefined : costExplicit,
       costSource: costUsd === undefined ? undefined : costSource,
       credits,
-      creditsExplicit,
-      ...(attempted?.meta ?? merged),
+      creditsExplicit: credits !== undefined,
+      agentName: call.agentName,
+      callPurpose,
+      fallbackUsed: flag(call.fallbackUsed, details?.fallbackUsed),
+      byok: flag(call.byok, details?.byok),
       latencyMs: timed ? Math.round(endedAt - startedAt) : undefined,
       timeToFirstTokenMs:
         timed &&
@@ -2140,7 +1923,6 @@ export class Interaction {
       responseId: call.responseId,
       usageKnown: call.usageKnown !== false,
       fromSpan,
-      pricingActive: overlappingPricing || undefined,
       startedAt,
       endedAt,
       matched: false,
@@ -2149,73 +1931,110 @@ export class Interaction {
     };
     // The answer's first token, as a wrapper marks it. A failed attempt's is not the answer's, nor is
     // one recorded while paused, nor one before the call's own start (clamped when it ends first).
-    const answerFirstTokenAt =
+    const answerFirstTokenAt = () =>
       recorded.timeToFirstTokenMs !== undefined &&
       !call.errorType &&
-      !recordedWhilePaused &&
+      this.#pausedAt === undefined &&
       typeof firstTokenAt === 'number' &&
       firstTokenAt >= (call.startedAt ?? Infinity)
         ? firstTokenAt
         : undefined;
-    if (this.#pausedAt === undefined && !call.errorType) {
-      if (fromSpan && this.capture.answerText) {
-        this.#spanResponseText = outputText;
-        this.#spanResponseSource = recorded;
+    const earlier =
+      retained() ??
+      (responseKey && this.#seen.has(responseKey)
+        ? undefined
+        : this.#twin(call, fromSpan, startedAt, endedAt, this.#pricingReports.keys(), true));
+    const noteAnswer = () => {
+      const firstToken = answerFirstTokenAt();
+      this.resume();
+      this.#noteAnswer(recorded, outputText);
+      return firstToken;
+    };
+    if (
+      earlier &&
+      (earlier === beforeCapture || (earlier.fromSpan !== fromSpan && !earlier.matched))
+    ) {
+      const admitPending = this.#pricingReports.get(earlier);
+      const twin = earlier.fromSpan !== fromSpan && !earlier.matched;
+      const named = !nonEmpty(earlier.agentName);
+      if (twin) {
+        admitPending?.();
+        this.#holdFirstToken(earlier, noteAnswer());
+        this.#mergeTwin(earlier, recorded);
+      } else {
+        enrichCall(earlier, recorded);
+        if (named && nonEmpty(earlier.agentName)) this.#restampCall(earlier);
+        this.#repriceCredits(earlier);
+        if (this.ended) return false;
+        this.#holdFirstToken(earlier, noteAnswer());
       }
-      if (this.keepsText && outputText !== undefined && outputText !== '') {
-        this.#answer = outputText;
-        this.#answerSource = recorded;
-      }
+      if (!this.ended && !this.paused) this.#emitReadyCalls();
+      return admitPending !== undefined || (twin && !fromSpan);
     }
-    if (responseKey) {
-      const earlier = this.#seen.get(responseKey);
-      if (earlier) {
-        this.#holdFirstToken(earlier, answerFirstTokenAt);
-        if (earlier.fromSpan !== fromSpan && !earlier.matched) {
-          this.#mergeTwin(earlier, recorded, attempted?.reportedCost);
+    let admitted = false;
+    const admit = () => {
+      if (admitted || this.ended) return;
+      admitted = true;
+      this.#pricingReports.delete(recorded);
+      this.#admitCall(recorded, responseKey, noteAnswer());
+    };
+    this.#pricingReports.set(recorded, admit);
+    try {
+      this.#priceCredits(recorded);
+    } finally {
+      this.#pricingReports.delete(recorded);
+    }
+    if (this.ended) return false;
+    if (!admitted) {
+      if (responseKey && this.#seen.has(responseKey) && !this.#seen.get(responseKey)) return false;
+      const firstToken = noteAnswer();
+      const current = retained();
+      if (current) {
+        this.#holdFirstToken(current, firstToken);
+        if (current.fromSpan !== fromSpan && !current.matched) {
+          this.#mergeTwin(current, recorded);
           return !fromSpan;
-        } else {
-          const repriced =
-            (earlier.agentName === undefined && recorded.agentName !== undefined) ||
-            (earlier.callPurpose === undefined && recorded.callPurpose !== undefined) ||
-            (earlier.byok === undefined && recorded.byok !== undefined) ||
-            (earlier.fallbackUsed === undefined && recorded.fallbackUsed !== undefined);
-          if (!nonEmpty(earlier.agentName) && nonEmpty(recorded.agentName)) {
-            earlier.agentName = recorded.agentName;
-            this.#restampCall(earlier);
-          }
-          earlier.callPurpose ??= recorded.callPurpose;
-          // A repeat published its flags before user code; do not restore stale flags after reentry.
-          if (!repeat && !(earlier === retained && earlier.matched)) {
-            earlier.fallbackUsed = recorded.fallbackUsed ?? earlier.fallbackUsed;
-            earlier.byok = recorded.byok ?? earlier.byok;
-          }
-          if (!earlier.creditsExplicit) {
-            earlier.credits =
-              repeat || repriced || (hook && attempted?.b === earlier)
-                ? recorded.credits
-                : (earlier.credits ?? recorded.credits);
-            earlier.creditsExplicit = recorded.creditsExplicit;
-          }
         }
-        if (this.paused) return false;
-        this.#emitReadyCalls();
+        const named = !nonEmpty(current.agentName);
+        enrichCall(current, recorded);
+        if (named && nonEmpty(current.agentName)) this.#restampCall(current);
+        if (!current.creditsExplicit) current.credits ??= recorded.credits;
+        if (!this.paused) this.#emitReadyCalls();
         return false;
       }
+      this.#admitCall(recorded, responseKey, firstToken);
     }
-    // The credit hook may have recorded (or matched) a twin, so select it after re-entry.
-    const twin = this.#twin(call, fromSpan, startedAt, endedAt);
-    if (twin) {
-      this.#holdFirstToken(twin, answerFirstTokenAt);
-      this.#mergeTwin(twin, recorded, attempted?.reportedCost);
-      return !fromSpan;
+    if (state.config.emitLlmCalls) {
+      finish();
+      this.#emitReadyCalls();
+    } else finish();
+    this.#flush();
+    return !admitted || !fromSpan;
+  }
+
+  #noteAnswer(recorded: RecordedCall, outputText: string | undefined): void {
+    if (this.paused || recorded.errorType) return;
+    if (recorded.fromSpan && this.capture.answerText) {
+      this.#spanResponseText = outputText;
+      this.#spanResponseSource = recorded;
     }
+    if (this.keepsText && outputText !== undefined && outputText !== '') {
+      this.#answer = outputText;
+      this.#answerSource = recorded;
+    }
+  }
+
+  #admitCall(
+    recorded: RecordedCall,
+    responseKey: string | undefined,
+    answerFirstTokenAt: number | undefined,
+  ): void {
     this.#callCount++;
     recorded.reportSequence = this.#callCount;
     this.#writes++;
     this.#stampCall(recorded);
     recorded.callIndex = this.#callSeq + 1;
-    this.#callSeq += callCount;
+    this.#callSeq += recorded.callCount;
     this.#noteCallOutcome(recorded);
     // Reserve admission before calling the transport: track() can reenter recordCall().
     if (responseKey) this.#admitSeen(responseKey, recorded);
@@ -2251,15 +2070,7 @@ export class Interaction {
             },
           });
       }
-      // All usage and pending product events are admitted before transport can reenter.
-      finish();
-      this.#emitReadyCalls();
-      this.#flush();
-    } else {
-      finish();
-      this.#flush();
     }
-    return true;
   }
 
   /**
@@ -2274,18 +2085,78 @@ export class Interaction {
     else this.firstTokenAt(at, 1);
   }
 
-  #mergeTwin(
-    kept: RecordedCall,
-    later: RecordedCall,
-    attemptedReportedCost: number | undefined,
-  ): void {
+  #repriceCredits(call: RecordedCall): void {
+    call.pricingRevision = (call.pricingRevision ?? 0) + 1;
+    if (!call.creditsExplicit) call.credits = undefined;
+    this.#priceCredits(call);
+  }
+
+  #priceCredits(call: RecordedCall): void {
+    const hook = state.config.credits;
+    if (!hook || call.pricingActive) return;
+    call.pricingActive = true;
+    try {
+      for (
+        let attempts = 0;
+        !this.ended && call.usageKnown && !call.errorType && !call.creditsExplicit;
+        attempts++
+      ) {
+        if (attempts === 3) {
+          reportError(
+            'credits_unstable',
+            'credits',
+            new Error('pricing basis changed during three credits attempts'),
+          );
+          return;
+        }
+        const revision = call.pricingRevision;
+        const matched = call.matched;
+        try {
+          const raw = withCallDetails({ ...currentCallDetails(), wrapperSpan: undefined }, () =>
+            hook({
+              provider: call.provider,
+              model: call.rawModel ?? call.model,
+              inputTokens: call.inputTokens,
+              outputTokens: call.outputTokens,
+              reasoningTokens: call.reasoningTokens,
+              cachedInputTokens: call.cachedInputTokens,
+              cacheWriteTokens: call.cacheWriteTokens,
+              serviceTier: call.serviceTier,
+              costUsd: call.costUsd,
+              ...(call.costSource && { costSource: call.costSource }),
+              callCount: call.callCount,
+              agentName: call.agentName,
+              callPurpose: call.callPurpose,
+              fallbackUsed: call.fallbackUsed,
+              byok: call.byok,
+            }),
+          );
+          const credits = creditsOf(raw);
+          if (raw != null && credits === undefined)
+            throw new TypeError(
+              'credits must return a finite non-negative number, null or undefined',
+            );
+          if (this.ended || revision !== call.pricingRevision) continue;
+          call.credits = credits;
+        } catch (err) {
+          if (!matched && call.matched) continue;
+          reportError('user_callback', 'credits', err);
+          if (!matched && call.matched) continue;
+        }
+        return;
+      }
+    } finally {
+      call.pricingActive = false;
+    }
+  }
+
+  #mergeTwin(kept: RecordedCall, later: RecordedCall): void {
     if (this.#answerSource === later) this.#answerSource = kept;
     if (this.#spanResponseSource === later) this.#spanResponseSource = kept;
     // A twin that stands for more calls takes more places in `call_index`.
     this.#callSeq += Math.max(0, later.callCount - kept.callCount);
-    kept.pricingRevision = (kept.pricingRevision ?? 0) + 1;
     const named = !nonEmpty(kept.agentName);
-    mergeTwin(kept, later, attemptedReportedCost);
+    mergeTwin(kept, later);
     if (named && nonEmpty(kept.agentName)) this.#restampCall(kept);
     // Without advancing the count, replace a generic app hint with the latest specific error hint.
     if (
@@ -2300,7 +2171,7 @@ export class Interaction {
     );
     if (kept.responseId)
       this.#admitSeen(JSON.stringify([kept.provider ?? '', kept.responseId]), kept);
-    this.#emitReadyCalls();
+    this.#repriceCredits(kept);
   }
 
   /** Reconcile outcomes at the call's first report position, including older merged twins. */
@@ -3879,13 +3750,15 @@ export class Interaction {
     fromSpan: boolean,
     startedAt: number,
     endedAt: number,
+    candidates: Iterable<RecordedCall> = this.#calls,
+    matchResponseId = false,
   ): RecordedCall | undefined {
     let best: { c: RecordedCall; distance: number } | undefined;
-    for (const c of this.#calls) {
+    for (const c of candidates) {
+      if (c.fromSpan === fromSpan || c.matched || (c.provider ?? '') !== (call.provider ?? ''))
+        continue;
+      if (matchResponseId && call.responseId && c.responseId === call.responseId) return c;
       if (
-        c.fromSpan === fromSpan ||
-        c.matched ||
-        (c.provider ?? '') !== (call.provider ?? '') ||
         (c.agentName && call.agentName && c.agentName !== call.agentName) ||
         (c.responseId && call.responseId) ||
         !sameModel(c.model, call.model) ||
@@ -4294,37 +4167,40 @@ function creditedTotal(calls: readonly RecordedCall[]): number | undefined {
   return Number.isFinite(total) ? round8(total) : undefined;
 }
 
+function enrichCall(kept: RecordedCall, later: RecordedCall): void {
+  kept.agentName ??= later.agentName;
+  kept.callPurpose ??= later.callPurpose;
+  kept.fallbackUsed = later.fallbackUsed ?? kept.fallbackUsed;
+  kept.byok = later.byok ?? kept.byok;
+  if (later.creditsExplicit && !kept.creditsExplicit && kept.errorType !== 'cancelled') {
+    kept.credits = later.credits;
+    kept.creditsExplicit = true;
+  }
+}
+
 /**
  * Folds a second report of one call into the first: the adapter's numbers win when it knew the
  * usage, and fields the kept report lacks are filled in.
  */
-function mergeTwin(
-  kept: RecordedCall,
-  later: RecordedCall,
-  attemptedReportedCost: number | undefined,
-): void {
+function mergeTwin(kept: RecordedCall, later: RecordedCall): void {
   // Capture reported amounts before authoritative usage replaces either report's pricing.
   const reportedCost = later.costExplicit
     ? later.costUsd
     : kept.costExplicit
       ? kept.costUsd
       : undefined;
-  const reportedCredits = later.creditsExplicit
-    ? later.credits
-    : kept.creditsExplicit
-      ? kept.credits
-      : undefined;
-  const keptReportedCredits = kept.costExplicit && !later.costExplicit ? kept.credits : undefined;
+  const keptCredits = kept.creditsExplicit ? kept.credits : undefined;
+  const laterCredits = later.creditsExplicit ? later.credits : undefined;
+  const takesUsage =
+    later.usageKnown && ((!later.fromSpan && !later.errorType) || !kept.usageKnown);
   kept.matched = true;
   kept.spanId ??= later.spanId;
   kept.spanSource ??= later.spanSource;
   kept.answerText = later.answerText ?? kept.answerText;
   // The adapter's view of the call wins; a span fills in what it lacks.
   kept.content = later.fromSpan ? (kept.content ?? later.content) : (later.content ?? kept.content);
-  if (later.callCount > kept.callCount && !kept.creditsExplicit) kept.credits = later.credits;
   kept.callCount = Math.max(kept.callCount, later.callCount);
-  const adapter = later.fromSpan ? kept : later;
-  if (adapter === later && later.usageKnown && !later.errorType) {
+  if (takesUsage) {
     kept.rawModel = later.rawModel ?? later.model;
     kept.inputTokens = later.inputTokens;
     kept.outputTokens = later.outputTokens;
@@ -4337,24 +4213,6 @@ function mergeTwin(
     kept.costUsd = later.costUsd;
     kept.costExplicit = later.costExplicit;
     kept.costSource = later.costSource;
-    kept.credits = later.credits;
-    kept.creditsExplicit = later.creditsExplicit;
-    kept.usageKnown = true;
-  } else if (!kept.usageKnown && later.usageKnown) {
-    kept.rawModel = later.rawModel ?? later.model;
-    kept.inputTokens = later.inputTokens;
-    kept.outputTokens = later.outputTokens;
-    kept.reasoningTokens = later.reasoningTokens;
-    kept.cachedInputTokens = later.cachedInputTokens;
-    kept.cacheWriteTokens = later.cacheWriteTokens;
-    kept.cacheWrite1hTokens = later.cacheWrite1hTokens;
-    kept.serverToolCallCount = later.serverToolCallCount;
-    kept.serverToolCostUsd = later.serverToolCostUsd;
-    kept.costUsd = later.costUsd;
-    kept.costExplicit = later.costExplicit;
-    kept.costSource = later.costSource;
-    kept.credits = later.credits;
-    kept.creditsExplicit = later.creditsExplicit;
     kept.usageKnown = true;
   }
   if (kept.costUsd === undefined && !kept.errorType && !kept.usageKnown) {
@@ -4370,26 +4228,21 @@ function mergeTwin(
     kept.finishReason = nonEmpty(later.finishReason) ?? kept.finishReason;
   else if (FINISH_ERRORS.get(String(later.finishReason)) === 'length')
     kept.finishReason = later.finishReason;
+  const adoptsReportedCost = !kept.costExplicit && reportedCost !== undefined;
   if (kept.errorType) {
     kept.costUsd = reportedCost;
     kept.costExplicit = reportedCost !== undefined;
     kept.costSource = reportedCost !== undefined ? 'reported' : undefined;
-    kept.credits = reportedCredits;
-    kept.creditsExplicit = reportedCredits !== undefined;
     kept.serverToolCostUsd = undefined;
-  } else if (!kept.costExplicit && reportedCost !== undefined) {
+  } else if (adoptsReportedCost) {
     kept.costUsd = reportedCost;
     kept.costExplicit = true;
     kept.costSource = 'reported';
     kept.serverToolCostUsd = undefined;
-    kept.credits =
-      reportedCredits ??
-      (attemptedReportedCost === reportedCost ? later.credits : keptReportedCredits);
-    kept.creditsExplicit = reportedCredits !== undefined;
-  } else if (kept.credits === undefined && !kept.usageKnown) {
-    kept.credits = later.credits;
-    kept.creditsExplicit = later.creditsExplicit;
   }
+  kept.credits =
+    kept.errorType || takesUsage ? (laterCredits ?? keptCredits) : (keptCredits ?? laterCredits);
+  kept.creditsExplicit = kept.credits !== undefined;
   kept.model ??= later.model;
   kept.requestedModel ??= later.requestedModel;
   kept.agentName ??= later.agentName;

@@ -23,23 +23,26 @@ const callTokens = (a: FakeAnalytics) =>
     .sort((x, y) => x - y);
 const segments = (a: FakeAnalytics) => a.named('ai_response_received').map((e) => e.properties);
 
-it('credits reentry shares the per-call retry budget', () => {
-  let armed = false;
-  let attempts = 0;
+it('an in-flight span shares its retry budget with the merged twin', () => {
+  const report = { ...span, responseId: 'budget', inputTokens: 10 };
+  const attempts: number[] = [];
+  const errors: string[] = [];
   const a = setup({
     emitLlmCalls: true,
+    onError: (_error, info) => errors.push(info.kind),
     credits(c) {
-      if (armed && ++attempts < 6)
-        i.recordCall({ ...span, responseId: 'budget', inputTokens: 10, byok: !c.byok });
+      attempts.push(c.inputTokens);
+      if (c.inputTokens === 10)
+        i.recordCall({ ...report, integration: 'openai', inputTokens: 100 });
+      else i.recordCall({ ...report, byok: !c.byok });
       return c.inputTokens * (c.byok ? 2 : 1);
     },
   });
   const i = startInteraction({ userId: 'u' });
-  i.recordCall({ ...span, responseId: 'budget', inputTokens: 10 });
-  armed = true;
-  i.recordCall({ ...span, integration: 'openai', responseId: 'budget', inputTokens: 100 });
+  i.recordCall(report);
   i.end();
-  expect(attempts).toBe(3);
+  expect(attempts).toEqual([10, 100, 100]);
+  expect(errors).toEqual(['credits_unstable']);
   expect(segments(a).at(-1)).not.toHaveProperty('total_credits');
 });
 

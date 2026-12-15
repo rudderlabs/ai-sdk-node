@@ -94,7 +94,7 @@ it('refused retry pause keeps merged metadata and credits', () => {
   });
 });
 it.each(['segment', 'in-process', 'json'])(
-  'an inner authoritative twin keeps its newer flags (%s)',
+  'a duplicate wrapper cannot replace merged usage but can enrich its flags (%s)',
   (mode) => {
     let armed = false,
       nested = false;
@@ -122,16 +122,12 @@ it.each(['segment', 'in-process', 'json'])(
     });
     i.end();
     const p = a.named('ai_response_received').at(-1)!.properties;
-    console.log(
-      'INNER_TWIN_RESULT',
-      JSON.stringify({
-        priced,
-        credits: p.total_credits,
-        usage: p.usage_breakdown,
-        events: a.named('ai_llm_response_received').map((e) => e.properties),
-      }),
-    );
-    expect(p).toMatchObject({ total_input_tokens: 1000, total_credits: 2000 });
+    expect(priced).toEqual([
+      [10, false, false],
+      [100, false, false],
+      [100, true, true],
+    ]);
+    expect(p).toMatchObject({ total_input_tokens: 100, total_credits: 200 });
     expect(a.named('ai_llm_response_received').at(-1)!.properties).toMatchObject({
       byok: true,
       fallback_used: true,

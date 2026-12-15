@@ -558,6 +558,36 @@ describe('cost_source', () => {
     expect(a.response().usage_breakdown).not.toHaveProperty('0.credits');
   });
 
+  it.each([0, 5])(
+    'keeps explicit credits from a failed twin without reported USD (%s)',
+    (amount) => {
+      const credits = vi.fn(({ inputTokens }: CreditCall) => inputTokens);
+      const a = setup({ emitLlmCalls: true, credits });
+      const i = startInteraction({ userId: 'u' });
+      i.recordCall(
+        call({ integration: 'tracing', startedAt: 100, responseId: 'failed', costUsd: 0.5 }),
+      );
+      i.recordCall(
+        call({
+          integration: 'openai',
+          responseId: 'failed',
+          errorType: 'api_error',
+          credits: amount,
+        }),
+      );
+      i.end();
+
+      const usage = { cost_usd: 0.5, cost_source: 'reported', credits: amount };
+      expect(a.one('ai_llm_response_received').properties).toMatchObject(usage);
+      expect(a.response()).toMatchObject({
+        total_cost_usd: 0.5,
+        total_credits: amount,
+        usage_breakdown: [usage],
+      });
+      expect(credits).toHaveBeenCalledTimes(1);
+    },
+  );
+
   it('shares three credits attempts across a reentrant reported twin and flag changes', () => {
     let wrapperAttempts = 0;
     const credits = vi.fn(({ inputTokens, byok }: CreditCall) => {
