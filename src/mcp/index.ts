@@ -468,7 +468,9 @@ function withDefaults(found: unknown, authInfo: McpAuthInfo | undefined): Resolv
         )
           raw[key] = text;
       }
-  // Like the emitted ID, a blank override falls back to the token's raw client ID.
+  // The token's client ID is the default only when identify leaves the field unset. Client state keeps it
+  // under a blank override, as before; events and the inactivity key leave it out.
+  const tokenClientId = raw.oauthClientId === undefined ? opaque(authInfo?.clientId) : undefined;
   if (!trimWhiteSpace(raw.oauthClientId ?? '') && typeof authInfo?.clientId === 'string')
     raw.oauthClientId = authInfo.clientId;
   const given: unknown = isObject(found) ? found.tokenScopes : undefined;
@@ -476,7 +478,7 @@ function withDefaults(found: unknown, authInfo: McpAuthInfo | undefined): Resolv
   return {
     ...(id as McpIdentity),
     raw,
-    oauthClientId: (id.oauthClientId as string | undefined) ?? opaque(authInfo?.clientId),
+    oauthClientId: (id.oauthClientId as string | undefined) ?? tokenClientId,
     tokenScopes: Array.isArray(scopes)
       ? names(
           scopes
@@ -551,7 +553,7 @@ const ownerKey = (id: Resolved | undefined): string => JSON.stringify(rawIdentit
 /** The identity used to remember a client; never use the emitted ai_system fallback. */
 function clientKey(id: Resolved): string | undefined {
   const [account, user, anon, oauth] = rawIdentity(id);
-  return id.oauthClientId || id.userId || id.anonymousId
+  return trimWhiteSpace(oauth) || id.userId || id.anonymousId
     ? JSON.stringify([account, oauth, user || anon])
     : undefined;
 }
@@ -884,7 +886,8 @@ class Connection {
     // A blank value (empty or only White_Space) is absent; a present one keeps its raw text.
     const [account, rawUser, rawAnon, rawOauth] = rawIdentity(id);
     const present = (v: string): string => (trimWhiteSpace(v) ? v : '');
-    const [user, anon, oauth] = [present(rawUser), present(rawAnon), present(rawOauth)];
+    const [user, anon] = [present(rawUser), present(rawAnon)];
+    const oauth = id.oauthClientId === undefined ? '' : rawOauth;
     let derived = conversation;
     if (!derived) {
       if (!user && !anon && !oauth) return;
@@ -1093,6 +1096,9 @@ class Connection {
       version: str(ctx.base.client_version),
     };
     const resolveRequestClient = (resolved: Resolved): void => {
+      // A sync identify reads the connection's client in context(); an async one once its owner is known.
+      if (!requestClient.name && !requestClient.version && this.clientOwner === ownerKey(resolved))
+        ({ name: requestClient.name, version: requestClient.version } = checkedClient(this.client));
       this.requestIdentity(ctx, resolved, message.method !== 'initialize');
       if (str(ctx.base.client_name) || str(ctx.base.client_version)) return;
       let name: string | undefined;
