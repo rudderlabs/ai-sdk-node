@@ -730,6 +730,43 @@ describe('wrapMcpServer: request_context', () => {
 });
 
 describe('wrapMcpServer: declared tool events and capability requests', () => {
+  it.each(['return first', 'direct first', 'return only'] as const)(
+    'keeps delivered copies separate by dispatch mode (%s)',
+    async (order) => {
+      const shared = {
+        display: 'public',
+        private: 'HIDDEN',
+        toJSON: () => ({ display: 'public' }),
+      };
+      const first = { toJSON: () => shared };
+      const structuredContent = {
+        'return first': { first, second: shared },
+        'direct first': { second: shared, first },
+        'return only': { first },
+      }[order];
+      const server = new McpServer({ name: 'projection-mcp', version: '1.0.0' });
+      server.registerTool('lookup', {}, () => ({
+        content: [],
+        structuredContent,
+      }));
+      const analytics = wrap(server, {
+        eventRules: {
+          tools: {
+            lookup: {
+              event: 'lookup_done',
+              properties: () => ({ direct: shared, returned: { toJSON: () => shared } }),
+            },
+          },
+        },
+      });
+      const client = await connect(server);
+      await client.callTool({ name: 'lookup' });
+      const { direct, returned } = props(analytics, 'lookup_done');
+      expect(direct).toEqual({ display: 'public' });
+      expect(returned).toEqual({ display: 'public', private: 'HIDDEN' });
+    },
+  );
+
   it('does not redispatch an undelivered identity returned by a rule serializer', async () => {
     const shared = { display: 'safe', toJSON: () => ({ value: 'PRIVATE' }) };
     const server = new McpServer({ name: 'projection-mcp', version: '1.0.0' });

@@ -220,7 +220,7 @@ it('MCP in-memory writes reuse a delivered child also returned by its parent ser
   }
 });
 
-it('MCP rule serializer returns reuse delivered identities without redispatch', async () => {
+it('MCP rule serializer returns do not reuse a dispatched-only delivered copy', async () => {
   const toJSON = vi.fn(() => ({ display: 'public' }));
   const shared = { display: 'public', private: 'HIDDEN', toJSON };
   const h = await harness(false, 'memory', () => ({
@@ -239,7 +239,7 @@ it('MCP rule serializer returns reuse delivered identities without redispatch', 
     await tick();
     const properties = h.a.one('lookup_done').properties;
     expect(properties.direct).toEqual({ display: 'public' });
-    expect(properties.projected).toEqual({ display: 'public' });
+    expect(properties.projected).toEqual({ display: 'public', private: 'HIDDEN' });
     expect(toJSON).toHaveBeenCalledOnce();
   } finally {
     await h.close();

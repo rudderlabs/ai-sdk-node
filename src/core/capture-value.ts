@@ -29,6 +29,10 @@ interface Resolved {
 }
 
 export type ReportCopy = (value: object) => ReportValue | undefined;
+interface DispatchSeen {
+  dispatched: WeakSet<object>;
+  undispatched: WeakSet<object>;
+}
 
 const reportOverrides = new WeakMap<WeakMap<object, unknown>, WeakMap<object, ReportValue>>();
 
@@ -46,7 +50,7 @@ export function rememberedReportCopy(
 interface RuleCapture {
   aliases?: ReadonlyArray<readonly [object, unknown]>;
   reportCopy?: ReportCopy;
-  deliveredCopy?: ReportCopy;
+  deliveredCopy?: (value: object, dispatch: boolean) => ReportValue | undefined;
 }
 
 const CAPPED = Symbol('too much work to measure exactly');
@@ -148,9 +152,10 @@ class StrictFail extends Error {}
 function exactJsonSize(
   root: unknown,
   hooks: SizeHooks,
-  seen?: WeakMap<object, boolean>,
+  seen?: DispatchSeen,
 ): number | undefined | typeof CAPPED {
-  const done = new Map<object, { size: number; height: number }>();
+  const dispatched = new Map<object, { size: number; height: number }>();
+  const undispatched = new Map<object, { size: number; height: number }>();
   const bytesDone = new Map<object, number>();
   const path = new Set<object>();
   const flag = { state: 'ok' as 'ok' | 'invalid' | 'capped', visits: 0 };
@@ -174,7 +179,8 @@ function exactJsonSize(
     // Native bytes are leaves: the walk lets them past the depth cap.
     if (isBytes(value)) return { size: bytesSize(value, bytesDone), height: -1 };
     if (running.has(value)) return NULL;
-    if (depth < 64 && seen && !seen.has(value)) seen.set(value, dispatch);
+    if (depth < 64) (dispatch ? seen?.dispatched : seen?.undispatched)?.add(value);
+    const done = dispatch ? dispatched : undispatched;
     const prior = done.get(value);
     if (prior) return depth + prior.height >= 64 ? { size: fail('invalid'), height: 0 } : prior;
     if (path.has(value) || depth >= 64) return { size: fail('invalid'), height: 0 };
@@ -299,11 +305,7 @@ export function captureValue<T = unknown>(
   build?: (
     resolved: unknown,
     resolve: (value: unknown, dispatch?: boolean) => unknown,
-    size: (
-      value: unknown,
-      stringAsText?: boolean,
-      seen?: WeakMap<object, boolean>,
-    ) => number | undefined,
+    size: (value: unknown, stringAsText?: boolean, seen?: DispatchSeen) => number | undefined,
     walkFailed: boolean,
     /** Reads the top-level fields of the whole value as the copy has them, without copying it. */
     top: TopLevel,
@@ -323,6 +325,7 @@ export function captureValue<T = unknown>(
       : captured.map(([key, value]) => [key, { value, json: value }]),
   );
   const memo = rule ? new Map<object, Resolved>() : seeded;
+  const undispatched = new Map<object, Resolved>();
   let partial: Map<object, Resolved> | undefined;
   const path = new Set<object>();
   const { once: readOnce, recall } = propertyReads();
@@ -356,10 +359,15 @@ export function captureValue<T = unknown>(
     if (out instanceof Threw) throw out.error;
     return out;
   };
-  const remember = (value: object, output: Resolved, contextual: boolean): Resolved => {
+  const remember = (
+    value: object,
+    output: Resolved,
+    contextual: boolean,
+    dispatch: boolean,
+  ): Resolved => {
     if (contextual) return output;
-    if (!cut.has(value)) memo.set(value, output);
-    else if (toolCache) (partial ??= new Map()).set(value, output);
+    if (!cut.has(value)) (dispatch ? memo : undispatched).set(value, output);
+    else if (dispatch && toolCache) (partial ??= new Map()).set(value, output);
     return output;
   };
   const spent = (): boolean => {
@@ -411,7 +419,7 @@ export function captureValue<T = unknown>(
     ) {
       const saved = seeded.get(value);
       if (saved) return saved;
-      const delivered = rule.deliveredCopy?.(value);
+      const delivered = rule.deliveredCopy?.(value, dispatch);
       if (delivered) return { value: delivered.value, json: delivered.value };
     }
     const ownReport = object && dispatch ? rule?.reportCopy?.(value) : undefined;
@@ -434,7 +442,7 @@ export function captureValue<T = unknown>(
     if (running.has(value)) return { value: null, json: null };
     if (path.has(value) || depth >= 64) return { value: undefined, json: undefined, invalid: true };
     const contextual = field !== undefined && ownReport === undefined;
-    const prior = contextual ? undefined : memo.get(value);
+    const prior = contextual ? undefined : (dispatch ? memo : undispatched).get(value);
     if (prior) return prior;
     if (captured instanceof WeakMap && captured.has(value))
       return { value: captured.get(value), json: captured.get(value) };
@@ -448,7 +456,7 @@ export function captureValue<T = unknown>(
           output = { value: null, json: null };
         }
 
-        return remember(value, output, contextual);
+        return remember(value, output, contextual, dispatch);
       }
       let serializer: unknown;
       try {
@@ -470,7 +478,7 @@ export function captureValue<T = unknown>(
         } finally {
           running.delete(value);
         }
-        return remember(value, output, contextual);
+        return remember(value, output, contextual, dispatch);
       }
       // JSON unboxes these after toJSON, including nested wrappers.
       if (value instanceof Number || value instanceof String || value instanceof Boolean) {
@@ -481,7 +489,7 @@ export function captureValue<T = unknown>(
               ? String.prototype.valueOf.call(value)
               : Boolean.prototype.valueOf.call(value);
         const output = walk(primitive, key, depth + 1);
-        return remember(value, output, contextual);
+        return remember(value, output, contextual, dispatch);
       }
       if (value instanceof Date) {
         const text = Number.isNaN(value.getTime()) ? null : value.toISOString();
@@ -609,7 +617,7 @@ export function captureValue<T = unknown>(
           invalid: filtered === undefined || (!(value instanceof Map) && invalid),
         };
       }
-      return remember(value, output, contextual);
+      return remember(value, output, contextual, dispatch);
     } finally {
       path.delete(value);
     }
@@ -647,12 +655,8 @@ export function captureValue<T = unknown>(
     }
     return jsonBytes(value);
   };
-  let sized: WeakMap<object, boolean> | undefined;
-  const size = (
-    value: unknown,
-    stringAsText = false,
-    seen?: WeakMap<object, boolean>,
-  ): number | undefined => {
+  let sized: DispatchSeen | undefined;
+  const size = (value: unknown, stringAsText = false, seen?: DispatchSeen): number | undefined => {
     sized = seen;
     if (stringAsText && typeof value === 'string') return Buffer.byteLength(value, 'utf8');
     const exact = exactJsonSize(
@@ -711,8 +715,7 @@ export function captureValue<T = unknown>(
   const copyOf: ReportCopy = (value) => {
     const output = memo.get(value) ?? partial?.get(value);
     if (output) return reportOf(output.value);
-    const dispatch = sized?.get(value);
-    return dispatch === undefined ? undefined : reportOf(resolve(value, dispatch));
+    return sized?.dispatched.has(value) ? reportOf(resolve(value)) : undefined;
   };
   try {
     const resolved = resolve(value);
@@ -738,6 +741,7 @@ export function captureValue<T = unknown>(
       for (const [key, output] of memo) cache.set(key, stripShared(output.value, shared));
     }
     memo.clear();
+    undispatched.clear();
     path.clear();
   }
 }
