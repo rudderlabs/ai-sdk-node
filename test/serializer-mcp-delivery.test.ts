@@ -1,5 +1,6 @@
 import { serializerToolCall } from './mcp-helpers.ts';
 /* eslint-disable @typescript-eslint/no-explicit-any, @typescript-eslint/no-deprecated -- cover both MCP SDK lines and native writes */
+import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { Server as Server1 } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport as Stdio1 } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { WebStandardStreamableHTTPServerTransport as Http1 } from '@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js';
@@ -43,12 +44,16 @@ async function harness(
   const input = new PassThrough(),
     output = new PassThrough();
   output.resume();
+  const [peer, memory] = transport === 'memory' ? InMemoryTransport.createLinkedPair() : [];
+  const received = vi.fn<(message: any) => void>();
+  if (peer) peer.onmessage = received;
   const t: any =
-    transport === 'custom'
+    memory ??
+    (transport === 'custom'
       ? { start: async () => {}, close: async () => {}, send: async () => {} }
       : transport === 'stdio'
         ? new (v2 ? Stdio2 : Stdio1)(input, output)
-        : new (v2 ? Http2 : Http1)({ enableJsonResponse: transport === 'http-json' });
+        : new (v2 ? Http2 : Http1)({ enableJsonResponse: transport === 'http-json' }));
   if (transport.startsWith('http')) {
     for (const id of [1, 2]) {
       t._requestToStreamMapping.set(id, `s${id}`);
@@ -80,7 +85,7 @@ async function harness(
     input.destroy();
     output.destroy();
   };
-  return { a, t, call, release, reject, close };
+  return { a, t, call, release, reject, close, received };
 }
 
 it.each([false, true])(
@@ -160,48 +165,113 @@ it.each([false, true])(
   },
 );
 
-it.each([false, true, 'throw'] as const)(
-  'MCP delayed identity does not read result before when() (%s)',
-  async (decision) => {
-    let identify!: (identity: { userId: string }) => void;
-    const identity = new Promise<{ userId: string }>((resolve) => (identify = resolve));
-    let reads = 0;
-    const list = new Proxy(Array<unknown>(150_000), {
-      get(target, key, receiver) {
-        reads++;
-        return Reflect.get(target, key, receiver);
-      },
+it.each([false, true])('MCP custom writes keep sizing omissions (isError=%s)', async (isError) => {
+  const toJSON = vi
+    .fn()
+    .mockReturnValueOnce({ title: 'public' })
+    .mockReturnValue({ title: 'public', private: 'PRIVATE_CANARY' });
+  const child = { toJSON };
+  const h = await harness(false, 'custom', (_args: unknown, result: any) => ({
+    child: result.child,
+  }));
+  try {
+    await h.call(1);
+    const write = h.t.send({
+      jsonrpc: '2.0',
+      id: 1,
+      result: { content: [], isError, structuredContent: { child } },
     });
-    list.fill(list);
-    reads = 0;
-    let readsAtWhen = -1;
-    const when = vi.fn(() => {
-      readsAtWhen = reads;
-      if (decision === 'throw') throw Error('rule rejected');
-      return decision;
+    h.release();
+    await write;
+    await tick();
+    expect(h.a.one('lookup_done').properties.child).toEqual({ title: 'public' });
+    expect(toJSON).toHaveBeenCalledTimes(2);
+  } finally {
+    await h.close();
+  }
+});
+
+it('MCP in-memory writes reuse a delivered child also returned by its parent serializer', async () => {
+  const toJSON = vi
+    .fn()
+    .mockReturnValueOnce({ title: 'public' })
+    .mockReturnValue({ title: 'public', private: 'PRIVATE_CANARY' });
+  const child = { toJSON };
+  const detail = { child };
+  const structuredContent = { detail, toJSON: () => detail };
+  const h = await harness(false, 'memory', (_args: unknown, result: any) => ({
+    detail: result.detail,
+  }));
+  try {
+    await h.call(1);
+    const write = h.t.send({
+      jsonrpc: '2.0',
+      id: 1,
+      result: { content: [], structuredContent },
     });
-    const h = await harness(false, 'custom', () => ({ visible: true }), { identity, when });
-    try {
-      await h.call(1);
-      const write = h.t.send({
-        jsonrpc: '2.0',
-        id: 1,
-        result: { content: [], structuredContent: { list } },
-      });
-      h.release();
-      await write;
-      expect(when).not.toHaveBeenCalled();
-      expect(reads).toBe(0);
-      identify({ userId: 'u1' });
-      await tick();
-      expect(when).toHaveBeenCalledOnce();
-      expect(readsAtWhen).toBe(0);
-      expect(h.a.named('lookup_done')).toHaveLength(decision === true ? 1 : 0);
-    } finally {
-      await h.close();
-    }
-  },
-);
+    h.release();
+    await write;
+    await tick();
+    expect(h.received.mock.lastCall?.[0].result.structuredContent.detail).toBe(detail);
+    expect(h.a.one('lookup_done').properties.detail).toEqual({ child: { title: 'public' } });
+    expect(toJSON).toHaveBeenCalledOnce();
+  } finally {
+    await h.close();
+  }
+});
+
+it('MCP delayed identity does not read result before when()', async () => {
+  let identify!: (identity: { userId: string }) => void;
+  const identity = new Promise<{ userId: string }>((resolve) => (identify = resolve));
+  const getValue = vi.fn(() => 'public');
+  const detail = {
+    get value() {
+      return getValue();
+    },
+  };
+  let readsAtWhen = -1;
+  const when = vi.fn(() => {
+    readsAtWhen = getValue.mock.calls.length;
+    return true;
+  });
+  const h = await harness(false, 'custom', () => ({ visible: true }), { identity, when });
+  try {
+    await h.call(1);
+    const write = h.t.send({
+      jsonrpc: '2.0',
+      id: 1,
+      result: { content: [], structuredContent: { detail } },
+    });
+    h.release();
+    await write;
+    expect(when).not.toHaveBeenCalled();
+    expect(getValue).not.toHaveBeenCalled();
+    identify({ userId: 'u1' });
+    await tick();
+    expect(when).toHaveBeenCalledOnce();
+    expect(readsAtWhen).toBe(0);
+    expect(getValue).toHaveBeenCalledOnce();
+    expect(h.a.one('lookup_done').properties.visible).toBe(true);
+  } finally {
+    await h.close();
+  }
+});
+
+it('MCP cancellation strips rule properties without calling serializers', async () => {
+  const toJSON = vi.fn(() => ({ title: 'PRIVATE_CANARY' }));
+  const h = await harness(false, 'custom', () => ({ detail: { title: 'public', toJSON } }));
+  try {
+    await h.call(1);
+    h.t.onmessage({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 1 } });
+    await tick();
+    expect(h.a.one('mcp_tool_called').properties.error_type).toBe('cancelled');
+    expect(h.a.one('lookup_done').properties.detail).toEqual({ title: 'public' });
+    expect(toJSON).not.toHaveBeenCalled();
+  } finally {
+    await h.close();
+  }
+});
+
 it.each(
   transports.flatMap((t) =>
     ['success', 'error', 'slow-serializer'].map((outcome) => ({ ...t, outcome })),

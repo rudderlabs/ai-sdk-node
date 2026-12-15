@@ -1,6 +1,7 @@
 import {
   captureRuleProperties,
   captureValue,
+  rememberedReportCopy,
   serializerRunning,
   type ReportCopy,
 } from './capture-value.js';
@@ -3692,10 +3693,7 @@ export class Interaction {
             outcome.properties = guardEventProperties(
               captureRuleProperties(extra, {
                 reportCopy: (value) =>
-                  reportCopy?.(value) ??
-                  (tool.capturedValues?.has(value)
-                    ? { value: tool.capturedValues.get(value) }
-                    : undefined),
+                  reportCopy?.(value) ?? rememberedReportCopy(tool.capturedValues, value),
               }),
               this.capture,
               TOOL_EVENT_RESERVED,

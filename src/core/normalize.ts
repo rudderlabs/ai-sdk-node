@@ -5,7 +5,36 @@ const isObject = (v: unknown): v is Record<string, unknown> =>
 
 const DATA_URI = /^data:([a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+)?(;[^,]*)?,/i;
 const PAYLOAD_KEYS = new Set(['data', 'bytes', 'base64', 'b64_json']);
-const strippedUris = new WeakMap<object, Set<string>>();
+export interface ReportValue {
+  value: unknown;
+  placeholder?: boolean;
+}
+
+const reportFields = new WeakMap<object, Map<string | number, ReportValue>>();
+const reportItems = new WeakMap<unknown[], Set<unknown>>();
+export const reportArrayIndices = new WeakMap<unknown[], number[]>();
+
+export function reportField(report: object, key: string): ReportValue | undefined {
+  const field = reportFields.get(report)?.get(key);
+  return (
+    field ??
+    (Object.hasOwn(report, key) ? { value: (report as Record<string, unknown>)[key] } : undefined)
+  );
+}
+
+export function reportItem(
+  report: unknown[],
+  index: number,
+  item: unknown,
+): ReportValue | undefined {
+  const field = reportFields.get(report)?.get(index);
+  if (field && (field.placeholder || field.value === undefined)) {
+    let kept = reportItems.get(report);
+    if (!kept) reportItems.set(report, (kept = new Set(report)));
+    if (kept.has(item)) return undefined;
+  }
+  return field;
+}
 const MEDIA_KEYS = new Set(['mime_type', 'mimeType', 'media_type', 'mediaType', 'source_type']);
 const MEDIA_TYPES = new Set([
   'image',
@@ -47,42 +76,56 @@ function stripNormal(value: unknown, shared?: Map<object, unknown>): unknown {
   const known = shared?.get(value);
   if (known !== undefined) return known;
   const media = !Array.isArray(value) && isMedia(value);
-  let uris: Set<string> | undefined;
-  const out = Array.isArray(value)
-    ? value.filter((v) => !isBytes(v)).map((v) => stripNormal(v, shared))
-    : Object.fromEntries(
-        Object.entries(value)
-          .filter(([k, v]) => !isBytes(v) && !(media && PAYLOAD_KEYS.has(k)))
-          .map(([k, v]) => {
-            const stripped = stripNormal(v, shared);
-            if (shared && typeof v === 'string' && v !== stripped) (uris ??= new Set()).add(k);
-            return [k, stripped];
-          }),
-      );
+  let fields: Map<string | number, ReportValue> | undefined;
+  const note = (key: string | number, original: unknown, stripped: unknown): void => {
+    const placeholder = typeof original === 'string' && original !== stripped;
+    if (shared && (typeof key === 'number' || placeholder))
+      (fields ??= new Map()).set(key, { value: stripped, placeholder });
+  };
+  let out: object;
+  if (Array.isArray(value)) {
+    const items: unknown[] = [];
+    const indices = shared && reportArrayIndices.get(value);
+    value.forEach((item: unknown, index) => {
+      const key = indices?.[index] ?? index;
+      const bytes = isBytes(item);
+      const stripped = bytes ? undefined : stripNormal(item, shared);
+      note(key, item, stripped);
+      if (!bytes) items.push(stripped);
+    });
+    out = items;
+  } else {
+    out = Object.fromEntries(
+      Object.entries(value)
+        .filter(([key, item]) => !isBytes(item) && !(media && PAYLOAD_KEYS.has(key)))
+        .map(([key, item]) => {
+          const stripped = stripNormal(item, shared);
+          note(key, item, stripped);
+          return [key, stripped];
+        }),
+    );
+  }
   shared?.set(value, out);
-  if (uris) strippedUris.set(out, uris);
+  if (fields) reportFields.set(out, fields);
   return out;
-}
-
-/** A fresh rule copy cannot bring back fields the report stripped or left out. */
-export function keepReportKeys(fresh: unknown, report: unknown): unknown {
-  if (!isObject(fresh) || !isObject(report) || isBytes(fresh)) return fresh;
-  const media = isMedia(fresh);
-  const uris = strippedUris.get(report);
-  return Object.fromEntries(
-    Object.entries(fresh)
-      .filter(
-        ([key, value]) =>
-          Object.hasOwn(report, key) && !isBytes(value) && !(media && PAYLOAD_KEYS.has(key)),
-      )
-      .map(([key, value]) => [key, uris?.has(key) ? report[key] : value]),
-  );
 }
 
 /** An object whose keys mark it as media, as {@link stripNormal} reads them. */
 const isMedia = (value: Record<string, unknown>, kind: unknown = value.type): boolean =>
   Object.keys(value).some((k) => MEDIA_KEYS.has(k)) ||
   (typeof kind === 'string' && MEDIA_TYPES.has(kind));
+
+export const isMediaMarker = (key: string): boolean => key === 'type' || MEDIA_KEYS.has(key);
+
+export function stripHiddenMedia(
+  fresh: Record<string, unknown>,
+  markers: Array<[string, unknown]>,
+): Record<string, unknown> | undefined {
+  const shape = Object.fromEntries(markers);
+  if (isBytes({ type: shape.type ?? fresh.type, data: fresh.data })) return undefined;
+  if (!isMedia(shape)) return fresh;
+  return Object.fromEntries(Object.entries(fresh).filter(([key]) => !PAYLOAD_KEYS.has(key)));
+}
 
 /** A media or `Buffer`-typed object the budget cut: its marker may be among the values left out, so its payload goes too. */
 export const cutMedia = (

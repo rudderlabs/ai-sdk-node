@@ -1996,9 +1996,7 @@ class Connection {
             // No eager copy: size and signals read only what completion needs.
             undefined,
             (_unused, resolve, size, _failed, top, reportCopy) => {
-              // An observed in-memory write can deliver the original identities without encoding.
-              const seen =
-                wire && captured === result && declaredBuilder ? new WeakSet<object>() : undefined;
+              const seen = declaredBuilder ? new WeakSet<object>() : undefined;
               // Sizing walks the result in document order, so each serializer is first called as the
               // copy's walk would have; the signals and the error text then reuse those outputs.
               const bytes = error ? undefined : size(captured, false, seen);
@@ -2024,7 +2022,9 @@ class Connection {
                     reportCopy,
                     aliases,
                     deliveredCopy: (item) =>
-                      seen?.has(item) ? { value: resolve(item) } : undefined,
+                      wire && captured === result && seen?.has(item)
+                        ? { value: resolve(item) }
+                        : undefined,
                   }),
                 wire && isObject(wire.result) ? wire.result : undefined,
               );
@@ -2283,7 +2283,10 @@ class Connection {
       defer(build);
       return undefined;
     }
-    return build(captureRuleProperties);
+    return build((value) => {
+      const stripped = stripBinary(value);
+      return isObject(stripped) ? stripped : undefined;
+    });
   }
 
   /**

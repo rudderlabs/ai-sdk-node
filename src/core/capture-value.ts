@@ -1,10 +1,15 @@
 import {
   Budget,
   cutMedia,
-  keepReportKeys,
+  isMediaMarker,
   MAX_DEPTH,
   MAX_NODES,
+  reportArrayIndices,
+  reportField,
+  reportItem,
+  type ReportValue,
   stripBinary,
+  stripHiddenMedia,
   stripShared,
 } from './normalize.js';
 
@@ -23,7 +28,20 @@ interface Resolved {
   invalid?: boolean;
 }
 
-export type ReportCopy = (value: object) => { value: unknown } | undefined;
+export type ReportCopy = (value: object) => ReportValue | undefined;
+
+const reportOverrides = new WeakMap<WeakMap<object, unknown>, WeakMap<object, ReportValue>>();
+
+export function rememberedReportCopy(
+  remembered: WeakMap<object, unknown> | undefined,
+  value: object,
+): ReportValue | undefined {
+  if (!remembered) return undefined;
+  return (
+    reportOverrides.get(remembered)?.get(value) ??
+    (remembered.has(value) ? { value: remembered.get(value) } : undefined)
+  );
+}
 
 interface RuleCapture {
   aliases?: ReadonlyArray<readonly [object, unknown]>;
@@ -156,7 +174,7 @@ function exactJsonSize(
     // Native bytes are leaves: the walk lets them past the depth cap.
     if (isBytes(value)) return { size: bytesSize(value, bytesDone), height: -1 };
     if (running.has(value)) return NULL;
-    if (!strict && depth < 64) seen?.add(value);
+    if (depth < 64) seen?.add(value);
     const prior = done.get(value);
     if (prior) return depth + prior.height >= 64 ? { size: fail('invalid'), height: 0 } : prior;
     if (path.has(value) || depth >= 64) return { size: fail('invalid'), height: 0 };
@@ -293,11 +311,13 @@ export function captureValue<T = unknown>(
   detach: (built: unknown) => unknown = stripBinary,
   rule?: RuleCapture,
 ): T {
-  const memo = new Map<object, Resolved>(
+  const seeded = new Map<object, Resolved>(
     captured instanceof WeakMap
       ? []
       : captured.map(([key, value]) => [key, { value, json: value }]),
   );
+  const memo = rule ? new Map<object, Resolved>() : seeded;
+  let partial: Map<object, Resolved> | undefined;
   const path = new Set<object>();
   const { once: readOnce, recall } = propertyReads();
   let walkFailed = false;
@@ -330,13 +350,10 @@ export function captureValue<T = unknown>(
     if (out instanceof Threw) throw out.error;
     return out;
   };
-  const remember = (value: object, output: Resolved): Resolved => {
-    const fresh = output.value;
-    if (rule?.reportCopy && fresh !== null && typeof fresh === 'object' && !Array.isArray(fresh)) {
-      const report = rule.reportCopy(value);
-      if (report) output = { ...output, value: keepReportKeys(fresh, report.value) };
-    }
+  const remember = (value: object, output: Resolved, contextual: boolean): Resolved => {
+    if (contextual) return output;
     if (!cut.has(value)) memo.set(value, output);
+    else if (remembered) (partial ??= new Map()).set(value, output);
     return output;
   };
   const spent = (): boolean => {
@@ -369,7 +386,33 @@ export function captureValue<T = unknown>(
       budget = outer;
     }
   };
-  const walk = (value: unknown, key = '', depth = 0, strict = false, dispatch = true): Resolved => {
+  const walk = (
+    value: unknown,
+    key = '',
+    depth = 0,
+    strict = false,
+    dispatch = true,
+    field?: ReportValue,
+  ): Resolved => {
+    const object = value !== null && typeof value === 'object';
+    if (
+      rule &&
+      object &&
+      !isBytes(value) &&
+      depth < 64 &&
+      !path.has(value) &&
+      !running.has(value)
+    ) {
+      const saved = seeded.get(value);
+      if (saved) return saved;
+      const delivered = rule.deliveredCopy?.(value);
+      if (delivered) return { value: delivered.value, json: delivered.value };
+    }
+    const ownReport = object && dispatch ? rule?.reportCopy?.(value) : undefined;
+    const guide = ownReport ?? field;
+    if (guide?.placeholder) return { value: guide.value, json: guide.value };
+    if (guide && guide.value === undefined)
+      return { value: undefined, json: undefined, invalid: true };
     if (typeof value === 'bigint') return { value: String(value), json: undefined, invalid: true };
     if (['undefined', 'function', 'symbol'].includes(typeof value))
       return { value: undefined, json: undefined };
@@ -383,36 +426,29 @@ export function captureValue<T = unknown>(
     }
     if (running.has(value)) return { value: null, json: null };
     if (path.has(value) || depth >= 64) return { value: undefined, json: undefined, invalid: true };
-    const prior =
-      memo.get(value) ??
-      (captured instanceof WeakMap && captured.has(value)
-        ? { value: captured.get(value), json: captured.get(value) }
-        : undefined);
+    const contextual = field !== undefined && ownReport === undefined;
+    const prior = contextual ? undefined : memo.get(value);
     if (prior) return prior;
-    const delivered = rule?.deliveredCopy?.(value);
-    if (delivered) {
-      const output = { value: delivered.value, json: delivered.value };
-      memo.set(value, output);
-      return output;
-    }
+    if (captured instanceof WeakMap && captured.has(value))
+      return { value: captured.get(value), json: captured.get(value) };
     path.add(value);
     try {
       if (recipe in value) {
         let output: Resolved;
         try {
-          output = walk((value as Recipe)[recipe](ownBudget), key, depth + 1);
+          output = walk((value as Recipe)[recipe](ownBudget), key, depth + 1, false, true, guide);
         } catch {
           output = { value: null, json: null };
         }
 
-        return remember(value, output);
+        return remember(value, output, contextual);
       }
       let serializer: unknown;
       try {
         if (dispatch) serializer = findSerializer(value);
       } catch {
         const failed = { value: null, json: null };
-        memo.set(value, failed);
+        if (!contextual) memo.set(value, failed);
         return failed;
       }
       if (typeof serializer === 'function') {
@@ -421,13 +457,13 @@ export function captureValue<T = unknown>(
         try {
           // Traversal of the return is inside the serializer's failure boundary.
           const returned = outputOf(value, serializer as (key: string) => unknown, key);
-          output = walk(returned, key, depth + 1, true, false);
+          output = walk(returned, key, depth + 1, true, false, guide);
         } catch {
           output = { value: null, json: null };
         } finally {
           running.delete(value);
         }
-        return remember(value, output);
+        return remember(value, output, contextual);
       }
       // JSON unboxes these after toJSON, including nested wrappers.
       if (value instanceof Number || value instanceof String || value instanceof Boolean) {
@@ -438,7 +474,7 @@ export function captureValue<T = unknown>(
               ? String.prototype.valueOf.call(value)
               : Boolean.prototype.valueOf.call(value);
         const output = walk(primitive, key, depth + 1);
-        return remember(value, output);
+        return remember(value, output, contextual);
       }
       if (value instanceof Date) {
         const text = Number.isNaN(value.getTime()) ? null : value.toISOString();
@@ -449,13 +485,24 @@ export function captureValue<T = unknown>(
       if (Array.isArray(value) || value instanceof Set) {
         const json: unknown[] = [];
         const normal: unknown[] = [];
+        let indices: number[] | undefined;
+        let skipped = false;
         const add = (item: unknown, index: number): void => {
-          const resolved = walk(item, String(index), depth + 1, strict);
+          const resolved = walk(
+            item,
+            String(index),
+            depth + 1,
+            strict,
+            true,
+            Array.isArray(guide?.value) ? reportItem(guide.value, index, item) : undefined,
+          );
           invalid ||= resolved.invalid === true;
           json.push(resolved.json ?? null);
-          if (resolved.value !== undefined) normal.push(resolved.value);
           // JSON gives null for unsupported returns; only cycle and depth edges are omitted.
-          else if (!resolved.invalid) normal.push(null);
+          if (resolved.value !== undefined || !resolved.invalid) {
+            if (skipped) (indices ??= [])[normal.length] = index;
+            normal.push(resolved.value === undefined ? null : resolved.value);
+          } else skipped = true;
         };
         // Read lazily: the budget is checked before each value is requested.
         if (Array.isArray(value)) {
@@ -474,6 +521,7 @@ export function captureValue<T = unknown>(
             add(item, index++);
           }
         }
+        if (indices) reportArrayIndices.set(normal, indices);
         output = {
           value: normal,
           json: value instanceof Set ? {} : json,
@@ -482,7 +530,14 @@ export function captureValue<T = unknown>(
       } else {
         const json: Array<[string, unknown]> = [];
         const normal: Array<[string, unknown]> = [];
-        const visit = (key: string, read: () => unknown): void => {
+        const report = guide?.value;
+        const map = report !== null && typeof report === 'object' && !Array.isArray(report);
+        let markers: Array<[string, unknown]> | undefined;
+        const marker = (key: string, item: unknown): void => {
+          if (!['undefined', 'function', 'symbol'].includes(typeof item))
+            (markers ??= []).push([key, item]);
+        };
+        const visit = (key: string, read: () => unknown, field?: ReportValue): void => {
           let item: unknown;
           try {
             item = read();
@@ -492,40 +547,62 @@ export function captureValue<T = unknown>(
             invalid = true;
             return;
           }
-          const resolved = walk(item, key, depth + 1, strict);
+          const resolved = walk(item, key, depth + 1, strict, true, field);
           invalid ||= resolved.invalid === true;
           if (resolved.json !== undefined) json.push([key, resolved.json]);
           if (resolved.value !== undefined) normal.push([key, resolved.value]);
         };
         if (value instanceof Map) {
           for (const [key, item] of value) {
+            const valid = ['string', 'number', 'boolean', 'bigint'].includes(typeof key);
+            const name = valid ? String(key) : '';
+            const field = map && valid ? reportField(report, name) : undefined;
+            if (map && !field) {
+              if (isMediaMarker(name)) marker(name, item);
+              continue;
+            }
             if (spent()) break;
-            if (!['string', 'number', 'boolean', 'bigint'].includes(typeof key)) continue;
-            visit(String(key), () => item);
+            if (valid) visit(name, () => item, field);
           }
         } else {
           for (const key of Object.keys(value)) {
+            const field = map ? reportField(report, key) : undefined;
+            if (map && !field) {
+              if (isMediaMarker(key)) {
+                const descriptor = Object.getOwnPropertyDescriptor(value, key);
+                if (descriptor) marker(key, 'value' in descriptor ? descriptor.value : 'media');
+              }
+              continue;
+            }
             if (spent()) {
               // A cut media object may have lost its marker: its payload goes too.
               normal.splice(
                 0,
                 normal.length,
                 ...cutMedia(value, normal, () =>
-                  readOnce(value, 'type', () => (value as { type?: unknown }).type),
+                  map && !Object.hasOwn(report, 'type')
+                    ? undefined
+                    : readOnce(value, 'type', () => (value as { type?: unknown }).type),
                 ),
               );
               break;
             }
-            visit(key, () => readOnce(value, key, () => (value as Record<string, unknown>)[key]));
+            visit(
+              key,
+              () => readOnce(value, key, () => (value as Record<string, unknown>)[key]),
+              field,
+            );
           }
         }
+        const fresh = Object.fromEntries(normal);
+        const filtered = markers ? stripHiddenMedia(fresh, markers) : fresh;
         output = {
-          value: Object.fromEntries(normal),
+          value: filtered,
           json: value instanceof Map ? {} : Object.fromEntries(json),
-          invalid: value instanceof Map ? false : invalid,
+          invalid: filtered === undefined || (!(value instanceof Map) && invalid),
         };
       }
-      return remember(value, output);
+      return remember(value, output, contextual);
     } finally {
       path.delete(value);
     }
@@ -563,11 +640,13 @@ export function captureValue<T = unknown>(
     }
     return jsonBytes(value);
   };
+  let sized: WeakSet<object> | undefined;
   const size = (
     value: unknown,
     stringAsText = false,
     seen?: WeakSet<object>,
   ): number | undefined => {
+    sized = seen;
     if (stringAsText && typeof value === 'string') return Buffer.byteLength(value, 'utf8');
     const exact = exactJsonSize(
       value,
@@ -618,9 +697,14 @@ export function captureValue<T = unknown>(
     },
   };
   const shared = new Map<object, unknown>();
+  const reportOf = (value: unknown): ReportValue => {
+    const stripped = stripShared(value, shared);
+    return { value: stripped, placeholder: typeof value === 'string' && value !== stripped };
+  };
   const copyOf: ReportCopy = (value) => {
-    const output = memo.get(value);
-    return output ? { value: stripShared(output.value, shared) } : undefined;
+    const output = memo.get(value) ?? partial?.get(value);
+    if (output) return reportOf(output.value);
+    return sized?.has(value) ? reportOf(resolve(value)) : undefined;
   };
   try {
     const resolved = resolve(value);
@@ -629,7 +713,19 @@ export function captureValue<T = unknown>(
     if (remembered) {
       // One pass: each distinct container is stripped once and reused where it appears; consumers
       // re-walk it with their own budget and depth cap.
-      for (const [key, output] of memo) remembered.set(key, stripShared(output.value, shared));
+      let overrides = reportOverrides.get(remembered);
+      const override = (key: object, report: ReportValue): void => {
+        if (!overrides) reportOverrides.set(remembered, (overrides = new WeakMap()));
+        overrides.set(key, report);
+      };
+      for (const [key, output] of memo) {
+        const report = reportOf(output.value);
+        remembered.set(key, report.value);
+        if (report.placeholder) override(key, report);
+        else overrides?.delete(key);
+      }
+      for (const [key, output] of partial ?? [])
+        if (!memo.has(key) && !remembered.has(key)) override(key, reportOf(output.value));
     }
     memo.clear();
     path.clear();

@@ -17,6 +17,112 @@ const rules = {
 };
 
 describe('declared tool events', () => {
+  async function ruleProperties(
+    args: unknown,
+    properties: () => Record<string, unknown>,
+    captureContent = true,
+    inline = false,
+  ) {
+    const analytics = setup({
+      captureContent,
+      eventRules: { tools: { lookup: { event: 'lookup_done', properties } } },
+    });
+    await aiInteraction({ userId: 'u1', conversationId: 'c1' }, (interaction) => {
+      interaction.recordToolCall(1, [
+        { id: 't1', name: 'lookup', args, ...(inline && { error: false }) },
+      ]);
+      if (!inline) interaction.recordToolResult('t1', { error: false });
+    });
+    return analytics.one('lookup_done').properties;
+  }
+
+  it.each([
+    [false, false],
+    [true, false],
+    [false, true],
+    [true, true],
+  ])('keeps a stripped Buffer alias out (capture=%s, inline=%s)', async (capture, inline) => {
+    const buffer: { type?: string; data: number[] } = { type: 'Buffer', data: [81, 82, 83] };
+    const properties = await ruleProperties(
+      { buffer },
+      () => {
+        delete buffer.type;
+        return { buffer_alias: buffer };
+      },
+      capture,
+      inline,
+    );
+    expect(properties).not.toHaveProperty('buffer_alias');
+  });
+
+  it.each([false, true])(
+    'keeps rebuilt nested media payloads out (serializer=%s)',
+    async (serializer) => {
+      const media: { mime_type?: string; data: string; label: string } = {
+        mime_type: 'image/png',
+        data: 'BASE64_REPLACED',
+        label: 'public',
+      };
+      const args = { media };
+      const input = serializer ? { toJSON: () => ({ media: { ...media } }) } : args;
+      const properties = await ruleProperties(input, () => {
+        if (serializer) delete media.mime_type;
+        else {
+          args.media = { ...media };
+          delete args.media.mime_type;
+        }
+        return { input };
+      });
+      expect(properties.input).toEqual({ media: { label: 'public' } });
+    },
+  );
+
+  it('keeps a reported list data URI as a placeholder', async () => {
+    const items = ['data:image/png;base64,YWJj'];
+    const properties = await ruleProperties(items, () => {
+      items[0] = 'YWJj';
+      return { items };
+    });
+    expect(properties.items).toEqual(['data:image/png']);
+  });
+
+  it('keeps public list items when stripped neighbours are removed', async () => {
+    const publicItem = { name: 'public' };
+    const items = [Buffer.from('private'), 'data:image/png;base64,YWJj', publicItem, 'public'];
+    const properties = await ruleProperties(items, () => {
+      items.splice(0, 2, 'public');
+      return { items };
+    });
+    expect(properties.items).toEqual(['public', { name: 'public' }, 'public']);
+  });
+
+  it('keeps a reported scalar serializer data URI as a placeholder', async () => {
+    let output = 'data:image/png;base64,YWJj';
+    const serializer = { toJSON: () => output };
+    const properties = await ruleProperties({ serializer }, () => {
+      output = 'YWJj';
+      return { alias: serializer };
+    });
+    expect(properties.alias).toBe('data:image/png');
+  });
+
+  it('drops omitted keys before reading them or spending the rule budget', async () => {
+    const args = { name: 'public' };
+    let reads = 0;
+    const properties = await ruleProperties(args, () => {
+      Object.defineProperty(args, '0', {
+        enumerable: true,
+        get: () => {
+          reads++;
+          return Array(100_000).fill('private');
+        },
+      });
+      return { custom: args, independent: 'public' };
+    });
+    expect(properties).toMatchObject({ custom: { name: 'public' }, independent: 'public' });
+    expect(properties.custom).toEqual({ name: 'public' });
+    expect(reads).toBe(0);
+  });
   it.each([false, true])(
     'sends edited argument and result objects (capture=%s)',
     async (captureContent) => {
@@ -99,6 +205,18 @@ describe('declared tool events', () => {
       media: { label: 'edited' },
       attachment: { url: 'data:image/png' },
     });
+  });
+
+  it('applies fresh media markers without sending the added keys', async () => {
+    const image = { label: 'public', data: 'public' };
+    const buffer = { data: [1, 2, 3] };
+    const properties = await ruleProperties({ image, buffer }, () => {
+      Object.assign(image, { mime_type: 'image/png', data: 'PRIVATE_CANARY' });
+      Object.assign(buffer, { type: 'Buffer', data: [81, 82, 83] });
+      return { image, buffer };
+    });
+    expect(properties.image).toEqual({ label: 'public' });
+    expect(properties).not.toHaveProperty('buffer');
   });
 
   it('captures a new rule value through its serializer once per pass', async () => {
