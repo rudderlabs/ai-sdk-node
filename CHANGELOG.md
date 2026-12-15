@@ -16,6 +16,32 @@
 - SDK-5992: per-event sampling with stable interaction draws and `sample_rate` on kept events; answers remain unsampled by default.
 - SDK-5991: repeated pause/resume segments, JSON snapshot restoration and optional `ai_task_started` for new background runs.
 
+## [0.20.0](https://github.com/rudderlabs/ai-sdk-node/compare/v0.19.2...v0.20.0) (2026-12-15)
+
+
+### Features
+
+* **mcp:** derive mcp_session_id for requests with no session [SDK-7667] ([#226](https://github.com/rudderlabs/ai-sdk-node/issues/226)) ([b5445be](https://github.com/rudderlabs/ai-sdk-node/commit/b5445bef05688705bce86f831e1855edc036e8f7))
+* **mcp:** send requested field names on mcp_elicitation_completed [SDK-7662] ([#224](https://github.com/rudderlabs/ai-sdk-node/issues/224)) ([de980b0](https://github.com/rudderlabs/ai-sdk-node/commit/de980b0962f12568c552111282e452e293f32065))
+* **pricing:** let apps turn off default prices [SDK-7666] ([#236](https://github.com/rudderlabs/ai-sdk-node/issues/236)) ([671e79b](https://github.com/rudderlabs/ai-sdk-node/commit/671e79b4a4a3976633354bf5146ef68e1fa735e4))
+* **pricing:** ship a default model price table [SDK-7666] ([#228](https://github.com/rudderlabs/ai-sdk-node/issues/228)) ([1ae3984](https://github.com/rudderlabs/ai-sdk-node/commit/1ae39844102b9b1aff1cf736bb66c5e5487668af))
+* **spec:** check mcp_session_id against its source [SDK-7668] ([#235](https://github.com/rudderlabs/ai-sdk-node/issues/235)) ([7a07a2b](https://github.com/rudderlabs/ai-sdk-node/commit/7a07a2b0a12960fe507887315dce0c58958db18c))
+
+
+### Bug Fixes
+
+* **credits:** price a merged twin call once [SDK-7666] ([#237](https://github.com/rudderlabs/ai-sdk-node/issues/237)) ([75e2699](https://github.com/rudderlabs/ai-sdk-node/commit/75e269987d21beab376391ad024352d7d17cdeed))
+* **mcp:** leave out a blank OAuth client ID from identify [SDK-7671] ([#234](https://github.com/rudderlabs/ai-sdk-node/issues/234)) ([f9ff6ca](https://github.com/rudderlabs/ai-sdk-node/commit/f9ff6cafc90ab57fecf1bf2afb7d9c2358b61cdd))
+* **mcp:** send one mcp_client_seen per client with async identify [SDK-7224] ([#230](https://github.com/rudderlabs/ai-sdk-node/issues/230)) ([0f20314](https://github.com/rudderlabs/ai-sdk-node/commit/0f203145af9e46a45225a28fa44d87161d7f3258))
+* **mcp:** time inactivity sessions from request arrival [SDK-7669] ([#233](https://github.com/rudderlabs/ai-sdk-node/issues/233)) ([13e7272](https://github.com/rudderlabs/ai-sdk-node/commit/13e72721a22d139bf58a992659640aba9df275ea))
+* **tracing:** finish and gate Anthropic SDK spans [SDK-7558] ([#232](https://github.com/rudderlabs/ai-sdk-node/issues/232)) ([1bae07f](https://github.com/rudderlabs/ai-sdk-node/commit/1bae07f3e90a3c1d24990eda09257c934482cc78))
+
+
+### Miscellaneous
+
+* align security scans and repo docs [SDK-7635, SDK-7636, SDK-7642] ([#229](https://github.com/rudderlabs/ai-sdk-node/issues/229)) ([38fbe79](https://github.com/rudderlabs/ai-sdk-node/commit/38fbe799bc4a79bc47168cb97665d358ef01496d))
+* **mcp:** pin the agent-text trim for separators and Unicode spaces [SDK-6936] ([#227](https://github.com/rudderlabs/ai-sdk-node/issues/227)) ([b3c899c](https://github.com/rudderlabs/ai-sdk-node/commit/b3c899c428d3b32ef25405c710100f7eea0567cf))
+
 ## [0.19.2](https://github.com/rudderlabs/ai-sdk-node/compare/v0.19.1...v0.19.2) (2026-12-14)
 
 
