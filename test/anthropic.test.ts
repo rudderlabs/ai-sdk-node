@@ -7,6 +7,7 @@ import { aiInteraction } from '../src/index.ts';
 import { wrapAnthropic } from '../src/anthropic/index.ts';
 import { Interaction } from '../src/core/interaction.ts';
 import { checkedClient, setup } from './helpers.ts';
+import { otlpSpan, setupTracing } from './tracing/helpers.ts';
 
 const SONNET = {
   inputPerMtok: 3,
@@ -451,15 +452,8 @@ describe('helpers built on create()', () => {
     expect(analytics.response().llm_call_count).toBe(2);
   });
 
-  it('tracks the beta tool runner', async () => {
-    const analytics = setup();
-    const lookupOrder = betaZodTool({
-      name: 'lookup_order',
-      description: 'Look up an order.',
-      inputSchema: z.object({ order_id: z.string() }),
-      run: () => 'shipped',
-    });
-    const reply = (id: string, content: unknown[], stopReason: string) => ({
+  function toolRunnerReply(id: string, content: unknown[], stopReason: string) {
+    return {
       json: {
         id,
         type: 'message',
@@ -470,15 +464,25 @@ describe('helpers built on create()', () => {
         stop_sequence: null,
         usage: { input_tokens: 20, output_tokens: 12 },
       },
+    };
+  }
+
+  it('tracks the beta tool runner', async () => {
+    const analytics = setup();
+    const lookupOrder = betaZodTool({
+      name: 'lookup_order',
+      description: 'Look up an order.',
+      inputSchema: z.object({ order_id: z.string() }),
+      run: () => 'shipped',
     });
     llm.script(
       'anthropic.messages',
-      reply(
+      toolRunnerReply(
         'msg_r1',
         [{ type: 'tool_use', id: 'toolu_r', name: 'lookup_order', input: { order_id: '7' } }],
         'tool_use',
       ),
-      reply('msg_r2', [{ type: 'text', text: 'It shipped.' }], 'end_turn'),
+      toolRunnerReply('msg_r2', [{ type: 'text', text: 'It shipped.' }], 'end_turn'),
     );
     const final = await aiInteraction({ userId: 'u' }, () =>
       client()
@@ -492,6 +496,97 @@ describe('helpers built on create()', () => {
     );
     expect(final.content[0]).toMatchObject({ type: 'text', text: 'It shipped.' });
     expect(analytics.response()).toMatchObject({ llm_call_count: 2, tool_call_count: 1 });
+  });
+
+  it.skipIf(!('openTelemetry' in Anthropic.prototype)).each([
+    { mode: 'off', captureContent: false, keepResults: false },
+    { mode: 'messages only', captureContent: { spans: { messages: true } }, keepResults: false },
+    { mode: 'tools only', captureContent: { spans: { toolCalls: true } }, keepResults: true },
+    { mode: 'all', captureContent: true, keepResults: true },
+  ])('gates native Anthropic tool results in exported spans: $mode', async (policy) => {
+    setup({ global: false });
+    const { provider, messages } = setupTracing({ captureContent: policy.captureContent });
+    const anthropic = raw().withOptions({
+      openTelemetry: {
+        tracerProvider: provider,
+        traces: { enabled: true, contentMode: 'content' },
+      },
+    });
+    const lookupOrder = betaZodTool({
+      name: 'lookup_order',
+      description: 'Look up an order.',
+      inputSchema: z.object({ order_id: z.string() }),
+      run: ({ order_id }) => {
+        if (order_id === 'error') throw new Error('Missing order for error@example.com');
+        if (order_id === 'empty') return [];
+        return 'Order shipped to customer@example.com';
+      },
+    });
+    const outcomes = [
+      { id: 'success', status: 1, content: [{ type: 'text', text: 'Order shipped to [email]' }] },
+      {
+        id: 'error',
+        status: 2,
+        content: [{ type: 'text', text: 'Error: Missing order for [email]' }],
+      },
+      { id: 'empty', status: 1, content: [] },
+    ];
+    llm.script(
+      'anthropic.messages',
+      toolRunnerReply(
+        'msg_tool_calls',
+        outcomes.map(({ id }) => ({
+          type: 'tool_use',
+          id: `toolu_${id}`,
+          name: lookupOrder.name,
+          input: { order_id: id },
+        })),
+        'tool_use',
+      ),
+      toolRunnerReply('msg_tool_done', [{ type: 'text', text: 'Done.' }], 'end_turn'),
+    );
+    try {
+      await anthropic.beta.messages
+        .toolRunner({
+          model: 'claude-haiku-4-5',
+          max_tokens: 100,
+          tools: [lookupOrder],
+          messages: ask('Look up orders.'),
+        })
+        .runUntilDone();
+      await provider.forceFlush();
+    } finally {
+      await provider.shutdown();
+    }
+
+    const toolSpans = messages
+      .map(otlpSpan)
+      .filter(({ attributes }) =>
+        attributes.some(
+          ({ key, value }) =>
+            key === 'gen_ai.operation.name' &&
+            'stringValue' in value &&
+            value.stringValue === 'execute_tool',
+        ),
+      );
+    expect(toolSpans).toHaveLength(outcomes.length);
+    for (const { id, status, content } of outcomes) {
+      const toolSpan = toolSpans.find(({ attributes }) =>
+        attributes.some(
+          ({ key, value }) =>
+            key === 'gen_ai.tool.call.id' &&
+            'stringValue' in value &&
+            value.stringValue === `toolu_${id}`,
+        ),
+      );
+      expect(toolSpan?.status.code).toBe(status);
+      const result = toolSpan?.attributes.find(
+        ({ key }) => key === 'anthropic.tool_result.content',
+      );
+      expect(result?.value).toEqual(
+        policy.keepResults ? { stringValue: JSON.stringify(content) } : undefined,
+      );
+    }
   });
 });
 
