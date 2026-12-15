@@ -2600,7 +2600,7 @@ export class Interaction {
         }
       },
       [],
-      capturedValues,
+      { toolValues: capturedValues },
     );
   }
 
@@ -2714,7 +2714,7 @@ export class Interaction {
               return resolved;
             },
             [],
-            (tool.capturedValues ??= new WeakMap()),
+            { toolValues: (tool.capturedValues ??= new WeakMap()) },
           );
         mergeToolResult(tool, result);
         this.#toolEvent(tool);

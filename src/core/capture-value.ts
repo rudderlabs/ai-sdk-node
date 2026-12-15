@@ -316,11 +316,12 @@ export function captureValue<T = unknown>(
     reportCopy: ReportCopy,
   ) => T,
   captured: ReadonlyArray<readonly [object, unknown]> | WeakMap<object, unknown> = [],
-  remembered?: WeakMap<object, unknown>,
+  cache?: WeakMap<object, unknown> | { toolValues: WeakMap<object, unknown> },
   // Detaches the built value; a builder whose fields are separate captured values detaches each on its own.
   detach: (built: unknown) => unknown = stripBinary,
   rule?: RuleCapture,
 ): T {
+  const toolCache = cache instanceof WeakMap ? undefined : cache?.toolValues;
   const seeded = new Map<object, Resolved>(
     captured instanceof WeakMap
       ? []
@@ -363,7 +364,7 @@ export function captureValue<T = unknown>(
   const remember = (value: object, output: Resolved, contextual: boolean): Resolved => {
     if (contextual) return output;
     if (!cut.has(value)) memo.set(value, output);
-    else if (remembered) (partial ??= new Map()).set(value, output);
+    else if (toolCache) (partial ??= new Map()).set(value, output);
     return output;
   };
   const spent = (): boolean => {
@@ -446,7 +447,7 @@ export function captureValue<T = unknown>(
       if (recipe in value) {
         let output: Resolved;
         try {
-          output = walk((value as Recipe)[recipe](ownBudget), key, depth + 1, false, true, guide);
+          output = walk((value as Recipe)[recipe](ownBudget), key, depth + 1);
         } catch {
           output = { value: null, json: null };
         }
@@ -716,23 +717,24 @@ export function captureValue<T = unknown>(
     const resolved = resolve(value);
     return detach(build ? build(resolved, resolve, size, walkFailed, top, copyOf) : resolved) as T;
   } finally {
-    if (remembered) {
-      // One pass: each distinct container is stripped once and reused where it appears; consumers
-      // re-walk it with their own budget and depth cap.
-      let overrides = reportOverrides.get(remembered);
+    // One pass: each distinct container is stripped once and reused where it appears; consumers
+    // re-walk it with their own budget and depth cap.
+    if (toolCache) {
+      let overrides = reportOverrides.get(toolCache);
       const override = (key: object, report: ReportOverride): void => {
-        if (!overrides) reportOverrides.set(remembered, (overrides = new WeakMap()));
+        if (!overrides) reportOverrides.set(toolCache, (overrides = new WeakMap()));
         overrides.set(key, report);
       };
       for (const [key, output] of memo) {
         const report = reportOf(output.value, shared);
-        remembered.set(key, report.value);
+        toolCache.set(key, report.value);
         if (report.placeholder) override(key, report);
         else overrides?.delete(key);
       }
       for (const [key, output] of partial ?? [])
-        if (!memo.has(key) && !remembered.has(key))
-          override(key, { partial: output.value, shared });
+        if (!memo.has(key) && !toolCache.has(key)) override(key, { partial: output.value, shared });
+    } else if (cache instanceof WeakMap) {
+      for (const [key, output] of memo) cache.set(key, stripShared(output.value, shared));
     }
     memo.clear();
     path.clear();
