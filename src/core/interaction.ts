@@ -1945,7 +1945,8 @@ export class Interaction {
     }
 
     // What the latest attempt priced: a retry can move past the merged basis and metadata.
-    let priced: { b: typeof basis; meta: typeof merged } | undefined;
+    let priced:
+      { b: typeof basis; meta: typeof merged; reportedCost: number | undefined } | undefined;
     const price = (b: typeof basis, calls: number): number | undefined => {
       if (!hook || b.errorType || !b.usageKnown || (!repeat && call.errorType)) return undefined;
       let meta = merged;
@@ -1953,7 +1954,6 @@ export class Interaction {
         if (b.errorType || !b.usageKnown) return undefined;
         if (retained?.creditsExplicit && !replacesTwin) return retained.credits;
         const version = retained?.pricingRevision;
-        priced = { b, meta };
         if (retained) {
           retained.pricingActive = true;
           if (repeat) retained.credits = undefined;
@@ -1968,6 +1968,8 @@ export class Interaction {
               ? other.costUsd
               : undefined;
           const source = twinCost === undefined ? b.costSource : 'reported';
+          const hookCost = twinCost ?? b.costUsd;
+          priced = { b, meta, reportedCost: source === 'reported' ? hookCost : undefined };
           const raw = withCallDetails({ ...currentCallDetails(), wrapperSpan: undefined }, () =>
             hook({
               provider: b.provider,
@@ -1978,7 +1980,7 @@ export class Interaction {
               cachedInputTokens: b.cachedInputTokens,
               cacheWriteTokens: b.cacheWriteTokens,
               serviceTier: b.serviceTier,
-              costUsd: twinCost ?? b.costUsd,
+              costUsd: hookCost,
               ...(source && { costSource: source }),
               callCount: calls,
               ...meta,
@@ -2098,7 +2100,7 @@ export class Interaction {
       if (earlier) {
         this.#holdFirstToken(earlier, answerFirstTokenAt);
         if (earlier.fromSpan !== fromSpan && !earlier.matched) {
-          this.#mergeTwin(earlier, recorded);
+          this.#mergeTwin(earlier, recorded, priced?.reportedCost);
           return !fromSpan;
         } else {
           const repriced =
@@ -2133,7 +2135,7 @@ export class Interaction {
     const twin = this.#twin(call, fromSpan, startedAt, endedAt);
     if (twin) {
       this.#holdFirstToken(twin, answerFirstTokenAt);
-      this.#mergeTwin(twin, recorded);
+      this.#mergeTwin(twin, recorded, priced?.reportedCost);
       return !fromSpan;
     }
     this.#callCount++;
@@ -2200,14 +2202,18 @@ export class Interaction {
     else this.firstTokenAt(at, 1);
   }
 
-  #mergeTwin(kept: RecordedCall, later: RecordedCall): void {
+  #mergeTwin(
+    kept: RecordedCall,
+    later: RecordedCall,
+    pricedReportedCost: number | undefined,
+  ): void {
     if (this.#answerSource === later) this.#answerSource = kept;
     if (this.#spanResponseSource === later) this.#spanResponseSource = kept;
     // A twin that stands for more calls takes more places in `call_index`.
     this.#callSeq += Math.max(0, later.callCount - kept.callCount);
     kept.pricingRevision = (kept.pricingRevision ?? 0) + 1;
     const named = !nonEmpty(kept.agentName);
-    mergeTwin(kept, later);
+    mergeTwin(kept, later, pricedReportedCost);
     if (named && nonEmpty(kept.agentName)) this.#restampCall(kept);
     // Without advancing the count, replace a generic app hint with the latest specific error hint.
     if (
@@ -4220,7 +4226,11 @@ function creditedTotal(calls: readonly RecordedCall[]): number | undefined {
  * Folds a second report of one call into the first: the adapter's numbers win when it knew the
  * usage, and fields the kept report lacks are filled in.
  */
-function mergeTwin(kept: RecordedCall, later: RecordedCall): void {
+function mergeTwin(
+  kept: RecordedCall,
+  later: RecordedCall,
+  pricedReportedCost: number | undefined,
+): void {
   // Capture reported amounts before authoritative usage replaces either report's pricing.
   const reportedCost = later.costExplicit
     ? later.costUsd
@@ -4232,6 +4242,8 @@ function mergeTwin(kept: RecordedCall, later: RecordedCall): void {
     : kept.creditsExplicit
       ? kept.credits
       : undefined;
+  const keptReportedCredits = kept.costExplicit && !later.costExplicit ? kept.credits : undefined;
+  const keptReportedCreditsExplicit = keptReportedCredits !== undefined && kept.creditsExplicit;
   kept.matched = true;
   kept.spanId ??= later.spanId;
   kept.spanSource ??= later.spanSource;
@@ -4299,20 +4311,24 @@ function mergeTwin(kept: RecordedCall, later: RecordedCall): void {
     kept.costExplicit = true;
     kept.costSource = 'reported';
     kept.serverToolCostUsd = undefined;
-    if (later.costExplicit && !kept.creditsExplicit && !later.creditsExplicit) {
-      kept.credits = later.credits;
+    if (!kept.creditsExplicit) {
+      if (later.creditsExplicit || pricedReportedCost === reportedCost) {
+        kept.credits = later.credits;
+        kept.creditsExplicit = later.creditsExplicit;
+      } else {
+        kept.credits = keptReportedCredits;
+        kept.creditsExplicit = keptReportedCreditsExplicit;
+      }
     }
+  } else if (kept.credits === undefined && !kept.usageKnown) {
+    kept.credits = later.credits;
+    kept.creditsExplicit = later.creditsExplicit;
   }
   kept.model ??= later.model;
   kept.requestedModel ??= later.requestedModel;
   kept.agentName ??= later.agentName;
   kept.responseId ??= later.responseId;
   kept.serviceTier ??= later.serviceTier;
-  // A span cannot supply credits computed from usage the adapter replaced.
-  if (kept.credits === undefined && !kept.errorType && !kept.usageKnown) {
-    kept.credits = later.credits;
-    kept.creditsExplicit = later.creditsExplicit;
-  }
   kept.callPurpose ??= later.callPurpose;
   kept.fallbackUsed ??= later.fallbackUsed;
   kept.byok ??= later.byok;

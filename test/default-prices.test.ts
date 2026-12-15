@@ -35,6 +35,33 @@ beforeEach(() => clearPrices());
 afterEach(() => setDefaultPrices([]));
 
 describe('the shipped table', () => {
+  it.each([
+    ['gcp.gemini', 'gemini-2.5-flash-preview:thinking', 0.15],
+    ['azure.ai.openai', 'gpt-4o:extended', 6],
+  ])('prices the exact tagged key for %s: %s', (provider, model, inputRate) => {
+    setDefaultPrices();
+    expect(estimateCost(provider, model, 1e6, 0)).toBe(inputRate);
+  });
+
+  it.each(['gcp.gemini', 'gcp.vertex_ai'])(
+    'does not price Gemini Live models or aliases on %s',
+    (provider) => {
+      setDefaultPrices();
+      for (const model of [
+        'gemini-live-2.5-flash',
+        'gemini-2.5-flash-native-audio-latest',
+        'gemini-2.5-flash-native-audio-preview',
+        'gemini-3.1-flash-live-preview',
+        'gemini-3.5-live-translate-preview',
+        'gemini-3.8-live',
+        'gemini-4-live',
+      ]) {
+        expect(estimateCost(provider, model, 1e6, 1e6), model).toBeUndefined();
+      }
+      expect(estimateCost(provider, 'gemini-2.5-flash', 1e6, 1e6)).toBeGreaterThan(0);
+    },
+  );
+
   it('has a source and entries that all pass registerPrice validation', () => {
     expect(shipped.version).toBe(1);
     expect(shipped.source.name).toBeTruthy();
@@ -350,6 +377,43 @@ describe('cost_source', () => {
     i.end();
     expect(sourcesOf(a).calls).toEqual([[0.0028, 'default']]);
     expect(a.response().total_cost_source).toBe('default');
+  });
+
+  it.each([false, true])(
+    'pairs credits with the reported twin cost (span first %s)',
+    (spanFirst) => {
+      const a = setup({ emitLlmCalls: true, credits: ({ costUsd }) => costUsd });
+      registerPrice('m', { inputPerMtok: 2, outputPerMtok: 0 });
+      const wrapper = call({ integration: 'openai', inputTokens: 1e6, responseId: 'twin' });
+      const span = call({ integration: 'tracing', costUsd: 7, responseId: 'twin' });
+      const i = startInteraction({ userId: 'u' });
+      for (const report of spanFirst ? [span, wrapper] : [wrapper, span]) i.recordCall(report);
+      i.end();
+      expect(a.response()).toMatchObject({
+        total_cost_usd: 7,
+        total_cost_source: 'reported',
+        total_credits: 7,
+      });
+    },
+  );
+
+  it('uses the reporting twin’s credits if it arrived during the wrapper hook', () => {
+    const a = setup({
+      emitLlmCalls: true,
+      credits: ({ costUsd }) => {
+        if (costUsd === 2) i.recordCall(span);
+        return costUsd;
+      },
+    });
+    registerPrice('m', { inputPerMtok: 2, outputPerMtok: 0 });
+    const span = call({ integration: 'tracing', costUsd: 7, responseId: 'twin', startedAt: 100 });
+    const i = startInteraction({ userId: 'u' });
+    i.recordCall(call({ integration: 'openai', inputTokens: 1e6, responseId: 'twin' }));
+    i.end();
+    expect(a.response()).toMatchObject({ total_cost_usd: 7, total_credits: 7 });
+    expect(a.named('ai_llm_response_received').map((event) => event.properties)).toMatchObject([
+      { cost_usd: 7, cost_source: 'reported', credits: 7 },
+    ]);
   });
 
   it.each([

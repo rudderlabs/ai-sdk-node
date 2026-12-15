@@ -13,6 +13,69 @@ it('rejects zero sampling rates in the v0.4 payload schema', () => {
   expect(validate(0.5)).toBe(true);
 });
 
+const ids = { conversation_id: 'c', interaction_id: 'i' };
+const usage = { model: 'm', input_tokens: 0, output_tokens: 0 };
+
+it.each([
+  {
+    event: 'ai_llm_response_received',
+    source: 'cost_source',
+    amount: 'cost_usd',
+    payload: (cost: object) => ({ ...ids, ...usage, ...cost }),
+  },
+  {
+    event: 'ai_response_received',
+    source: 'cost_source',
+    amount: 'cost_usd',
+    payload: (cost: object) => ({
+      ...ids,
+      response_status: 'success',
+      usage_breakdown: [{ ...usage, total_tokens: 0, call_count: 1, ...cost }],
+    }),
+  },
+  {
+    event: 'ai_response_received',
+    source: 'total_cost_source',
+    amount: 'total_cost_usd',
+    payload: (cost: object) => ({ ...ids, response_status: 'success', ...cost }),
+  },
+  {
+    event: 'ai_interaction_classified',
+    source: 'classifier_cost_source',
+    amount: 'classifier_cost_usd',
+    payload: (cost: object) => ({
+      ...ids,
+      intent: 'other',
+      outcome: 'unclear',
+      classifier: 'model',
+      ...cost,
+    }),
+  },
+])(
+  'requires $amount with $source on $event in both validators',
+  ({ event, source, amount, payload }) => {
+    const schema = JSON.parse(readFileSync(bundled(SPEC_FILE), 'utf8'));
+    const validate = new Ajv2020.default({ strictTypes: false }).compile({
+      ...schema,
+      $ref: `#/$defs/${event}`,
+    });
+    const schemas = new Schemas(loadSchema(bundled(SPEC_FILE)), loadSchema(bundled(CLIENT_FILE)));
+    for (const [cost, valid] of [
+      [{}, true],
+      [{ [amount]: 0 }, true],
+      [{ [source]: 'reported', [amount]: 0 }, true],
+      [{ [source]: 'reported' }, false],
+      [{ [source]: 'reported', [amount]: null }, false],
+      [{ [source]: 'estimated', [amount]: 0 }, false],
+    ] as const) {
+      const value = payload(cost);
+      expect(validate(value), JSON.stringify(validate.errors)).toBe(valid);
+      const errors = schemas.errors(schemas.spec, event, parseJson(JSON.stringify(value)));
+      expect(errors.length === 0, JSON.stringify(errors)).toBe(valid);
+    }
+  },
+);
+
 it('accepts a rendered incomplete client response in the schema and packaged checker', () => {
   const schema = JSON.parse(
     readFileSync(new URL('../spec/ai-client-events-v0.2.schema.json', import.meta.url), 'utf8'),

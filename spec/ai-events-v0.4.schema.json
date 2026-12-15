@@ -240,6 +240,13 @@
         "output_tokens",
         "total_tokens"
       ],
+      "dependentSchemas": {
+        "cost_source": {
+          "required": [
+            "cost_usd"
+          ]
+        }
+      },
       "properties": {
         "agent_name": {
           "type": "string"
@@ -437,6 +444,11 @@
         "response_status"
       ],
       "dependentSchemas": {
+        "total_cost_source": {
+          "required": [
+            "total_cost_usd"
+          ]
+        },
         "pause_reason": {
           "properties": {
             "response_status": {
@@ -762,6 +774,13 @@
         "input_tokens",
         "output_tokens"
       ],
+      "dependentSchemas": {
+        "cost_source": {
+          "required": [
+            "cost_usd"
+          ]
+        }
+      },
       "properties": {
         "call_index": {
           "type": "integer",
@@ -918,6 +937,13 @@
         "outcome",
         "classifier"
       ],
+      "dependentSchemas": {
+        "classifier_cost_source": {
+          "required": [
+            "classifier_cost_usd"
+          ]
+        }
+      },
       "properties": {
         "trigger": {
           "enum": [

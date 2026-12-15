@@ -304,7 +304,7 @@ function bestDefaultPrice(provider: string, candidates: readonly string[]): Pric
   if (!bucket) return undefined;
   let best: DefaultPrice | undefined;
   for (const candidate of candidates) {
-    if (/:[a-z]/.test(candidate)) continue;
+    const tagged = /:[a-z]/.test(candidate);
     for (const entry of bucket.values()) {
       if (
         (!best ||
@@ -312,7 +312,7 @@ function bestDefaultPrice(provider: string, candidates: readonly string[]): Pric
           (entry.model.length === best.model.length &&
             entry.provider === provider &&
             best.provider !== provider)) &&
-        isVersionOf(candidate, entry.model)
+        (candidate === entry.model || (!tagged && isVersionOf(candidate, entry.model)))
       ) {
         best = entry;
       }

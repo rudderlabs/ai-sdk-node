@@ -27,7 +27,8 @@ const PROVIDERS = {
   groq: ['groq'],
 };
 // Mainly non-text models, by id.
-const NON_TEXT = /(audio|realtime|tts|transcribe|whisper|image|dall-e|embed|moderation)/;
+const NON_TEXT =
+  /audio|realtime|tts|transcribe|whisper|image|dall-e|embed|moderation|(?:^|[^a-z0-9])live(?:$|[^a-z0-9])/;
 // SDK service tier -> genai-prices `price_variants` contexts, first usable one wins. The SDK
 // normalises `priority` to `fast` (Anthropic's `speed: fast` too) and `processing: batch` to `batch`.
 const TIER_CONTEXTS = [
@@ -364,7 +365,7 @@ async function main() {
         const rates = cutoff && cutoff < asOf ? convert(model, cutoff, stats).entry : entry;
         if (!rates) continue;
         for (const [key, isId] of keys) {
-          if (/[-@:._]$|^ft:/.test(key)) continue;
+          if (NON_TEXT.test(key) || /[-@:._]$|^ft:/.test(key)) continue;
           const slot = `${label}|${key}`;
           const prior = rows.get(slot);
           if (prior && isFallback) continue;
