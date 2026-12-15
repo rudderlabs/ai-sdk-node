@@ -1957,6 +1957,95 @@ CASES.push({
   ],
 });
 
+const anthropicSdkScope = { name: 'com.anthropic.sdk.typescript' };
+const anthropicSdkRequest = {
+  'gen_ai.operation.name': 'chat',
+  'gen_ai.provider.name': 'anthropic',
+  'gen_ai.request.model': 'claude-sonnet-5',
+};
+const anthropicSdkResponse = {
+  'gen_ai.response.model': 'claude-sonnet-5-20261101',
+  'gen_ai.response.id': 'msg-sdk-7558',
+  'gen_ai.usage.input_tokens': 1200,
+  'gen_ai.usage.output_tokens': 80,
+  'gen_ai.usage.cache_read.input_tokens': 100,
+  'gen_ai.usage.cache_write.input_tokens': 300,
+  'http.response.status_code': 200,
+};
+
+CASES.push({
+  name: 'anthropic_sdk_span_max_tokens',
+  description:
+    'Anthropic SDK stop_reason max_tokens reports an incomplete response without finish_reasons.',
+  config: { emitLlmCalls: true },
+  interaction: INTERACTION,
+  steps: [
+    span(
+      'anthropic.messages.create',
+      100,
+      900,
+      {
+        ...anthropicSdkRequest,
+        ...anthropicSdkResponse,
+        'anthropic.message.stop_reason': 'max_tokens',
+      },
+      { scope: anthropicSdkScope },
+    ),
+    end,
+  ],
+});
+
+const anthropicAppSpanId = '0000000000007558';
+CASES.push({
+  name: 'anthropic_sdk_span_beside_instrumentation_succeeded',
+  description:
+    'OpenLLMetry and Anthropic SDK sibling spans with the same response ID count as one successful request.',
+  config: { advanceClock: true, emitLlmCalls: true },
+  interaction: INTERACTION,
+  steps: [
+    span(
+      'anthropic.messages.create',
+      200,
+      800,
+      {
+        ...anthropicSdkRequest,
+        ...anthropicSdkResponse,
+        'anthropic.message.stop_reason': 'end_turn',
+      },
+      { parentSpanId: anthropicAppSpanId, scope: anthropicSdkScope },
+    ),
+    span(
+      'anthropic.chat',
+      100,
+      900,
+      {
+        'llm.request.type': 'chat',
+        'gen_ai.system': 'anthropic',
+        'gen_ai.request.model': anthropicSdkRequest['gen_ai.request.model'],
+        'gen_ai.response.id': anthropicSdkResponse['gen_ai.response.id'],
+        'llm.token_count.prompt': 1200,
+        'llm.token_count.completion': 80,
+      },
+      {
+        parentSpanId: anthropicAppSpanId,
+        scope: { name: '@traceloop/instrumentation-anthropic' },
+      },
+    ),
+    span(
+      'app.request',
+      0,
+      1000,
+      {},
+      {
+        kind: 'internal',
+        parentSpanId: undefined,
+        spanId: anthropicAppSpanId,
+      },
+    ),
+    end,
+  ],
+});
+
 /** Shifts fixture times (T0-based) onto the wall clock at which the interaction starts. */
 function shift(nanos: string, base: bigint): string {
   return String(BigInt(nanos) - T0 + base);
