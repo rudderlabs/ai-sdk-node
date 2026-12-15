@@ -1977,6 +1977,44 @@ describe('wrapMcpServer: derived mcp_session_id', () => {
     });
   });
 
+  it('keeps the inactivity session when async identify resolves after the window', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const start = Date.now();
+    const minute = 60_000;
+    const lookupStarted = Promise.withResolvers<void>();
+    const lookup = Promise.withResolvers<{ userId: string }>();
+    const { server } = workspaceServer('async-identify-session-mcp');
+    const caller = { userId: 'oauth|2' };
+    const analytics = wrap(server, {
+      identify: (_auth, ctx) => {
+        if (ctx?.arguments?.workspace_id !== 'delayed') return caller;
+        lookupStarted.resolve();
+        return lookup.promise;
+      },
+    });
+    const client = await connect(server, { authInfo: AUTH });
+    await client.callTool({ name: 'list_destinations', arguments: { workspace_id: 'first' } });
+    const first = props(analytics, 'mcp_tool_called');
+    expect(first.mcp_session_id_source).toBe('inactivity');
+
+    vi.setSystemTime(start + 29 * minute);
+    const second = client.callTool({
+      name: 'list_destinations',
+      arguments: { workspace_id: 'delayed' },
+    });
+    await lookupStarted.promise;
+    vi.setSystemTime(start + 31 * minute);
+    lookup.resolve(caller);
+    await second;
+
+    const calls = analytics.named('mcp_tool_called');
+    expect(calls).toHaveLength(2);
+    expect(calls[1]!.properties).toMatchObject({
+      mcp_session_id: first.mcp_session_id,
+      mcp_session_id_source: 'inactivity',
+    });
+  });
+
   it('sends no mcp_session_id without a user, anonymous or OAuth client ID', async () => {
     const { server } = workspaceServer('no-identity-mcp');
     const analytics = wrap(server);
