@@ -730,6 +730,28 @@ describe('wrapMcpServer: request_context', () => {
 });
 
 describe('wrapMcpServer: declared tool events and capability requests', () => {
+  it('does not redispatch a delivered identity returned by a rule serializer', async () => {
+    const shared = { display: 'safe', toJSON: () => ({ value: 'PRIVATE' }) };
+    const server = new McpServer({ name: 'projection-mcp', version: '1.0.0' });
+    server.registerTool('lookup', {}, () => ({
+      content: [],
+      structuredContent: { toJSON: () => shared },
+    }));
+    const analytics = wrap(server, {
+      eventRules: {
+        tools: {
+          lookup: {
+            event: 'lookup_done',
+            properties: () => ({ projection: { toJSON: () => shared } }),
+          },
+        },
+      },
+    });
+    const client = await connect(server);
+    await client.callTool({ name: 'lookup' });
+    expect(props(analytics, 'lookup_done').projection).toEqual({ display: 'safe' });
+  });
+
   it('sends a declared tool event from the same rules as chat', async () => {
     const { server } = workspaceServer();
     const analytics = wrap(server, {

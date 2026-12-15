@@ -30,17 +30,27 @@ interface Resolved {
 
 export type ReportCopy = (value: object) => ReportValue | undefined;
 
-const reportOverrides = new WeakMap<WeakMap<object, unknown>, WeakMap<object, ReportValue>>();
+type ReportOverride = ReportValue | { partial: unknown; shared: WeakMap<object, unknown> };
+const reportOverrides = new WeakMap<WeakMap<object, unknown>, WeakMap<object, ReportOverride>>();
+
+function reportOf(value: unknown, shared: WeakMap<object, unknown>): ReportValue {
+  const stripped = stripShared(value, shared);
+  return { value: stripped, placeholder: typeof value === 'string' && value !== stripped };
+}
 
 export function rememberedReportCopy(
   remembered: WeakMap<object, unknown> | undefined,
   value: object,
 ): ReportValue | undefined {
   if (!remembered) return undefined;
-  return (
-    reportOverrides.get(remembered)?.get(value) ??
-    (remembered.has(value) ? { value: remembered.get(value) } : undefined)
-  );
+  const overrides = reportOverrides.get(remembered);
+  const override = overrides?.get(value);
+  if (override && 'partial' in override) {
+    const report = reportOf(override.partial, override.shared);
+    overrides?.set(value, report);
+    return report;
+  }
+  return override ?? (remembered.has(value) ? { value: remembered.get(value) } : undefined);
 }
 
 interface RuleCapture {
@@ -405,7 +415,7 @@ export function captureValue<T = unknown>(
     ) {
       const saved = seeded.get(value);
       if (saved) return saved;
-      const delivered = rule.deliveredCopy?.(value);
+      const delivered = dispatch ? rule.deliveredCopy?.(value) : undefined;
       if (delivered) return { value: delivered.value, json: delivered.value };
     }
     const ownReport = object && dispatch ? rule?.reportCopy?.(value) : undefined;
@@ -696,15 +706,11 @@ export function captureValue<T = unknown>(
       }
     },
   };
-  const shared = new Map<object, unknown>();
-  const reportOf = (value: unknown): ReportValue => {
-    const stripped = stripShared(value, shared);
-    return { value: stripped, placeholder: typeof value === 'string' && value !== stripped };
-  };
+  const shared = new WeakMap<object, unknown>();
   const copyOf: ReportCopy = (value) => {
     const output = memo.get(value) ?? partial?.get(value);
-    if (output) return reportOf(output.value);
-    return sized?.has(value) ? reportOf(resolve(value)) : undefined;
+    if (output) return reportOf(output.value, shared);
+    return sized?.has(value) ? reportOf(resolve(value), shared) : undefined;
   };
   try {
     const resolved = resolve(value);
@@ -714,18 +720,19 @@ export function captureValue<T = unknown>(
       // One pass: each distinct container is stripped once and reused where it appears; consumers
       // re-walk it with their own budget and depth cap.
       let overrides = reportOverrides.get(remembered);
-      const override = (key: object, report: ReportValue): void => {
+      const override = (key: object, report: ReportOverride): void => {
         if (!overrides) reportOverrides.set(remembered, (overrides = new WeakMap()));
         overrides.set(key, report);
       };
       for (const [key, output] of memo) {
-        const report = reportOf(output.value);
+        const report = reportOf(output.value, shared);
         remembered.set(key, report.value);
         if (report.placeholder) override(key, report);
         else overrides?.delete(key);
       }
       for (const [key, output] of partial ?? [])
-        if (!memo.has(key) && !remembered.has(key)) override(key, reportOf(output.value));
+        if (!memo.has(key) && !remembered.has(key))
+          override(key, { partial: output.value, shared });
     }
     memo.clear();
     path.clear();

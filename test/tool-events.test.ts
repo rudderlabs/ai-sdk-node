@@ -381,6 +381,42 @@ describe('declared tool events', () => {
     }
   });
 
+  it('does not reread partial report proxies before when()', async () => {
+    let reads = 0;
+    let readsAtWhen: number | undefined;
+    const probe = new Proxy(
+      {},
+      {
+        getPrototypeOf() {
+          reads++;
+          return ArrayBuffer.prototype;
+        },
+      },
+    );
+    const analytics = setup({
+      eventRules: {
+        tools: {
+          lookup: {
+            event: 'lookup_done',
+            when: () => {
+              readsAtWhen = reads;
+              return true;
+            },
+            properties: () => ({ ok: true }),
+          },
+        },
+      },
+    });
+    await aiInteraction({ userId: 'u1', conversationId: 'c1' }, (interaction) => {
+      interaction.recordToolCall(1, [
+        { id: 't1', name: 'lookup', args: { probe, bulk: Array(99_999).fill(0) } },
+      ]);
+      interaction.recordToolResult('t1', { error: false });
+    });
+    expect(readsAtWhen).toBe(2);
+    expect(analytics.one('lookup_done').properties.ok).toBe(true);
+  });
+
   it('adds properties() output, lets SDK-owned keys win and filters with when()', async () => {
     const analytics = setup({
       eventRules: {

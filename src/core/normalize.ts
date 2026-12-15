@@ -66,7 +66,7 @@ function isBytes(v: unknown): boolean {
  * `mime_type`, `mimeType`, `media_type`, `mediaType` or `source_type` key, or a media
  * `type`) loses its `data`, `bytes`, `base64` and `b64_json` keys.
  */
-function stripNormal(value: unknown, shared?: Map<object, unknown>): unknown {
+function stripNormal(value: unknown, shared?: WeakMap<object, unknown>): unknown {
   if (typeof value === 'string') {
     const uri = DATA_URI.exec(value);
     return uri ? `data:${uri[1] ?? ''}` : value;
@@ -544,7 +544,7 @@ export function stripEntry(value: unknown, bag: object): { present: boolean; val
 }
 
 /** {@link stripBinary} of an already captured value, each distinct container stripped once (see `shared`). */
-export function stripShared(value: unknown, shared: Map<object, unknown>): unknown {
+export function stripShared(value: unknown, shared: WeakMap<object, unknown>): unknown {
   return isBytes(value) ? undefined : stripNormal(value, shared);
 }
 
