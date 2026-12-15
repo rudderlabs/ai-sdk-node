@@ -4,7 +4,12 @@ import {
   waitsForBatch,
   type DeliveredMessage,
 } from './write-observer.js';
-import { captureValue, hasSerializer, type TopLevel } from '../core/capture-value.js';
+import {
+  captureRuleProperties,
+  captureValue,
+  hasSerializer,
+  type TopLevel,
+} from '../core/capture-value.js';
 import { stripBinary } from '../core/normalize.js';
 /**
  * MCP server integration: `@rudderstack/ai/mcp`.
@@ -791,6 +796,9 @@ function observeWrite(
     () => safe(() => observer.settle?.(false), 'mcp'),
   );
 }
+
+type DeclaredCapture = (value: unknown) => Record<string, unknown> | undefined;
+type DeclaredBuilder = (capture: DeclaredCapture, delivered?: Json) => () => void;
 
 /** Per-connection hook: reads every message, emits events, adds the injected schema and tool. */
 class Connection {
@@ -1943,22 +1951,13 @@ class Connection {
           classifyToolError(this.options, pending.name, result) ??
           (invalid.length ? 'invalid_request' : 'api_error');
       }
-      let declaredBuilder:
-        | ((resolve: (value: unknown) => unknown, delivered?: Json) => (() => void) | undefined)
-        | undefined;
+      let declaredBuilder: DeclaredBuilder | undefined;
       if (pending.method === 'tools/call')
-        this.declaredEvent(
-          pending,
-          error ? undefined : result,
-          status,
-          true,
-          undefined,
-          (build) => {
-            declaredBuilder = build;
-          },
-        );
-      const finish = (resolve: (value: unknown) => unknown, delivered?: Json): void => {
-        const declared = declaredBuilder?.(resolve, delivered);
+        this.declaredEvent(pending, error ? undefined : result, status, true, (build) => {
+          declaredBuilder = build;
+        });
+      const finish = (capture: DeclaredCapture, delivered?: Json): void => {
+        const declared = declaredBuilder?.(capture, delivered);
         declaredBuilder = undefined;
         this.finish(pending, props, undefined, status, declared ?? (() => undefined));
       };
@@ -1994,12 +1993,15 @@ class Connection {
               ]);
           }
           captureValue(
-            // No eager copy: only a rule's inputs resolve the result (`resolve(captured)` below).
+            // No eager copy: size and signals read only what completion needs.
             undefined,
-            (_unused, resolve, size, _failed, top) => {
+            (_unused, resolve, size, _failed, top, reportCopy) => {
+              // An observed in-memory write can deliver the original identities without encoding.
+              const seen =
+                wire && captured === result && declaredBuilder ? new WeakSet<object>() : undefined;
               // Sizing walks the result in document order, so each serializer is first called as the
               // copy's walk would have; the signals and the error text then reuse those outputs.
-              const bytes = error ? undefined : size(captured);
+              const bytes = error ? undefined : size(captured, false, seen);
               // What the signals and the error text read, as the copy has it, without copying.
               const shown = topLevel(top, captured);
               if (!error) {
@@ -2017,7 +2019,13 @@ class Connection {
                   errorMessage(error ? { error: shown } : { result: shown }),
                 );
               finish(
-                (value) => (value === result ? resolve(captured) : resolve(value)),
+                (value) =>
+                  captureRuleProperties(value, {
+                    reportCopy,
+                    aliases,
+                    deliveredCopy: (item) =>
+                      seen?.has(item) ? { value: resolve(item) } : undefined,
+                  }),
                 wire && isObject(wire.result) ? wire.result : undefined,
               );
             },
@@ -2205,10 +2213,7 @@ class Connection {
     result: Json | undefined,
     status: 'success' | 'error',
     prepare = false,
-    resolve: (value: unknown) => unknown = (value) => value,
-    defer?: (
-      build: (resolve: (value: unknown) => unknown, delivered?: Json) => (() => void) | undefined,
-    ) => void,
+    defer?: (build: DeclaredBuilder) => void,
   ): (() => void) | undefined {
     const rule = pending.registered ? this.options.rules.get(pending.name) : undefined;
     if (!rule) return;
@@ -2233,7 +2238,7 @@ class Connection {
         debugError(`mcp tool rule properties() threw; sending without them (${pending.name})`, err);
       }
     }
-    const build = (resolve: (value: unknown) => unknown, delivered?: Json): (() => void) => {
+    const build: DeclaredBuilder = (capture, delivered) => {
       if (delivered && !isObject(value)) {
         const deliveredValue: unknown =
           delivered.structuredContent ?? toolResultValue(delivered.content);
@@ -2244,8 +2249,7 @@ class Connection {
           ]),
         );
       }
-      const resolved = stripBinary(resolve(extra));
-      const captured = isObject(resolved) ? resolved : {};
+      const captured = capture(extra) ?? {};
       const p = this.cleanDeclared(
         guardEventProperties(captured, this.capture(), OWNED),
         captured,
@@ -2279,7 +2283,7 @@ class Connection {
       defer(build);
       return undefined;
     }
-    return build(resolve);
+    return build(captureRuleProperties);
   }
 
   /**

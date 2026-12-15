@@ -17,6 +17,116 @@ const rules = {
 };
 
 describe('declared tool events', () => {
+  it.each([false, true])(
+    'sends edited argument and result objects (capture=%s)',
+    async (captureContent) => {
+      interface Input {
+        user: { name: string; ssn?: string };
+      }
+      const analytics = setup({
+        captureContent,
+        eventRules: {
+          tools: {
+            lookup: {
+              event: 'lookup_done',
+              properties: (args: Input, result: Input) => {
+                delete args.user.ssn;
+                delete result.user.ssn;
+                return { input: args, output: result, user: args.user };
+              },
+            },
+          },
+        },
+      });
+      await aiInteraction({ userId: 'u1', conversationId: 'c1' }, (interaction) => {
+        interaction.recordToolCall(1, [
+          { id: 't1', name: 'lookup', args: { user: { name: 'Pat', ssn: 'arg secret' } } },
+        ]);
+        interaction.recordToolResult('t1', {
+          result: { user: { name: 'Sam', ssn: 'result secret' } },
+        });
+      });
+      const { input, output, user } = analytics.one('lookup_done').properties;
+      expect({ input, output, user }).toEqual({
+        input: { user: { name: 'Pat' } },
+        output: { user: { name: 'Sam' } },
+        user: { name: 'Pat' },
+      });
+    },
+  );
+
+  it('sends a scratch array refilled after the report', async () => {
+    const items = ['old'];
+    const analytics = setup({
+      eventRules: { tools: { lookup: { event: 'lookup_done', properties: () => ({ items }) } } },
+    });
+    await aiInteraction({ userId: 'u1', conversationId: 'c1' }, (interaction) => {
+      interaction.recordToolCall(1, [{ id: 't1', name: 'lookup', args: items }]);
+      items.splice(0, items.length, 'new', 'items');
+      interaction.recordToolResult('t1', { error: false });
+    });
+    expect(analytics.one('lookup_done').properties.items).toEqual(['new', 'items']);
+  });
+
+  it('keeps report omissions when a rule edits a nested media map', async () => {
+    const media: { mime_type?: string; data: string; label: string; added?: string } = {
+      mime_type: 'image/png',
+      data: 'YWJj',
+      label: 'original',
+    };
+    const args = { media, attachment: { url: 'data:image/png;base64,YWJj' } };
+    const analytics = setup({
+      eventRules: {
+        tools: {
+          lookup: {
+            event: 'lookup_done',
+            properties: () => {
+              delete media.mime_type;
+              media.label = 'edited';
+              args.attachment.url = 'YWJj';
+              return { args };
+            },
+          },
+        },
+      },
+    });
+    await aiInteraction({ userId: 'u1', conversationId: 'c1' }, (interaction) => {
+      interaction.recordToolCall(1, [{ id: 't1', name: 'lookup', args }]);
+      media.added = 'not reported';
+      interaction.recordToolResult('t1', { error: false });
+    });
+    expect(analytics.one('lookup_done').properties.args).toEqual({
+      media: { label: 'edited' },
+      attachment: { url: 'data:image/png' },
+    });
+  });
+
+  it('captures a new rule value through its serializer once per pass', async () => {
+    let calls = 0;
+    const analytics = setup({
+      eventRules: {
+        tools: {
+          lookup: {
+            event: 'lookup_done',
+            properties: () => {
+              const value = { toJSON: () => `capture-${++calls}` };
+              return { first: value, second: value };
+            },
+          },
+        },
+      },
+    });
+    await aiInteraction({ userId: 'u1', conversationId: 'c1' }, (interaction) => {
+      interaction.recordToolCall(1, [{ id: 't1', name: 'lookup', args: {} }]);
+      interaction.recordToolResult('t1', { error: false });
+    });
+    expect(analytics.one('lookup_done').properties).toMatchObject({
+      first: 'capture-1',
+      second: 'capture-1',
+    });
+    expect(calls).toBe(1);
+  });
+
   it.each([
     { sdkVersions: true, padding: 0 },
     { sdkVersions: true, padding: 40_000 },

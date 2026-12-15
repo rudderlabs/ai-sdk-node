@@ -82,7 +82,7 @@ it.each(['throw', 'null', 'scalar', 'array', 'getter'])(
 );
 
 it.each([false, true])(
-  'one tool report shares arguments, results and descendants across entries (paused=%s)',
+  'one tool report shares captures across entries but each rule captures fresh (paused=%s)',
   (paused) => {
     let calls = 0;
     const child = {
@@ -114,13 +114,14 @@ it.each([false, true])(
       { id: 'b', name: 'lookup', args: value, result: value },
     ]);
     i.end();
-    expect(calls).toBe(1);
-    expect(a.named('lookup_done')).toHaveLength(2);
-    for (const e of a.named('lookup_done'))
-      expect(e.properties).toMatchObject({ child: { text: 'capture-1' }, result_size_bytes: 30 });
+    expect(calls).toBe(3);
+    expect(a.named('lookup_done').map((event) => event.properties)).toMatchObject([
+      { child: { text: 'capture-2' }, result_size_bytes: 30 },
+      { child: { text: 'capture-3' }, result_size_bytes: 30 },
+    ]);
   },
 );
-it('a delayed rule reuses the detached descendant capture', () => {
+it('a delayed rule captures the descendant again', () => {
   let calls = 0;
   const child = {
     toJSON() {
@@ -140,8 +141,8 @@ it('a delayed rule reuses the detached descendant capture', () => {
   i.recordToolCall(1, [{ id: 'a', name: 'lookup', args }]);
   i.recordToolResult('a', { result: 'done', error: false });
   i.end();
-  expect(calls).toBe(1);
-  expect(a.one('lookup_done').properties.child).toEqual({ text: 'capture-1' });
+  expect(calls).toBe(2);
+  expect(a.one('lookup_done').properties.child).toEqual({ text: 'capture-2' });
 });
 
 it.each(

@@ -1,4 +1,9 @@
-import { captureValue, serializerRunning } from './capture-value.js';
+import {
+  captureRuleProperties,
+  captureValue,
+  serializerRunning,
+  type ReportCopy,
+} from './capture-value.js';
 import { BoundedMap, BoundedSet } from './bounded.js';
 import { skippedSpanCalls, validSpanSource, type SpanSource } from './span-call-rules.js';
 import { finishWrapperSpan, newTraceId, type WrapperSpan } from './span.js';
@@ -2501,7 +2506,7 @@ export class Interaction {
     const capturedValues = new WeakMap<object, unknown>();
     captureValue(
       undefined,
-      (_unused, resolve, size) => {
+      (_unused, resolve, size, _failed, _top, reportCopy) => {
         for (const item of toolCalls) {
           const call: ToolCall = item !== null && typeof item === 'object' ? item : { id: item };
           const id = nonEmpty(call.id);
@@ -2590,7 +2595,7 @@ export class Interaction {
           }
           if (ruled || spans) currentCallDetails()?.captureResolved?.(resolve);
           mergeToolResult(tool, call);
-          this.#toolEvent(tool, false, resolve);
+          this.#toolEvent(tool, false, reportCopy);
         }
       },
       [],
@@ -3663,7 +3668,7 @@ export class Interaction {
     }
   }
 
-  #toolRuleOutcome(tool: RecordedTool, resolve?: (value: unknown) => unknown): RuleOutcome {
+  #toolRuleOutcome(tool: RecordedTool, reportCopy?: ReportCopy): RuleOutcome {
     return this.#callback(() => {
       const rule = state.config.toolRules.get(tool.rawName ?? tool.name ?? '');
       const outcome: RuleOutcome = { suppressed: false, properties: {} };
@@ -3684,22 +3689,17 @@ export class Interaction {
         try {
           const extra = rule.properties(args, result);
           if (extra && typeof extra === 'object' && !Array.isArray(extra))
-            outcome.properties = resolve
-              ? guardEventProperties(
-                  stripBinary(resolve(extra)) as Record<string, unknown> | undefined,
-                  this.capture,
-                  TOOL_EVENT_RESERVED,
-                )
-              : captureValue(
-                  extra,
-                  (resolved) =>
-                    guardEventProperties(
-                      resolved as Record<string, unknown> | undefined,
-                      this.capture,
-                      TOOL_EVENT_RESERVED,
-                    ),
-                  tool.capturedValues,
-                );
+            outcome.properties = guardEventProperties(
+              captureRuleProperties(extra, {
+                reportCopy: (value) =>
+                  reportCopy?.(value) ??
+                  (tool.capturedValues?.has(value)
+                    ? { value: tool.capturedValues.get(value) }
+                    : undefined),
+              }),
+              this.capture,
+              TOOL_EVENT_RESERVED,
+            );
         } catch (err) {
           reportError('user_callback', 'eventRules.properties', err);
         }
@@ -3736,7 +3736,7 @@ export class Interaction {
   }
 
   /** Sends the declared tool event of a settled call (any call when `final`), once. */
-  #toolEvent(tool: RecordedTool, final = false, resolve?: (value: unknown) => unknown): void {
+  #toolEvent(tool: RecordedTool, final = false, reportCopy?: ReportCopy): void {
     return this.#callback(() => {
       if (
         this.ended ||
@@ -3751,7 +3751,7 @@ export class Interaction {
       if (!rule) return;
       tool.fired = true;
       safe(() => {
-        const outcome = tool.ruleOutcome ?? this.#toolRuleOutcome(tool, resolve);
+        const outcome = tool.ruleOutcome ?? this.#toolRuleOutcome(tool, reportCopy);
         // Fired: the originals are no longer needed.
         tool.args = tool.result = undefined;
         if (outcome.suppressed) return;

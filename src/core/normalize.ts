@@ -5,6 +5,7 @@ const isObject = (v: unknown): v is Record<string, unknown> =>
 
 const DATA_URI = /^data:([a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+)?(;[^,]*)?,/i;
 const PAYLOAD_KEYS = new Set(['data', 'bytes', 'base64', 'b64_json']);
+const strippedUris = new WeakMap<object, Set<string>>();
 const MEDIA_KEYS = new Set(['mime_type', 'mimeType', 'media_type', 'mediaType', 'source_type']);
 const MEDIA_TYPES = new Set([
   'image',
@@ -46,15 +47,36 @@ function stripNormal(value: unknown, shared?: Map<object, unknown>): unknown {
   const known = shared?.get(value);
   if (known !== undefined) return known;
   const media = !Array.isArray(value) && isMedia(value);
+  let uris: Set<string> | undefined;
   const out = Array.isArray(value)
     ? value.filter((v) => !isBytes(v)).map((v) => stripNormal(v, shared))
     : Object.fromEntries(
         Object.entries(value)
           .filter(([k, v]) => !isBytes(v) && !(media && PAYLOAD_KEYS.has(k)))
-          .map(([k, v]) => [k, stripNormal(v, shared)]),
+          .map(([k, v]) => {
+            const stripped = stripNormal(v, shared);
+            if (shared && typeof v === 'string' && v !== stripped) (uris ??= new Set()).add(k);
+            return [k, stripped];
+          }),
       );
   shared?.set(value, out);
+  if (uris) strippedUris.set(out, uris);
   return out;
+}
+
+/** A fresh rule copy cannot bring back fields the report stripped or left out. */
+export function keepReportKeys(fresh: unknown, report: unknown): unknown {
+  if (!isObject(fresh) || !isObject(report) || isBytes(fresh)) return fresh;
+  const media = isMedia(fresh);
+  const uris = strippedUris.get(report);
+  return Object.fromEntries(
+    Object.entries(fresh)
+      .filter(
+        ([key, value]) =>
+          Object.hasOwn(report, key) && !isBytes(value) && !(media && PAYLOAD_KEYS.has(key)),
+      )
+      .map(([key, value]) => [key, uris?.has(key) ? report[key] : value]),
+  );
 }
 
 /** An object whose keys mark it as media, as {@link stripNormal} reads them. */

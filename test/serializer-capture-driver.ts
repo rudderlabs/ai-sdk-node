@@ -966,17 +966,13 @@ export async function runSerializerCase(c: SerializerCase): Promise<void> {
       break;
     }
     case 'separate_tool_reports': {
-      const values: any[] = [];
-      const original = value.toJSON;
-      value.toJSON = function (key: string) {
-        const out = original.call(this, key);
-        values.push(out);
-        return out;
-      };
       configure({
         eventRules: {
           tools: {
-            lookup: { event: 'looked_up', properties: (_args, result) => ({ value: result }) },
+            lookup: {
+              event: 'looked_up',
+              properties: (args, result) => ({ input: args, output: result }),
+            },
           },
         },
       });
@@ -988,10 +984,11 @@ export async function runSerializerCase(c: SerializerCase): Promise<void> {
         outputToolCalls: [{ name: 'lookup', arguments: value }],
       });
       i.pause();
-      actual.decoded.tool_input = values[0];
-      actual.decoded.tool_output = a.one('looked_up').properties.value;
+      const properties = a.one('looked_up').properties;
+      actual.decoded.tool_input = properties.input;
+      actual.decoded.tool_output = properties.output;
       actual.decoded.call_arguments = argsOf(a);
-      actual.result_size = a.one('looked_up').properties.result_size_bytes;
+      actual.result_size = properties.result_size_bytes;
       break;
     }
     case 'twin_reports':
@@ -1047,7 +1044,7 @@ export async function runSerializerCase(c: SerializerCase): Promise<void> {
       actual.decoded.before_pause = argsOf(a);
       expect(JSON.stringify(snapshot)).not.toContain('HIDDEN_CANARY');
       value.secret = 'changed';
-      const n = counts.value;
+      const beforeRestore = (counts.value ?? 0) + (counts.pending_tool_value ?? 0);
       const eventStart = a.events.length;
       if (s.handoff === 'json_restore') {
         const restored = startInteraction({ resume: JSON.parse(JSON.stringify(snapshot)) });
@@ -1058,11 +1055,11 @@ export async function runSerializerCase(c: SerializerCase): Promise<void> {
         i.recordToolResult('t', { result: {}, error: false });
         i.end();
       }
-      counts.during_restore = (counts.value ?? 0) - (n ?? 0);
+      counts.during_restore =
+        (counts.value ?? 0) + (counts.pending_tool_value ?? 0) - beforeRestore;
       const resumed = a.events.slice(eventStart).filter((e) => e.event === 'looked_up');
       expect(resumed).toHaveLength(1);
       actual.decoded.after_resume = resumed[0]!.properties.value;
-      expect(actual.decoded.after_resume).toEqual(actual.decoded.before_pause);
       break;
     }
     case 'provider_tool_rules':

@@ -19,8 +19,21 @@ const transports = [false, true].flatMap((v2) =>
   ['custom', 'stdio', 'http-sse', 'http-json'].map((transport) => ({ v2, transport })),
 );
 
-async function harness(v2: boolean, transport: string, properties: any) {
-  const a = setup({ captureContent: true, redact: false });
+async function harness(
+  v2: boolean,
+  transport: string,
+  properties: any,
+  {
+    captureContent = true,
+    identity,
+    when,
+  }: {
+    captureContent?: boolean;
+    identity?: Promise<{ userId: string }>;
+    when?: () => boolean;
+  } = {},
+) {
+  const a = setup({ captureContent, redact: false });
   const Server: any = v2 ? Server2 : Server1;
   const server = new Server({ name: 'round1', version: '1' }, { capabilities: { tools: {} } });
   server.setRequestHandler(v2 ? 'tools/call' : CallToolRequestSchema, () => new Promise(() => {}));
@@ -56,7 +69,8 @@ async function harness(v2: boolean, transport: string, properties: any) {
   t.send = (m: any) => (m.id === 1 ? gate.then(() => send(m)) : send(m));
   wrapMcpServer(server, {
     analytics: a,
-    eventRules: { tools: { lookup: { event: 'lookup_done', properties } } },
+    ...(identity && { identify: () => identity }),
+    eventRules: { tools: { lookup: { event: 'lookup_done', properties, ...(when && { when }) } } },
   });
   await server.connect(t);
   const call = serializerToolCall(t, tick);
@@ -68,6 +82,126 @@ async function harness(v2: boolean, transport: string, properties: any) {
   };
   return { a, t, call, release, reject, close };
 }
+
+it.each([false, true])(
+  'MCP getter returns only the delivered copy (capture=%s)',
+  async (captureContent) => {
+    const toJSON = vi.fn(() => ({ name: 'public' }));
+    const item = { name: 'PRIVATE_CANARY', toJSON };
+    const h = await harness(
+      false,
+      'stdio',
+      (_args: unknown, result: any) => {
+        delete result.name;
+        return { item: result };
+      },
+      { captureContent },
+    );
+    try {
+      await h.call(1);
+      const write = h.t.send({
+        jsonrpc: '2.0',
+        id: 1,
+        result: {
+          content: [],
+          get structuredContent() {
+            return item;
+          },
+        },
+      });
+      h.release();
+      await write;
+      await tick();
+      expect(h.a.one('lookup_done').properties.item).toEqual({ name: 'public' });
+      expect(JSON.stringify(h.a.events)).not.toContain('PRIVATE_CANARY');
+      expect(toJSON).toHaveBeenCalledOnce();
+    } finally {
+      await h.close();
+    }
+  },
+);
+
+it.each([false, true])(
+  'MCP custom writes capture unaliased result edits (capture=%s)',
+  async (captureContent) => {
+    const user = { ssn: 'private', name: 'Pat' };
+    let calls = 0;
+    const h = await harness(
+      false,
+      'custom',
+      (_args: unknown, result: any) => {
+        delete result.user.ssn;
+        return { user: result.user };
+      },
+      { captureContent },
+    );
+    try {
+      await h.call(1);
+      const write = h.t.send({
+        jsonrpc: '2.0',
+        id: 1,
+        result: {
+          content: [],
+          structuredContent: {
+            user: Object.assign(user, {
+              toJSON: () => ({ ...user, toJSON: undefined, count: ++calls }),
+            }),
+          },
+        },
+      });
+      h.release();
+      await write;
+      await tick();
+      expect(h.a.one('lookup_done').properties.user).toEqual({ name: 'Pat', count: 2 });
+      expect(calls).toBe(2);
+    } finally {
+      await h.close();
+    }
+  },
+);
+
+it.each([false, true, 'throw'] as const)(
+  'MCP delayed identity does not read result before when() (%s)',
+  async (decision) => {
+    let identify!: (identity: { userId: string }) => void;
+    const identity = new Promise<{ userId: string }>((resolve) => (identify = resolve));
+    let reads = 0;
+    const list = new Proxy(Array<unknown>(150_000), {
+      get(target, key, receiver) {
+        reads++;
+        return Reflect.get(target, key, receiver);
+      },
+    });
+    list.fill(list);
+    reads = 0;
+    let readsAtWhen = -1;
+    const when = vi.fn(() => {
+      readsAtWhen = reads;
+      if (decision === 'throw') throw Error('rule rejected');
+      return decision;
+    });
+    const h = await harness(false, 'custom', () => ({ visible: true }), { identity, when });
+    try {
+      await h.call(1);
+      const write = h.t.send({
+        jsonrpc: '2.0',
+        id: 1,
+        result: { content: [], structuredContent: { list } },
+      });
+      h.release();
+      await write;
+      expect(when).not.toHaveBeenCalled();
+      expect(reads).toBe(0);
+      identify({ userId: 'u1' });
+      await tick();
+      expect(when).toHaveBeenCalledOnce();
+      expect(readsAtWhen).toBe(0);
+      expect(h.a.named('lookup_done')).toHaveLength(decision === true ? 1 : 0);
+    } finally {
+      await h.close();
+    }
+  },
+);
 it.each(
   transports.flatMap((t) =>
     ['success', 'error', 'slow-serializer'].map((outcome) => ({ ...t, outcome })),
@@ -201,7 +335,7 @@ it.each(
   },
 );
 it.each(transports)(
-  'MCP rule properties reuse delivered descendant captures $v2 $transport',
+  'MCP rule properties reuse descendant captures only with delivery aliases $v2 $transport',
   async ({ v2, transport }) => {
     const n = { child: 0, item: 0 };
     const counting = (key: 'child' | 'item') => ({ toJSON: () => `capture-${++n[key]}` });
@@ -223,9 +357,10 @@ it.each(transports)(
       await pending;
       await tick();
       const declared = h.a.one('lookup_done').properties;
-      expect(declared.nested).toBe('capture-1');
-      expect(declared.deep).toBe('capture-1');
-      expect(n).toEqual({ child: 1, item: 1 });
+      const count = transport === 'custom' ? 2 : 1;
+      expect(declared.nested).toBe(`capture-${count}`);
+      expect(declared.deep).toBe(`capture-${count}`);
+      expect(n).toEqual({ child: count, item: count });
     } finally {
       await h.close();
     }

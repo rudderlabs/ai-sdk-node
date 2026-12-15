@@ -261,6 +261,8 @@ What each integration gives a rule (`tool_status` and `tool_duration_ms` follow 
 | Tracing `productEvents` (tool spans) | `gen_ai.tool.call.arguments`, `input.value`, `ai.toolCall.args` | `gen_ai.tool.call.result`, `output.value`, `ai.toolCall.result`        | the tool span ends              |
 | Manual                               | `recordToolCall(1, [{ id, name, args }])`                       | `recordToolResult(id, { error, result })`                              | the result, else the end        |
 
+The SDK captures the returned properties in their own pass after `properties()` returns. Edits and deletions are reflected in the event, and serializers reached from a returned value can run again, once per value in that pass. Keys a report left out stay out, including keys you add to a reported object after the report. For values mapped to delivered MCP content, the event keeps the delivered copy instead of applying your edits ([MCP response writes](mcp.md#successful-response-writes)).
+
 See [callback re-entry guarantees for tool rules](configuration.md#callback-re-entry).
 
 ## ai_interaction_classified

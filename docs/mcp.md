@@ -352,4 +352,6 @@ A run the update starts on the receiving side is an `aiTask` with `triggerSource
 
 MCP results are captured only after a successful write; a failed write captures no result content or rule properties. Handler duration and completion timestamps are measured when the handler completes.
 
+Rule properties are captured in a separate pass. Keys the report left out stay out, including keys added to a reported object after the report. If a returned value maps to delivered content, the SDK sends the delivered copy instead: deletions made in the callback are not applied (SDK-7692).
+
 Runnable servers over stdio and Streamable HTTP: [`examples/mcp-server`](../examples/mcp-server) (`McpServer`), [`examples/mcp-server-lowlevel`](../examples/mcp-server-lowlevel) (low-level `Server`) and [`examples/mcp-server-v2`](../examples/mcp-server-v2) (SDK 2.x, both protocol revisions); an agent joined to its server: [`examples/openai-agents-mcp`](../examples/openai-agents-mcp).

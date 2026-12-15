@@ -1,4 +1,12 @@
-import { Budget, cutMedia, MAX_DEPTH, MAX_NODES, stripBinary, stripShared } from './normalize.js';
+import {
+  Budget,
+  cutMedia,
+  keepReportKeys,
+  MAX_DEPTH,
+  MAX_NODES,
+  stripBinary,
+  stripShared,
+} from './normalize.js';
 
 /** Values the provider responses a root's projections read may hold together (a test seam). */
 export const sourceLimit = { nodes: MAX_NODES * MAX_DEPTH, visits: MAX_NODES * 64 };
@@ -13,6 +21,14 @@ interface Resolved {
   value: unknown;
   json: unknown;
   invalid?: boolean;
+}
+
+export type ReportCopy = (value: object) => { value: unknown } | undefined;
+
+interface RuleCapture {
+  aliases?: ReadonlyArray<readonly [object, unknown]>;
+  reportCopy?: ReportCopy;
+  deliveredCopy?: ReportCopy;
 }
 
 const CAPPED = Symbol('too much work to measure exactly');
@@ -111,7 +127,11 @@ class StrictFail extends Error {}
  * levels); CAPPED when more than `sourceLimit.visits` distinct objects are visited (getters that
  * build fresh children).
  */
-function exactJsonSize(root: unknown, hooks: SizeHooks): number | undefined | typeof CAPPED {
+function exactJsonSize(
+  root: unknown,
+  hooks: SizeHooks,
+  seen?: WeakSet<object>,
+): number | undefined | typeof CAPPED {
   const done = new Map<object, { size: number; height: number }>();
   const bytesDone = new Map<object, number>();
   const path = new Set<object>();
@@ -136,6 +156,7 @@ function exactJsonSize(root: unknown, hooks: SizeHooks): number | undefined | ty
     // Native bytes are leaves: the walk lets them past the depth cap.
     if (isBytes(value)) return { size: bytesSize(value, bytesDone), height: -1 };
     if (running.has(value)) return NULL;
+    if (!strict && depth < 64) seen?.add(value);
     const prior = done.get(value);
     if (prior) return depth + prior.height >= 64 ? { size: fail('invalid'), height: 0 } : prior;
     if (path.has(value) || depth >= 64) return { size: fail('invalid'), height: 0 };
@@ -260,15 +281,17 @@ export function captureValue<T = unknown>(
   build?: (
     resolved: unknown,
     resolve: (value: unknown) => unknown,
-    size: (value: unknown, stringAsText?: boolean) => number | undefined,
+    size: (value: unknown, stringAsText?: boolean, seen?: WeakSet<object>) => number | undefined,
     walkFailed: boolean,
     /** Reads the top-level fields of the whole value as the copy has them, without copying it. */
     top: TopLevel,
+    reportCopy: ReportCopy,
   ) => T,
   captured: ReadonlyArray<readonly [object, unknown]> | WeakMap<object, unknown> = [],
   remembered?: WeakMap<object, unknown>,
   // Detaches the built value; a builder whose fields are separate captured values detaches each on its own.
   detach: (built: unknown) => unknown = stripBinary,
+  rule?: RuleCapture,
 ): T {
   const memo = new Map<object, Resolved>(
     captured instanceof WeakMap
@@ -307,8 +330,14 @@ export function captureValue<T = unknown>(
     if (out instanceof Threw) throw out.error;
     return out;
   };
-  const remember = (value: object, output: Resolved): void => {
+  const remember = (value: object, output: Resolved): Resolved => {
+    const fresh = output.value;
+    if (rule?.reportCopy && fresh !== null && typeof fresh === 'object' && !Array.isArray(fresh)) {
+      const report = rule.reportCopy(value);
+      if (report) output = { ...output, value: keepReportKeys(fresh, report.value) };
+    }
     if (!cut.has(value)) memo.set(value, output);
+    return output;
   };
   const spent = (): boolean => {
     if (budget.take()) return false;
@@ -360,6 +389,12 @@ export function captureValue<T = unknown>(
         ? { value: captured.get(value), json: captured.get(value) }
         : undefined);
     if (prior) return prior;
+    const delivered = rule?.deliveredCopy?.(value);
+    if (delivered) {
+      const output = { value: delivered.value, json: delivered.value };
+      memo.set(value, output);
+      return output;
+    }
     path.add(value);
     try {
       if (recipe in value) {
@@ -370,8 +405,7 @@ export function captureValue<T = unknown>(
           output = { value: null, json: null };
         }
 
-        remember(value, output);
-        return output;
+        return remember(value, output);
       }
       let serializer: unknown;
       try {
@@ -393,8 +427,7 @@ export function captureValue<T = unknown>(
         } finally {
           running.delete(value);
         }
-        remember(value, output);
-        return output;
+        return remember(value, output);
       }
       // JSON unboxes these after toJSON, including nested wrappers.
       if (value instanceof Number || value instanceof String || value instanceof Boolean) {
@@ -405,8 +438,7 @@ export function captureValue<T = unknown>(
               ? String.prototype.valueOf.call(value)
               : Boolean.prototype.valueOf.call(value);
         const output = walk(primitive, key, depth + 1);
-        remember(value, output);
-        return output;
+        return remember(value, output);
       }
       if (value instanceof Date) {
         const text = Number.isNaN(value.getTime()) ? null : value.toISOString();
@@ -493,8 +525,7 @@ export function captureValue<T = unknown>(
           invalid: value instanceof Map ? false : invalid,
         };
       }
-      remember(value, output);
-      return output;
+      return remember(value, output);
     } finally {
       path.delete(value);
     }
@@ -532,14 +563,17 @@ export function captureValue<T = unknown>(
     }
     return jsonBytes(value);
   };
-  const size = (value: unknown, stringAsText = false): number | undefined => {
+  const size = (
+    value: unknown,
+    stringAsText = false,
+    seen?: WeakSet<object>,
+  ): number | undefined => {
     if (stringAsText && typeof value === 'string') return Buffer.byteLength(value, 'utf8');
-    const exact = exactJsonSize(value, {
-      once: readOnce,
-      recall,
-      serializerOf: findSerializer,
-      outputOf,
-    });
+    const exact = exactJsonSize(
+      value,
+      { once: readOnce, recall, serializerOf: findSerializer, outputOf },
+      seen,
+    );
     if (exact !== CAPPED) return exact;
     // Too much work to measure exactly (getters that build fresh children): the budgeted copy.
     const resolved = root(() => walk(value));
@@ -583,19 +617,33 @@ export function captureValue<T = unknown>(
       }
     },
   };
+  const shared = new Map<object, unknown>();
+  const copyOf: ReportCopy = (value) => {
+    const output = memo.get(value);
+    return output ? { value: stripShared(output.value, shared) } : undefined;
+  };
   try {
     const resolved = resolve(value);
-    return detach(build ? build(resolved, resolve, size, walkFailed, top) : resolved) as T;
+    return detach(build ? build(resolved, resolve, size, walkFailed, top, copyOf) : resolved) as T;
   } finally {
     if (remembered) {
       // One pass: each distinct container is stripped once and reused where it appears; consumers
       // re-walk it with their own budget and depth cap.
-      const shared = new Map<object, unknown>();
       for (const [key, output] of memo) remembered.set(key, stripShared(output.value, shared));
     }
     memo.clear();
     path.clear();
   }
+}
+
+export function captureRuleProperties(
+  properties: unknown,
+  rule?: RuleCapture,
+): Record<string, unknown> | undefined {
+  const captured = captureValue(properties, undefined, rule?.aliases, undefined, stripBinary, rule);
+  return captured && typeof captured === 'object' && !Array.isArray(captured)
+    ? (captured as Record<string, unknown>)
+    : undefined;
 }
 
 /** Captures each block of a message alone, so a large one (a tool input) cannot cut a later one. */
