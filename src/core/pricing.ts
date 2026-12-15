@@ -275,6 +275,7 @@ const BEDROCK_PROFILES = ['us.', 'us-gov.', 'eu.', 'apac.', 'jp.', 'au.', 'in.',
 function lookupPrice(
   provider: string | null | undefined,
   model: string | null | undefined,
+  registeredOnly: boolean,
 ): { price: Price; source: 'registered' | 'default' } | undefined {
   if (!model) return undefined;
   const p = (provider ?? '').toLowerCase();
@@ -295,7 +296,7 @@ function lookupPrice(
   if (slash >= 0 && slash < m.length - 1) candidates.push(m.slice(slash + 1));
   const registered = bestPrice(state.prices, p, candidates);
   if (registered) return { price: registered, source: 'registered' };
-  if (!state.config.defaultPrices) return undefined;
+  if (registeredOnly || !state.config.defaultPrices) return undefined;
   const fallback = bestDefaultPrice(p, candidates);
   return fallback && { price: fallback, source: 'default' };
 }
@@ -405,6 +406,7 @@ export function priceCall(
   cacheWriteTokens: number,
   cacheWrite1hTokens: number,
   { serviceTier, serverToolCalls }: CostOptions,
+  registeredOnly = false,
 ):
   | {
       costUsd: number;
@@ -412,7 +414,7 @@ export function priceCall(
       source: 'registered' | 'default';
     }
   | undefined {
-  const found = lookupPrice(provider, model);
+  const found = lookupPrice(provider, model, registeredOnly);
   if (!found) return undefined;
   const { price, source } = found;
   const rates: TokenRates =

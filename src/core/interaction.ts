@@ -645,6 +645,7 @@ interface RecordedCall {
   costUsd: number | undefined;
   /** The report supplied USD, rather than the SDK estimating it from usage. */
   costExplicit?: boolean | undefined;
+  costReplaced?: boolean | undefined;
   /** Where `costUsd` came from; set exactly when it is. */
   costSource?: CostSource | undefined;
   credits: number | undefined;
@@ -1820,11 +1821,20 @@ export class Interaction {
     const serverToolCallCount = Object.values(serverToolCalls).reduce((a, n) => a + n, 0);
     // An invalid framework cost is ignored, so registered prices can apply instead.
     let costUsd = creditsOf(call.costUsd);
-    const costExplicit = costUsd !== undefined;
+    let costExplicit = costUsd !== undefined;
     let costSource: CostSource | undefined = costExplicit ? 'reported' : undefined;
     let serverToolCostUsd: number | undefined;
-    // Failed calls keep reported amounts, but never estimates from usage.
-    if (!call.errorType && costUsd === undefined && call.usageKnown !== false) {
+    // Opted-in registered prices replace reported costs when usage is known, except on cancellation.
+    const overrideReported =
+      state.config.preferRegisteredPrices &&
+      costExplicit &&
+      call.usageKnown !== false &&
+      inputTokens + outputTokens > 0 &&
+      call.errorType !== 'cancelled';
+    if (
+      (!call.errorType && costUsd === undefined && call.usageKnown !== false) ||
+      overrideReported
+    ) {
       const priced = priceCall(
         call.provider,
         call.model,
@@ -1834,10 +1844,14 @@ export class Interaction {
         cacheWriteTokens,
         cacheWrite1hTokens,
         { serviceTier, serverToolCalls },
+        overrideReported,
       );
-      costUsd = priced?.costUsd;
-      costSource = priced?.source;
-      serverToolCostUsd = priced?.serverToolCostUsd;
+      if (priced) {
+        costUsd = priced.costUsd;
+        costExplicit = false;
+        costSource = priced.source;
+        serverToolCostUsd = priced.serverToolCostUsd;
+      }
     }
     const callCount = Math.max(count(call.callCount), 1);
     // Masked here, so an event never holds unmasked content; sent and dropped with the call event.
@@ -1903,6 +1917,7 @@ export class Interaction {
       serverToolCostUsd,
       costUsd,
       costExplicit: costUsd === undefined ? undefined : costExplicit,
+      costReplaced: overrideReported && !costExplicit ? true : undefined,
       costSource: costUsd === undefined ? undefined : costSource,
       credits,
       creditsExplicit: credits !== undefined,
@@ -3137,7 +3152,9 @@ export class Interaction {
         endedAt: restored.endedAt ?? Date.now(),
       } as unknown as RecordedCall;
       if (c.errorType) {
-        if (!c.costExplicit) c.costUsd = undefined;
+        if (c.errorType !== 'cancelled' && c.costSource === 'registered' && c.costUsd !== undefined)
+          c.costReplaced = true;
+        if (!c.costExplicit && !c.costReplaced) c.costUsd = undefined;
         if (!c.creditsExplicit) c.credits = undefined;
       }
       if (p.unpriced === true) {
@@ -4137,7 +4154,7 @@ export class Interaction {
 /**
  * Sum of the known call costs, or `undefined` when no call was priced or a successful call
  * was not (a partial total would understate spend). Failed and cancelled calls add only a
- * cost their framework reported.
+ * reported cost, or, for failed calls, the registered price that replaced it (`preferRegisteredPrices`).
  */
 function pricedTotal(calls: readonly RecordedCall[]): number | undefined {
   const priced = calls.filter((c) => c.costUsd !== undefined);
@@ -4197,6 +4214,9 @@ function mergeTwin(kept: RecordedCall, later: RecordedCall): void {
     : kept.costExplicit
       ? kept.costUsd
       : undefined;
+  const replacedTwin = later.costReplaced ? later : kept.costReplaced ? kept : undefined;
+  const replacedCost = replacedTwin?.costUsd;
+  const replacedServerToolCost = replacedTwin?.serverToolCostUsd;
   const keptCredits = kept.creditsExplicit ? kept.credits : undefined;
   const laterCredits = later.creditsExplicit ? later.credits : undefined;
   const takesUsage =
@@ -4221,6 +4241,7 @@ function mergeTwin(kept: RecordedCall, later: RecordedCall): void {
     kept.serverToolCostUsd = later.serverToolCostUsd;
     kept.costUsd = later.costUsd;
     kept.costExplicit = later.costExplicit;
+    kept.costReplaced = later.costReplaced;
     kept.costSource = later.costSource;
     kept.usageKnown = true;
   }
@@ -4237,15 +4258,22 @@ function mergeTwin(kept: RecordedCall, later: RecordedCall): void {
     kept.finishReason = nonEmpty(later.finishReason) ?? kept.finishReason;
   else if (FINISH_ERRORS.get(String(later.finishReason)) === 'length')
     kept.finishReason = later.finishReason;
-  const adoptsReportedCost = !kept.costExplicit && reportedCost !== undefined;
+  const keepRegistered = state.config.preferRegisteredPrices && kept.costSource === 'registered';
   if (kept.errorType) {
-    kept.costUsd = reportedCost;
-    kept.costExplicit = reportedCost !== undefined;
-    kept.costSource = reportedCost !== undefined ? 'reported' : undefined;
-    kept.serverToolCostUsd = undefined;
-  } else if (adoptsReportedCost) {
+    const keepReplaced = kept.errorType !== 'cancelled' && replacedCost !== undefined;
+    kept.costUsd = keepReplaced ? replacedCost : reportedCost;
+    kept.costExplicit = !keepReplaced && reportedCost !== undefined;
+    kept.costReplaced = keepReplaced ? true : undefined;
+    kept.costSource = keepReplaced
+      ? 'registered'
+      : reportedCost !== undefined
+        ? 'reported'
+        : undefined;
+    kept.serverToolCostUsd = keepReplaced ? replacedServerToolCost : undefined;
+  } else if (!keepRegistered && !kept.costExplicit && reportedCost !== undefined) {
     kept.costUsd = reportedCost;
     kept.costExplicit = true;
+    kept.costReplaced = undefined;
     kept.costSource = 'reported';
     kept.serverToolCostUsd = undefined;
   }

@@ -77,6 +77,7 @@ interface State {
     toolBreakdown: boolean;
     identityFromCookies: boolean;
     defaultPrices: boolean;
+    preferRegisteredPrices: boolean;
     /** `true`: built-in masking; a function: built-ins then the hook; `false`: off. */
     redact: boolean | RedactFn;
     /** Declared tool events, by tool name. */
@@ -214,6 +215,7 @@ const fresh = (): State => ({
     toolBreakdown: false,
     identityFromCookies: true,
     defaultPrices: true,
+    preferRegisteredPrices: false,
     redact: true,
     toolRules: new Map(),
     classifier: null,
