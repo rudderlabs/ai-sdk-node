@@ -342,6 +342,85 @@ describe('cost_source', () => {
     },
   );
 
+  describe.each(['span first', 'wrapper first'])('reconciles twin costs (%s)', (order) => {
+    it.each([
+      ['cancelled', 'm', { errorType: 'cancelled' }],
+      ['zero tokens', 'm', { inputTokens: 0, outputTokens: 0 }],
+      ['different models', 'm-2025-01-01', {}],
+    ] as const)('prices the merged call with %s', (_, spanModel, wrapperFields) => {
+      const analytics = setup({ emitLlmCalls: true, preferRegisteredPrices: true });
+      setDefaultPrices([entry('m')]);
+      registerPrice(spanModel, { inputPerMtok: 5, outputPerMtok: 20 });
+      const interaction = startInteraction({ userId: 'u' });
+      const span = call({
+        integration: 'tracing',
+        responseId: 'twin',
+        model: spanModel,
+        costUsd: 0.5,
+      });
+      const wrapper = call({ integration: 'openai', responseId: 'twin', ...wrapperFields });
+      for (const report of order === 'span first' ? [span, wrapper] : [wrapper, span])
+        interaction.recordCall(report);
+      interaction.end();
+
+      const model = order === 'span first' ? spanModel : 'm';
+      const useRegistered = model === 'm-2025-01-01';
+      const cost = useRegistered ? 0.007 : 0.5;
+      const source = useRegistered ? 'registered' : 'reported';
+      expect(analytics.named('ai_llm_response_received')[0]?.properties.model).toBe(model);
+      // The first report's call event is sent before its twin arrives; totals carry the merge.
+      const { total, entries } = sourcesOf(analytics);
+      expect({ total, entries }).toEqual({
+        total: [cost, source],
+        entries: [[model, cost, source]],
+      });
+    });
+
+    it('prices failed twins using the retained tokens and tool counts', () => {
+      const analytics = setup({ emitLlmCalls: true, preferRegisteredPrices: true });
+      registerPrice('m', {
+        inputPerMtok: 5,
+        outputPerMtok: 20,
+        serverToolPerCall: { web_search: 0.01 },
+      });
+      const interaction = startInteraction({ userId: 'u' });
+      const span = call({
+        integration: 'tracing',
+        responseId: 'twin',
+        errorType: 'api_error',
+        costUsd: 0.5,
+        serverToolCalls: { web_search: 1 },
+      });
+      const wrapper = call({
+        integration: 'openai',
+        responseId: 'twin',
+        errorType: 'api_error',
+        costUsd: 0.6,
+        inputTokens: 2000,
+        serverToolCalls: { web_search: 2 },
+      });
+      const [retained, twin] = order === 'span first' ? [span, wrapper] : [wrapper, span];
+      interaction.recordCall(retained);
+      interaction.recordCall(twin);
+      interaction.end();
+
+      const [cost, fee] = order === 'span first' ? [0.017, 0.01] : [0.032, 0.02];
+      const usage = {
+        input_tokens: retained.inputTokens,
+        output_tokens: 100,
+        server_tool_call_count: fee === 0.01 ? 1 : 2,
+        server_tool_cost_usd: fee,
+      };
+      expect(analytics.named('ai_llm_response_received')[0]?.properties).toMatchObject(usage);
+      expect(analytics.response().usage_breakdown).toMatchObject([usage]);
+      expect(sourcesOf(analytics)).toEqual({
+        total: [cost, 'registered'],
+        entries: [['m', cost, 'registered']],
+        calls: [[cost, 'registered']],
+      });
+    });
+  });
+
   it('drops the registered cost when a merged call failed and neither twin reported a cost', () => {
     const analytics = setup({ preferRegisteredPrices: true });
     registerPrice('m', { inputPerMtok: 5, outputPerMtok: 20 });
