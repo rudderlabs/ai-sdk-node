@@ -1289,6 +1289,7 @@ export class Interaction {
   #lastOk: { call: RecordedCall; seq: number } | undefined;
   readonly #seen = new Map<string, RecordedCall | undefined>();
   readonly #pricingReports = new Map<RecordedCall, () => void>();
+  readonly #pricingOverflow = new Map<RecordedCall, number>();
   readonly #tools: RecordedTool[] = [];
   /** Tool calls past `maxCallsPerInteraction`, folded per breakdown identity. */
   readonly #toolOverflow = new Map<string, RecordedTool>();
@@ -2039,38 +2040,42 @@ export class Interaction {
     // Reserve admission before calling the transport: track() can reenter recordCall().
     if (responseKey) this.#admitSeen(responseKey, recorded);
     const max = state.config.limits.maxCallsPerInteraction;
-    if (this.#calls.length < max) this.#calls.push(recorded);
-    else {
-      // Calls past the cap only keep totals: no content.
-      recorded.content = undefined;
-      recorded.answerText = undefined;
-      recorded.spanId = undefined;
-      this.#fold(recorded, max);
+    if (this.#calls.length < max) {
+      this.#calls.push(recorded);
+      if (state.config.emitLlmCalls) recorded.callEventPending = true;
+    } else if (recorded.pricingActive) {
+      this.#pricingOverflow.set(recorded, max);
+    } else {
+      this.#foldOverflowCall(recorded, max);
     }
     this.#holdFirstToken(recorded, answerFirstTokenAt);
-    if (state.config.emitLlmCalls) {
-      recorded.callEventPending = true;
-      // Folded reports wait behind the same barrier, with bounded grouped event totals.
-      if (this.#calls.at(-1) !== recorded) {
-        const key = breakdownKey(recorded);
-        const pending = this.#pendingOverflowCalls.get(key);
-        if (pending) foldCall(pending, recorded);
-        else
-          this.#pendingOverflowCalls.set(key, {
-            ...recorded,
-            spanSource: undefined,
-            answerText: undefined,
-            // Seeded as in #fold: a later priced report must not hide this one's unknown cost.
-            overflow: {
-              ok: !recorded.errorType,
-              unpricedOk: !recorded.errorType && recorded.costUsd === undefined,
-              unpricedServerTools:
-                recorded.serverToolCallCount > 0 && recorded.serverToolCostUsd === undefined,
-              uncreditedOk: !recorded.errorType && recorded.credits === undefined,
-            },
-          });
-      }
-    }
+  }
+
+  #foldOverflowCall(call: RecordedCall, max: number): void {
+    this.#pricingOverflow.delete(call);
+    // Calls past the cap only keep totals: no content.
+    call.content = undefined;
+    call.answerText = undefined;
+    call.spanId = undefined;
+    this.#fold(call, max);
+    if (!state.config.emitLlmCalls) return;
+    // Folded reports wait behind the same barrier, with bounded grouped event totals.
+    const key = breakdownKey(call);
+    const pending = this.#pendingOverflowCalls.get(key);
+    if (pending) foldCall(pending, call);
+    else
+      this.#pendingOverflowCalls.set(key, {
+        ...call,
+        callEventPending: true,
+        spanSource: undefined,
+        // Seeded as in #fold: a later priced report must not hide this one's unknown cost.
+        overflow: {
+          ok: !call.errorType,
+          unpricedOk: !call.errorType && call.costUsd === undefined,
+          unpricedServerTools: call.serverToolCallCount > 0 && call.serverToolCostUsd === undefined,
+          uncreditedOk: !call.errorType && call.credits === undefined,
+        },
+      });
   }
 
   /**
@@ -2147,6 +2152,8 @@ export class Interaction {
       }
     } finally {
       call.pricingActive = false;
+      const max = this.#pricingOverflow.get(call);
+      if (max !== undefined) this.#foldOverflowCall(call, max);
     }
   }
 
@@ -2348,6 +2355,7 @@ export class Interaction {
   }
 
   #emitPendingCalls(): void {
+    for (const [call, max] of this.#pricingOverflow) this.#foldOverflowCall(call, max);
     // Calls recorded during delivery wait for the next span filter.
     for (const call of [...this.#calls]) this.#emitPendingCall(call);
     this.#emitOverflowCalls();
@@ -2371,7 +2379,7 @@ export class Interaction {
         return;
       this.#emitPendingCall(call);
     }
-    this.#emitOverflowCalls();
+    if (!this.#pricingOverflow.size) this.#emitOverflowCalls();
   }
 
   /** A call past `maxCallsPerInteraction`: only its totals are kept, in its breakdown group. */
@@ -4202,6 +4210,7 @@ function mergeTwin(kept: RecordedCall, later: RecordedCall): void {
   kept.callCount = Math.max(kept.callCount, later.callCount);
   if (takesUsage) {
     kept.rawModel = later.rawModel ?? later.model;
+    kept.serviceTier = later.serviceTier;
     kept.inputTokens = later.inputTokens;
     kept.outputTokens = later.outputTokens;
     kept.reasoningTokens = later.reasoningTokens;
@@ -4247,7 +4256,6 @@ function mergeTwin(kept: RecordedCall, later: RecordedCall): void {
   kept.requestedModel ??= later.requestedModel;
   kept.agentName ??= later.agentName;
   kept.responseId ??= later.responseId;
-  kept.serviceTier ??= later.serviceTier;
   kept.callPurpose ??= later.callPurpose;
   kept.fallbackUsed ??= later.fallbackUsed;
   kept.byok ??= later.byok;

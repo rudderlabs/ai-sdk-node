@@ -124,3 +124,74 @@ it('keeps explicit wrapper zero when its later span reports cost and seven credi
     usage_breakdown: [{ credits: 0, cost_usd: 0.5 }],
   });
 });
+
+it.each(['span first', 'wrapper first'])('prices conflicting manual tiers: %s', (order) => {
+  const credits = vi.fn(({ inputTokens, serviceTier }: CreditCall) =>
+    serviceTier === 'fast' ? inputTokens * 2 : inputTokens,
+  );
+  const analytics = setup({ credits });
+  const interaction = startInteraction({ userId: 'u' });
+  const base = { provider: 'openai', responseId: 'tier-twin' };
+  const span: LlmCall = {
+    ...base,
+    integration: 'tracing',
+    model: 'span-model',
+    serviceTier: 'priority',
+    inputTokens: 10,
+  };
+  const wrapper: LlmCall = {
+    ...base,
+    integration: 'openai',
+    model: 'wrapper-model',
+    serviceTier: 'default',
+    inputTokens: 100,
+  };
+  for (const call of order === 'span first' ? [span, wrapper] : [wrapper, span])
+    interaction.recordCall(call);
+  interaction.end();
+
+  expect(credits).toHaveBeenLastCalledWith(
+    expect.objectContaining({ model: 'wrapper-model', serviceTier: 'standard', inputTokens: 100 }),
+  );
+  expect(analytics.response().total_credits).toBe(100);
+});
+
+it.each([7, undefined])(
+  'folds the merged call when a span credits hook records its wrapper at the limit (explicit %s)',
+  (explicitCredits) => {
+    const base = { provider: 'openai', model: 'overflow-model', responseId: 'overflow-twin' };
+    const analytics = setup({
+      limits: { maxCallsPerInteraction: 1 },
+      emitLlmCalls: true,
+      credits: ({ inputTokens }) => {
+        if (inputTokens === 10)
+          interaction.recordCall({
+            ...base,
+            integration: 'openai',
+            inputTokens: 100,
+            costUsd: 0.5,
+            credits: explicitCredits,
+          });
+        return inputTokens;
+      },
+    });
+    const interaction = startInteraction({ userId: 'u' });
+    interaction.recordCall({ provider: 'openai', model: 'filler', costUsd: 0, credits: 0 });
+    interaction.recordCall({ ...base, integration: 'tracing', inputTokens: 10 });
+    interaction.end();
+
+    const credits = explicitCredits ?? 100;
+    expect(analytics.response()).toMatchObject({
+      llm_call_count: 2,
+      total_input_tokens: 100,
+      total_cost_usd: 0.5,
+      total_credits: credits,
+    });
+    expect(
+      analytics.named('ai_llm_response_received').map(({ properties }) => properties),
+    ).toMatchObject([
+      { model: 'filler' },
+      { model: base.model, input_tokens: 100, cost_usd: 0.5, credits },
+    ]);
+  },
+);
