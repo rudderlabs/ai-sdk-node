@@ -62,6 +62,14 @@ describe('the shipped table', () => {
     },
   );
 
+  it('does not price Nova Sonic speech models', () => {
+    setDefaultPrices();
+    for (const model of ['amazon.nova-sonic-v1:0', 'amazon.nova-2-sonic-v1:0']) {
+      expect(estimateCost('aws.bedrock', model, 1e3, 1e3), model).toBeUndefined();
+    }
+    expect(estimateCost('aws.bedrock', 'amazon.nova-pro-v1:0', 1e3, 1e3)).toBeGreaterThan(0);
+  });
+
   it('has a source and entries that all pass registerPrice validation', () => {
     expect(shipped.version).toBe(1);
     expect(shipped.source.name).toBeTruthy();

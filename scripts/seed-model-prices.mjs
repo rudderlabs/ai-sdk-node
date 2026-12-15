@@ -28,7 +28,7 @@ const PROVIDERS = {
 };
 // Mainly non-text models, by id.
 const NON_TEXT =
-  /audio|realtime|tts|transcribe|whisper|image|dall-e|embed|moderation|(?:^|[^a-z0-9])live(?:$|[^a-z0-9])/;
+  /audio|realtime|tts|transcribe|whisper|image|dall-e|embed|moderation|sonic|(?:^|[^a-z0-9])live(?:$|[^a-z0-9])/;
 // SDK service tier -> genai-prices `price_variants` contexts, first usable one wins. The SDK
 // normalises `priority` to `fast` (Anthropic's `speed: fast` too) and `processing: batch` to `batch`.
 const TIER_CONTEXTS = [
