@@ -364,15 +364,12 @@ describe('cost_source', () => {
       interaction.end();
 
       const model = order === 'span first' ? spanModel : 'm';
-      const useRegistered = model === 'm-2025-01-01';
-      const cost = useRegistered ? 0.007 : 0.5;
-      const source = useRegistered ? 'registered' : 'reported';
       expect(analytics.named('ai_llm_response_received')[0]?.properties.model).toBe(model);
       // The first report's call event is sent before its twin arrives; totals carry the merge.
       const { total, entries } = sourcesOf(analytics);
       expect({ total, entries }).toEqual({
-        total: [cost, source],
-        entries: [[model, cost, source]],
+        total: [0.5, 'reported'],
+        entries: [[model, 0.5, 'reported']],
       });
     });
 
@@ -418,6 +415,59 @@ describe('cost_source', () => {
         entries: [['m', cost, 'registered']],
         calls: [[cost, 'registered']],
       });
+    });
+
+    it('uses the other twin’s model when the retained usage has none', () => {
+      const analytics = setup({ preferRegisteredPrices: true });
+      registerPrice('m', { inputPerMtok: 5, outputPerMtok: 20 });
+      const interaction = startInteraction({ userId: 'u' });
+      const span = call({ integration: 'tracing', responseId: 'twin', inputTokens: 10 });
+      const wrapper = call({
+        integration: 'openai',
+        responseId: 'twin',
+        model: null,
+        costUsd: 0.5,
+      });
+      for (const report of order === 'span first' ? [span, wrapper] : [wrapper, span])
+        interaction.recordCall(report);
+      interaction.end();
+
+      const { total, entries } = sourcesOf(analytics);
+      expect(total).toEqual([0.007, 'registered']);
+      expect(entries).toEqual([['m', 0.007, 'registered']]);
+    });
+
+    it('does not apply the discarded failed twin’s service tier', () => {
+      const analytics = setup({ preferRegisteredPrices: true });
+      registerPrice('m', {
+        inputPerMtok: 1000,
+        outputPerMtok: 5000,
+        tierMultipliers: { fast: 2 },
+        serverToolPerCall: { web_search: 0.25 },
+      });
+      const interaction = startInteraction({ userId: 'u' });
+      const retained = call({
+        integration: 'openai',
+        responseId: 'twin',
+        errorType: 'api_error',
+        costUsd: 0.5,
+        serverToolCalls: { web_search: 1 },
+      });
+      const discarded = call({
+        integration: 'tracing',
+        responseId: 'twin',
+        errorType: 'api_error',
+        costUsd: 0.6,
+        serviceTier: 'fast',
+        usageKnown: false,
+      });
+      for (const report of order === 'span first' ? [discarded, retained] : [retained, discarded])
+        interaction.recordCall(report);
+      interaction.end();
+
+      const { total, entries } = sourcesOf(analytics);
+      expect(total).toEqual([1.75, 'registered']);
+      expect(entries).toEqual([['m', 1.75, 'registered']]);
     });
   });
 

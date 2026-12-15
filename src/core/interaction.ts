@@ -4228,12 +4228,13 @@ function applyReportedCost(call: CallPricing, model: RecordedCall['model']): voi
  */
 function mergeTwin(kept: RecordedCall, later: RecordedCall): void {
   const reportedCost = later.reportedCost ?? kept.reportedCost;
-  const emittedModelReport = kept.model == null ? later : kept;
-  const pricingModel = emittedModelReport.rawModel ?? emittedModelReport.model;
   const keptCredits = kept.creditsExplicit ? kept.credits : undefined;
   const laterCredits = later.creditsExplicit ? later.credits : undefined;
   const takesUsage =
     later.usageKnown && ((!later.fromSpan && !later.errorType) || !kept.usageKnown);
+  const usageReport = takesUsage ? later : kept;
+  const otherReport = takesUsage ? kept : later;
+  const fallbackModel = otherReport.rawModel ?? otherReport.model;
   kept.matched = true;
   kept.spanId ??= later.spanId;
   kept.spanSource ??= later.spanSource;
@@ -4271,13 +4272,12 @@ function mergeTwin(kept: RecordedCall, later: RecordedCall): void {
     kept.finishReason = nonEmpty(later.finishReason) ?? kept.finishReason;
   else if (FINISH_ERRORS.get(String(later.finishReason)) === 'length')
     kept.finishReason = later.finishReason;
-  kept.reportedCost =
-    (kept.errorType ? undefined : (takesUsage ? later : kept).reportedCost) ?? reportedCost;
+  kept.reportedCost = (kept.errorType ? undefined : usageReport.reportedCost) ?? reportedCost;
   if (
     kept.errorType ||
     (kept.reportedCost && (state.config.preferRegisteredPrices || !kept.costExplicit))
   )
-    applyReportedCost(kept, pricingModel);
+    applyReportedCost(kept, kept.rawModel ?? usageReport.model ?? fallbackModel);
   kept.credits =
     kept.errorType || takesUsage ? (laterCredits ?? keptCredits) : (keptCredits ?? laterCredits);
   kept.creditsExplicit = kept.credits !== undefined;
