@@ -26,7 +26,7 @@ const baseUrl = process.env.MISTRAL_BASE_URL ?? 'https://api.mistral.ai';
 const model = process.env.MISTRAL_MODEL ?? 'mistral-small-latest';
 const provider = 'mistral'; // the name the SDKs use (spec/fixtures/providers-v0.1.json)
 
-// No prices ship with the library: register your own (USD per million tokens).
+// Default list prices ship with the library; register your own (USD per million tokens) to override them.
 registerPrice(model, { provider, inputPerMtok: 0.1, outputPerMtok: 0.3 });
 
 interface ChatResponse {

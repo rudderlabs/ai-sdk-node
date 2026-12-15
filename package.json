@@ -207,7 +207,8 @@
     "dist",
     "spec/ai-events-v0.4.schema.json",
     "spec/ai-client-events-v0.2.schema.json",
-    "spec/ai-otel-span-v0.1.schema.json"
+    "spec/ai-otel-span-v0.1.schema.json",
+    "THIRD-PARTY-NOTICES"
   ],
   "workspaces": [
     "testkit",

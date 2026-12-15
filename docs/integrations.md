@@ -378,8 +378,8 @@ nothing also counts there. Finish reasons use Mastra's AI SDK values (`stop`, `t
 rather than the provider's raw reason. Inference spans supply provider timing and streaming state;
 streaming flags control lifetime and TTFT, since v0.4 has no emitted streaming boolean.
 generation spans provide defaults when inference spans are absent. Neither
-inference nor generation usage is counted again. Register your rates with
-`registerPrice` / `registerPrices` to compute cost through the shared pricing core.
+inference nor generation usage is counted again. Cost comes from the shared pricing core:
+your `registerPrice` / `registerPrices` rates, else the default prices.
 
 Nested agents, including built-in agent tools and workflow agents, add calls to the root answer under their own `agent_name` in `usage_breakdown`. They emit no second answer or repeated usage. With `toolBreakdown` enabled, tools record measured duration, success/failure and agent attribution. Nested tools include `parent_tool`; MCP tools include `mcp_server`. Independent runs started after an interaction ends link to it with `parent_interaction_id`.
 
@@ -463,7 +463,7 @@ input is prompt plus tool-use prompt tokens (including cached input); output is
 candidate plus thought tokens, with thoughts also reported as reasoning tokens.
 Gemini's backend determines `gcp.gemini` or `gcp.vertex_ai`. `STOP` maps to `stop`
 (or `tool_calls` for function calls), `MAX_TOKENS` to `length`, and blocked reasons
-to `content_filter`. Register your rates with `registerPrice` to compute cost.
+to `content_filter`. Cost comes from your `registerPrice` rates, else the default prices.
 Failed model calls are unpriced and use the core error classifier. Run and agent
 errors fail the one answer without emitting raw error messages.
 
@@ -550,7 +550,7 @@ For an unknown session without a baseline or resume flag, historical usage is de
 
 Claude Agent SDK call counts come from streamed assistant messages; a resumed run without `usageBaseline` can undercount subagent output tokens. Save a baseline for complete deltas when subagent observations are incomplete.
 
-Without a baseline the turn reports the main loop's tokens from the result's per-turn usage and subagents' from their messages, priced with your registered prices, and no SDK cost; models that appear only in the SDK's totals (its internal calls) are left out. The message's own `subagent_type` is a fallback. See [Attribution](#attribution) for subagent usage and cost.
+Without a baseline the turn reports the main loop's tokens from the result's per-turn usage and subagents' from their messages, priced with your registered prices, else the default prices, and no SDK cost; models that appear only in the SDK's totals (its internal calls) are left out. The message's own `subagent_type` is a fallback. See [Attribution](#attribution) for subagent usage and cost.
 
 ### Attribution
 
@@ -636,7 +636,7 @@ await aiInteraction({ userId, conversationId }, async (interaction) => {
 | `reasoningTokens`                       | Provider-reported reasoning/thinking tokens; a subset of `outputTokens`, omitted if unavailable                                          |
 | `cachedInputTokens`, `cacheWriteTokens` | Subsets of `inputTokens`, priced at their own rates                                                                                      |
 | `cacheWrite1hTokens`                    | Anthropic 1-hour cache writes, a subset of `cacheWriteTokens`                                                                            |
-| `costUsd`                               | Cost the framework reported; wins over registered prices                                                                                 |
+| `costUsd`                               | Cost the framework reported; wins over registered and default prices                                                                     |
 | `serviceTier`, `serverToolCalls`        | Provider service tier (normalised to `batch`, `flex`, `standard`, `fast` or `other`); hosted tools billed per call (`{ web_search: 2 }`) |
 | `usageKnown`                            | Default `true`; `false` when tokens are unknown or partial: the call stays unpriced                                                      |
 | `errorType`, `errorCount`               | Set for a failed call (unpriced unless `costUsd` is given); failed calls in an aggregate (default `callCount`)                           |

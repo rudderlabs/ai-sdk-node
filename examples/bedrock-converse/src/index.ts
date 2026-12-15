@@ -26,7 +26,7 @@ const analytics = new Analytics(requireEnv('RUDDERSTACK_WRITE_KEY'), {
 });
 configure({ analytics, toolBreakdown: true });
 
-// No prices ship with @rudderstack/ai. Register yours (USD per 1M tokens); Bedrock model IDs
+// Default list prices ship with @rudderstack/ai; register yours (USD per 1M tokens) to override them. Bedrock model IDs
 // such as `us.anthropic.claude-sonnet-4-5-20250929-v1:0` are priced from the base model name.
 registerPrice('claude-sonnet-4-5', {
   inputPerMtok: 3,

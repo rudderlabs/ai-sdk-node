@@ -8,11 +8,11 @@ Events sent: `ai_user_prompt_created`, `ai_response_received`.
 
 [Setup](../README.md#setup). Set `OPENAI_API_KEY`.
 
-Set `OPENAI_MODEL` to use another model (default `gpt-4.1-mini`). A model with no registered price prints `unpriced` and its event has no `total_cost_usd`.
+Set `OPENAI_MODEL` to use another model (default `gpt-4.1-mini`). A model with neither a registered nor a default price prints `unpriced` and its event has no `total_cost_usd`.
 
 ## What the example shows besides tracking
 
-- **No prices ship with the package:** list prices change and contracts differ, so cost is reported only for models you price (USD per million tokens). A registered name also prices its dated versions (`gpt-4.1-mini` prices `gpt-4.1-mini-2025-04-14`), never a longer model name.
+- **Default list prices ship with the package; yours win:** `registerPrices` overrides them (USD per million tokens), for example with a negotiated rate, and `cost_source` is `registered` instead of `default`. A registered name also prices its dated versions (`gpt-4.1-mini` prices `gpt-4.1-mini-2025-04-14`), never a longer model name.
 - **Content capture is off**.
 - **Errors:** a failing provider call still produces `ai_response_received` with `response_status: error`; the script prints one line, flushes the RudderStack client and exits with code 1.
 
@@ -31,4 +31,4 @@ In the source's **Live Events** view in RudderStack (or the test above), expect 
 - `total_cost_usd`: equal to the `Cost on <model>` line the script prints.
 - `usage_breakdown[0]`: `provider: openai`, the served `model`, token counts and the same `cost_usd`.
 
-With an unpriced `OPENAI_MODEL`, `total_cost_usd` and `cost_usd` are absent.
+With an `OPENAI_MODEL` that has no registered or default price, `total_cost_usd` and `cost_usd` are absent.

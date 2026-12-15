@@ -38,8 +38,8 @@ requireEnv('GOOGLE_API_KEY', 'GEMINI_API_KEY');
 const claudeModel = process.env.ANTHROPIC_MODEL ?? 'claude-haiku-4-5';
 const geminiModel = process.env.GEMINI_MODEL ?? 'gemini-3.5-flash-lite';
 
-// No prices ship with @rudderstack/ai. Register yours (USD per 1M tokens) to get cost_usd per
-// usage row and total_cost_usd. LangChain reports Gemini API calls as provider `gcp.gemini`.
+// Default list prices ship with @rudderstack/ai. Register yours (USD per 1M tokens) to override
+// them in cost_usd per usage row and total_cost_usd. LangChain reports Gemini API calls as provider `gcp.gemini`.
 registerPrice(claudeModel, {
   inputPerMtok: 1,
   outputPerMtok: 5,

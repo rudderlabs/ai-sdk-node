@@ -23,8 +23,8 @@ const analytics = new Analytics(requireEnv('RUDDERSTACK_WRITE_KEY'), {
 // toolBreakdown adds per-tool counts (tool_breakdown) to ai_response_received.
 configure({ analytics, captureContent: true, toolBreakdown: true });
 
-// No prices ship with @rudderstack/ai. Register yours (USD per 1M tokens; Gemini bills thinking
-// tokens as output). Vertex AI (`gcp.vertex_ai`) calls need their own price.
+// Default list prices ship with @rudderstack/ai; register yours (USD per 1M tokens; Gemini bills
+// thinking tokens as output) to override them. Vertex AI (`gcp.vertex_ai`) calls need their own price.
 registerPrice('gemini-3.5-flash-lite', {
   inputPerMtok: 0.3,
   outputPerMtok: 2.5,

@@ -21,8 +21,8 @@ const analytics = new Analytics(requireEnv('RUDDERSTACK_WRITE_KEY'), {
 // Content capture is opt-in (off by default in the library): review prompts and answers for PII before enabling it in production.
 configure({ analytics, captureContent: true });
 
-// No prices ship with @rudderstack/ai. Register yours (USD per 1M tokens) to get
-// cost_usd and total_cost_usd; without them events carry tokens only.
+// Default list prices ship with @rudderstack/ai. Register yours (USD per 1M tokens) to override
+// them, for example with a negotiated rate; cost_source tells the two apart.
 registerPrice('claude-haiku-4-5', {
   inputPerMtok: 1,
   outputPerMtok: 5,

@@ -34,6 +34,7 @@ const required = [
   'package.json',
   'README.md',
   'LICENSE.md',
+  'THIRD-PARTY-NOTICES',
   'spec/ai-events-v0.4.schema.json',
   'spec/ai-otel-span-v0.1.schema.json',
   'spec/ai-client-events-v0.2.schema.json',
@@ -48,7 +49,7 @@ const required = [
 const allowed = [
   /^dist\/[\w.-]+\.(mjs|cjs|d\.mts|d\.cts|map)$/,
   /^spec\/[\w.-]+\.json$/,
-  /^(package\.json|README\.md|LICENSE\.md|CHANGELOG\.md)$/,
+  /^(package\.json|README\.md|LICENSE\.md|CHANGELOG\.md|THIRD-PARTY-NOTICES)$/,
 ];
 
 const missing = required.filter((p) => !paths.includes(p));

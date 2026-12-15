@@ -193,15 +193,22 @@ Snapshot outcome hints prefer canonical keys even when their value is null; lega
 
 ## Cost
 
-No prices ship with the package: list prices change and many customers negotiate their own.
+Default list prices ship with the package, from [genai-prices](https://github.com/pydantic/genai-prices) (MIT; attribution in `THIRD-PARTY-NOTICES`). They refresh about monthly and ship in regular releases, so a model released since your version has none. They are list prices, so `cost_source: "default"` marks an estimate; register your own price to override a default, for example for a negotiated rate.
 
 1. **Provider or gateway-reported cost** wins: OpenRouter `usage.cost`, Vercel AI Gateway `providerMetadata.gateway.cost`, LiteLLM proxy `x-litellm-response-cost`, and framework totals such as the Claude Agent SDK's.
 2. Otherwise **your prices**: `registerPrice(model, { inputPerMtok, outputPerMtok, cachedInputPerMtok?, cacheWritePerMtok?, cacheWrite1hPerMtok?, provider?, tierMultipliers?, longContext?, serverToolPerCall? })`, `registerPrices({...})` or `configure({ prices })`, which all add to the same table (`clearPrices()` resets it). A registered name prices that exact model, the same model with a version suffix, or a vendor-prefixed served name (`gpt-4o` prices `gpt-4o-2024-08-06` and `openai/gpt-4o`). It never prices another model of the family: `gpt-4o` does not price `openai/gpt-4o-mini`, so register each model you use. The longest matching name wins; a price with `provider` only matches that provider and beats a generic price for the same model, whatever the registration order. Cache reads and writes fall back to the input price; Anthropic 1-hour cache writes use `cacheWrite1hPerMtok`, falling back to `cacheWritePerMtok`. Costs are rounded half-up to 8 decimals.
    - `tierMultipliers`: token-cost multiplier per [service tier](events.md#cost-detail), e.g. `{ batch: 0.5, flex: 0.5, fast: 2 }`; a tier without one costs 1×.
    - `longContext`: `{ thresholdTokens, inputPerMtok, outputPerMtok, cachedInputPerMtok?, cacheWritePerMtok?, cacheWrite1hPerMtok? }`. A call with more input tokens than `thresholdTokens` prices every token at these rates (cache rates fall back to its `inputPerMtok`); the tier multiplier still applies.
    - `serverToolPerCall`: USD per provider-hosted tool call by kind, e.g. `{ web_search: 0.01 }`, sent as `server_tool_cost_usd` and added to `cost_usd`. When a call used a kind without a fee, no fee is added.
-   - `estimateCost(provider, model, input, output, cached?, cacheWrite?, cacheWrite1h?, { serviceTier?, serverToolCalls? })` prices one call the same way.
-3. Otherwise **tokens only**: no `cost_usd`.
+   - `estimateCost(provider, model, input, output, cached?, cacheWrite?, cacheWrite1h?, { serviceTier?, serverToolCalls? })` prices one call the same way, from your prices, else the default prices.
+3. Otherwise **the default prices**, matched by the same rules but only for their own provider (and its alias): a default `openai` price never prices the same model name from `groq`. Variant tags such as `:free` are not version suffixes: a tagged model needs an exact default key. A registered price beats a default one whatever the name lengths.
+4. Otherwise **tokens only**: no `cost_usd`.
+
+`cost_source` says which step priced a call: `reported`, `registered` or `default`, sent with `cost_usd` on call events and `usage_breakdown` entries, as `total_cost_source` with `total_cost_usd` and as `classifier_cost_source` with `classifier_cost_usd`. A sum takes the least certain source among its calls (`default`, then `registered`, then `reported`). `server_tool_cost_usd` is part of `cost_usd` and has no source of its own.
+
+Default prices do not apply Vertex AI regional and multi-region surcharges (they use the global endpoint rates), Azure data-zone and regional premiums, or time-of-day discounts. Audio, image and other modality tokens are priced at text rates; fine-tuned IDs (`ft:...`) and mainly audio, image and realtime models have no default price. The batch multiplier applies only when the call reports the batch tier. A tier multiplier applies to every token rate, so default estimates are off where rates are discounted differently (e.g. OpenAI batch cache reads and some long-context tiers). Register your own price for any of these, or for negotiated discounts.
+
+Usage available only as an aggregate (e.g. a Claude Agent SDK session resumed without a usage baseline) is priced as one call, so long-context rates can apply even if no individual call crossed the threshold.
 
 Unknown costs are never sent: an unpriced, failed or cancelled call keeps its tokens but has no `cost_usd` and adds nothing to totals (a failed OpenAI Responses API response keeps its reported tokens). `total_cost_usd` is the sum of the priced calls, sent only when every successful call was priced, so a partial total never understates spend. A real priced `0` is sent as `0`.
 
@@ -214,6 +221,8 @@ Credits retries preserve the newest retained call usage and metadata when a hook
 A capture callback that enriches a twin invalidates its earlier credit price, so the published credits still match the final usage and metadata.
 
 `configure({ credits: (call) => credits })` prices each successful call in your own credits, beside USD. `call` has `provider`, `model`, `inputTokens`, `outputTokens`, `reasoningTokens`, `cachedInputTokens`, `cacheWriteTokens`, `serviceTier`, `costUsd` (when priced), `callCount`, `agentName`, `callPurpose`, `fallbackUsed` and `byok`; return a number >= 0, or `undefined` when the call has no credit price. Credits are sent as `credits` on `ai_llm_response_received` and `usage_breakdown` entries, and as `total_credits` on the answer, only when every successful call has credits (return `0` for a free call). Credits passed to `recordCall({ credits })` win over the hook. The hook is never asked about failed calls or calls with unknown usage; a cancelled call has no credits. A hook that throws or returns anything else leaves the call without credits (reported as `user_callback`, see [Errors](#errors)). `null` turns it off.
+
+When `costUsd` is known, `call.costSource` tells you whether it is `reported`, `registered` or `default`. For example, return `undefined` for `default` if you don't want to convert list-price estimates to credits.
 
 The credits hook must be side-effect free and idempotent: it can run more than once for one call if usage or pricing metadata changes while it runs, through re-entrant enrichment inside the hook. After 3 attempts, continued changes omit the call's credits and report `credits_unstable` through the error hook (with `where: credits`), distinct from a throwing hook's `user_callback`.
 
@@ -246,7 +255,7 @@ Version suffixes: `-2024-08-06`, `-20251001`, `-0613`, `-v2`, `:0`, `@20241022`,
 - Amazon Bedrock (provider `aws.bedrock`, from `wrapBedrock` or `wrapAnthropic(client, { provider: 'aws.bedrock' })`): `anthropic.claude-sonnet-4-5-20250929-v1:0`, inference profiles `us.`, `us-gov.`, `eu.`, `apac.`, `jp.`, `au.`, `in.` and `global.` in front of it, and other vendors (`amazon.nova-pro-v1:0` → `nova-pro`). The profile, then the vendor prefix, is dropped; a price registered for the full ID still wins.
 - Vertex AI: `claude-sonnet-4-5@20250929` → `claude-sonnet-4-5` (an `@revision` is a version suffix).
 - Gemini: the Gemini API (`gcp.gemini`) and Vertex AI (`gcp.vertex_ai`) are priced separately, so register each provider you call. `google` and `google.vertex` are accepted aliases: a price for `google` prices `gcp.gemini` calls, one for `google.vertex` prices `gcp.vertex_ai` calls. A price with no provider prices every provider.
-- Azure OpenAI deployment names are your own, so map them explicitly. Calls keep the deployment name; only the price lookup uses the base model. An unmapped deployment is unpriced.
+- Azure OpenAI deployment names are your own, so map them explicitly. Calls keep the deployment name; only the price lookup uses the base model. An unmapped deployment is priced only when its name is itself a model name.
 
 ```ts
 const openai = wrapOpenAI(new AzureOpenAI({ deployment: 'support-prod' }), {
