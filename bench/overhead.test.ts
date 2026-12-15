@@ -107,6 +107,21 @@ it(
   TIMEOUT,
 );
 
+it(
+  'interaction/tool-no-rule',
+  () =>
+    bench({
+      id: 'interaction/tool-no-rule',
+      what: 'one argument and result report without a matching tool rule',
+      sdk: () =>
+        aiInteraction(user, (interaction) => {
+          interaction.recordToolCall(1, [{ id: 'call', name: 'lookup', args: { key: 'profile' } }]);
+          interaction.recordToolResult('call', { result: { found: true }, error: false });
+        }),
+    }),
+  TIMEOUT,
+);
+
 // Every event walks the app context for cycles before encoding it (SDK-7314).
 const appContext = Object.fromEntries(
   Array.from({ length: 50 }, (_, i) => [

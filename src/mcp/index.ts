@@ -5,12 +5,13 @@ import {
   type DeliveredMessage,
 } from './write-observer.js';
 import {
-  captureRuleProperties,
   captureValue,
   hasSerializer,
+  type ResolveCapture,
   type TopLevel,
 } from '../core/capture-value.js';
 import { stripBinary } from '../core/normalize.js';
+import { keyForKey, snapshotRuleEdits, type EditCopy } from '../core/rule-edits.js';
 /**
  * MCP server integration: `@rudderstack/ai/mcp`.
  *
@@ -691,8 +692,11 @@ function deliveredAliases(
   aliases: Array<readonly [object, unknown]>,
   seen: Set<object>,
   depth = 0,
+  editable?: Map<object, Set<unknown>>,
 ): void {
-  if (original === null || typeof original !== 'object' || seen.has(original) || depth > 64) return;
+  if (original === null || typeof original !== 'object' || depth > 64) return;
+  const first = !seen.has(original);
+  if (!first && !(editable && keyForKey(original) && isObject(delivered))) return;
   // JSON reads these differently from capture; capture walks them itself.
   if (
     types.isProxy(original) ||
@@ -703,20 +707,35 @@ function deliveredAliases(
     ArrayBuffer.isView(original)
   )
     return;
-  seen.add(original);
-  aliases.push([original, delivered]);
+  if (first) {
+    seen.add(original);
+    aliases.push([original, delivered]);
+  }
+  const maps = editable && keyForKey(original) && isObject(delivered) ? editable : undefined;
+  if (maps) {
+    let copies = maps.get(original);
+    if (copies?.has(delivered)) return;
+    if (!copies) maps.set(original, (copies = new Set()));
+    copies.add(delivered);
+  }
   if (hasSerializer(original) || delivered === null || typeof delivered !== 'object') return;
   for (const key of Object.keys(original)) {
     const descriptor = Object.getOwnPropertyDescriptor(original, key);
     if (descriptor && 'value' in descriptor)
       deliveredAliases(
         descriptor.value,
-        (delivered as Record<string, unknown>)[key],
+        Object.getOwnPropertyDescriptor(delivered, key)?.value,
         aliases,
         seen,
         depth + 1,
+        maps,
       );
   }
+}
+
+interface DeclaredBuilder {
+  collect?: (observed?: boolean) => EditCopy | undefined;
+  build: (resolve: ResolveCapture, delivered?: Json, edit?: EditCopy) => () => void;
 }
 
 function completionCopy(message: Json, rpc = false): Json | undefined {
@@ -796,9 +815,6 @@ function observeWrite(
     () => safe(() => observer.settle?.(false), 'mcp'),
   );
 }
-
-type DeclaredCapture = (value: unknown) => Record<string, unknown> | undefined;
-type DeclaredBuilder = (capture: DeclaredCapture, delivered?: Json) => () => void;
 
 /** Per-connection hook: reads every message, emits events, adds the injected schema and tool. */
 class Connection {
@@ -1953,11 +1969,18 @@ class Connection {
       }
       let declaredBuilder: DeclaredBuilder | undefined;
       if (pending.method === 'tools/call')
-        this.declaredEvent(pending, error ? undefined : result, status, true, (build) => {
-          declaredBuilder = build;
-        });
-      const finish = (capture: DeclaredCapture, delivered?: Json): void => {
-        const declared = declaredBuilder?.(capture, delivered);
+        this.declaredEvent(
+          pending,
+          error ? undefined : result,
+          status,
+          true,
+          undefined,
+          (build) => {
+            declaredBuilder = build;
+          },
+        );
+      const finish = (resolve: ResolveCapture, delivered?: Json, edit?: EditCopy): void => {
+        const declared = declaredBuilder?.build(resolve, delivered, edit);
         declaredBuilder = undefined;
         this.finish(pending, props, undefined, status, declared ?? (() => undefined));
       };
@@ -1965,6 +1988,7 @@ class Connection {
         const capture = () => {
           if (!written) {
             // Base emits failed-response accounting after a failed write, but no result is captured.
+            declaredBuilder?.collect?.();
             finish(() => undefined);
             return;
           }
@@ -1972,9 +1996,13 @@ class Connection {
           const captured: unknown = wire ? (error ? wire.error : wire.result) : (error ?? result);
           // Seed aliases from final bytes so rule-returned result references reuse wire content.
           const aliases: Array<readonly [object, unknown]> = [];
+          const editable =
+            delivered?.serialized && declaredBuilder?.collect && !error
+              ? new Map<object, Set<unknown>>()
+              : undefined;
           // Parsed bytes keep no identities: pair the result's descendants with what was sent.
           if (wire && delivered?.serialized && declaredBuilder && !error)
-            deliveredAliases(result, captured, aliases, new Set());
+            deliveredAliases(result, captured, aliases, new Set(), 0, editable);
           if (
             wire &&
             (delivered?.serialized || captured !== (error ?? result)) &&
@@ -1993,15 +2021,12 @@ class Connection {
               ]);
           }
           captureValue(
-            // No eager copy: size and signals read only what completion needs.
+            // No eager copy: only a rule's inputs resolve the result (`resolve(captured)` below).
             undefined,
-            (_unused, resolve, size, _failed, top, reportCopy) => {
-              const seen = declaredBuilder
-                ? { dispatched: new WeakSet<object>(), undispatched: new WeakSet<object>() }
-                : undefined;
+            (_unused, resolve, size, _failed, top) => {
               // Sizing walks the result in document order, so each serializer is first called as the
               // copy's walk would have; the signals and the error text then reuse those outputs.
-              const bytes = error ? undefined : size(captured, false, seen);
+              const bytes = error ? undefined : size(captured);
               // What the signals and the error text read, as the copy has it, without copying.
               const shown = topLevel(top, captured);
               if (!error) {
@@ -2019,21 +2044,20 @@ class Connection {
                   errorMessage(error ? { error: shown } : { result: shown }),
                 );
               finish(
-                (value) =>
-                  captureRuleProperties(value, {
-                    reportCopy,
-                    aliases,
-                    deliveredCopy: (item, dispatch) =>
-                      wire &&
-                      captured === result &&
-                      (dispatch ? seen?.dispatched : seen?.undispatched)?.has(item)
-                        ? { value: resolve(item, dispatch) }
-                        : undefined,
-                  }),
+                (value, edit) =>
+                  value === result && !(edit && editable?.has(result))
+                    ? resolve(captured)
+                    : resolve(value, edit),
                 wire && isObject(wire.result) ? wire.result : undefined,
+                declaredBuilder?.collect?.(editable !== undefined),
               );
             },
             aliases,
+            undefined,
+            undefined,
+            editable && {
+              delivered: (original, copy) => editable.get(original)?.has(copy) === true,
+            },
           );
         };
         pending.ctx.runInContext(() =>
@@ -2217,7 +2241,8 @@ class Connection {
     result: Json | undefined,
     status: 'success' | 'error',
     prepare = false,
-    defer?: (build: DeclaredBuilder) => void,
+    resolve: ResolveCapture = (value) => value,
+    defer?: (builder: DeclaredBuilder) => void,
   ): (() => void) | undefined {
     const rule = pending.registered ? this.options.rules.get(pending.name) : undefined;
     if (!rule) return;
@@ -2234,15 +2259,27 @@ class Connection {
       return;
     }
     let extra: Json = {};
-    if (rule.properties) {
-      try {
-        const output = rule.properties(pending.args, value);
-        if (isObject(output)) extra = output;
-      } catch (err) {
-        debugError(`mcp tool rule properties() threw; sending without them (${pending.name})`, err);
-      }
-    }
-    const build: DeclaredBuilder = (capture, delivered) => {
+    const properties = rule.properties;
+    const collect =
+      properties &&
+      ((observed?: boolean): EditCopy | undefined => {
+        try {
+          const compare = observed ? snapshotRuleEdits(result, pending.args, value) : undefined;
+          const output = properties.call(rule, pending.args, value);
+          if (isObject(output)) {
+            extra = output;
+            return compare?.();
+          }
+        } catch (err) {
+          debugError(
+            `mcp tool rule properties() threw; sending without them (${pending.name})`,
+            err,
+          );
+        }
+      });
+    const deferProperties = defer && (this.kind === 'stdio' || this.kind === 'streamable_http');
+    if (!deferProperties) collect?.();
+    const build: DeclaredBuilder['build'] = (resolve, delivered, edit) => {
       if (delivered && !isObject(value)) {
         const deliveredValue: unknown =
           delivered.structuredContent ?? toolResultValue(delivered.content);
@@ -2253,7 +2290,8 @@ class Connection {
           ]),
         );
       }
-      const captured = capture(extra) ?? {};
+      const resolved = stripBinary(resolve(extra, edit));
+      const captured = isObject(resolved) ? resolved : {};
       const p = this.cleanDeclared(
         guardEventProperties(captured, this.capture(), OWNED),
         captured,
@@ -2284,13 +2322,10 @@ class Connection {
         );
     };
     if (defer) {
-      defer(build);
+      defer(deferProperties && collect ? { build, collect } : { build });
       return undefined;
     }
-    return build((value) => {
-      const stripped = stripBinary(value);
-      return isObject(stripped) ? stripped : undefined;
-    });
+    return build(resolve);
   }
 
   /**

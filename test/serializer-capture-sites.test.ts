@@ -232,7 +232,7 @@ it('projects request message serializers at provider handoff, without changing a
     { role: 'user', parts: [{ type: 'text', content: 'visible' }] },
   ]);
 });
-it('tool size and rule-returned properties use separate passes, keeping original rule inputs', () => {
+it('tool size and rule-returned properties share the result pass, keeping original rule inputs', () => {
   let calls = 0;
   const result = {
     secret: 'HIDDEN_CANARY',
@@ -260,9 +260,9 @@ it('tool size and rule-returned properties use separate passes, keeping original
   i.recordToolCall(1, [{ id: 't', name: 'lookup' }]);
   i.recordToolResult('t', { result, error: false });
   i.end();
-  expect(calls).toBe(2);
+  expect(calls).toBe(1);
   expect(a.one('looked_up').properties).toMatchObject({
-    value: { public: 'capture-2' },
+    value: { public: 'capture-1' },
     result_size_bytes: 22,
   });
 });

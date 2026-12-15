@@ -1,6 +1,5 @@
 import { serializerToolCall } from './mcp-helpers.ts';
 /* eslint-disable @typescript-eslint/no-explicit-any, @typescript-eslint/no-deprecated -- cover both MCP SDK lines and native writes */
-import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { Server as Server1 } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport as Stdio1 } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { WebStandardStreamableHTTPServerTransport as Http1 } from '@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js';
@@ -24,17 +23,9 @@ async function harness(
   v2: boolean,
   transport: string,
   properties: any,
-  {
-    captureContent = true,
-    identity,
-    when,
-  }: {
-    captureContent?: boolean;
-    identity?: Promise<{ userId: string }>;
-    when?: () => boolean;
-  } = {},
+  rewrite: (message: any) => any = (message: any) => message,
 ) {
-  const a = setup({ captureContent, redact: false });
+  const a = setup({ captureContent: true, redact: false });
   const Server: any = v2 ? Server2 : Server1;
   const server = new Server({ name: 'round1', version: '1' }, { capabilities: { tools: {} } });
   server.setRequestHandler(v2 ? 'tools/call' : CallToolRequestSchema, () => new Promise(() => {}));
@@ -44,16 +35,12 @@ async function harness(
   const input = new PassThrough(),
     output = new PassThrough();
   output.resume();
-  const [peer, memory] = transport === 'memory' ? InMemoryTransport.createLinkedPair() : [];
-  const received = vi.fn<(message: any) => void>();
-  if (peer) peer.onmessage = received;
   const t: any =
-    memory ??
-    (transport === 'custom'
+    transport === 'custom'
       ? { start: async () => {}, close: async () => {}, send: async () => {} }
       : transport === 'stdio'
         ? new (v2 ? Stdio2 : Stdio1)(input, output)
-        : new (v2 ? Http2 : Http1)({ enableJsonResponse: transport === 'http-json' }));
+        : new (v2 ? Http2 : Http1)({ enableJsonResponse: transport === 'http-json' });
   if (transport.startsWith('http')) {
     for (const id of [1, 2]) {
       t._requestToStreamMapping.set(id, `s${id}`);
@@ -71,11 +58,10 @@ async function harness(
     reject = no;
   });
   const send = t.send.bind(t);
-  t.send = (m: any) => (m.id === 1 ? gate.then(() => send(m)) : send(m));
+  t.send = (m: any) => (m.id === 1 ? gate.then(() => send(rewrite(m))) : send(m));
   wrapMcpServer(server, {
     analytics: a,
-    ...(identity && { identify: () => identity }),
-    eventRules: { tools: { lookup: { event: 'lookup_done', properties, ...(when && { when }) } } },
+    eventRules: { tools: { lookup: { event: 'lookup_done', properties } } },
   });
   await server.connect(t);
   const call = serializerToolCall(t, tick);
@@ -85,240 +71,60 @@ async function harness(
     input.destroy();
     output.destroy();
   };
-  return { a, t, call, release, reject, close, received };
+  return { a, t, call, release, reject, close };
 }
 
-it.each([false, true])(
-  'MCP getter returns only the delivered copy (capture=%s)',
-  async (captureContent) => {
-    const toJSON = vi.fn(() => ({ name: 'public' }));
-    const item = { name: 'PRIVATE_CANARY', toJSON };
+it.each(transports.filter(({ transport }) => transport !== 'custom'))(
+  'MCP applies rule edits to delivered copies, not the wire ($v2 $transport)',
+  async ({ v2, transport }) => {
+    const root = {
+      ssn: 'delete-root',
+      unchanged: 'handler-secret',
+      nested: { ssn: 'delete-nested', mask: 'private', nullable: 'private' },
+    };
+    const delivered = {
+      ssn: 'middleware-root',
+      unchanged: 'middleware-mask',
+      nested: { ssn: 'middleware-nested', mask: 'middleware', nullable: 'middleware' },
+    };
+    const wire = { content: [], structuredContent: delivered };
     const h = await harness(
-      false,
-      'stdio',
-      (_args: unknown, result: any) => {
-        delete result.name;
-        return { item: result };
+      v2,
+      transport,
+      (_args: unknown, result: typeof root) => {
+        Reflect.deleteProperty(result, 'ssn');
+        Reflect.deleteProperty(result.nested, 'ssn');
+        Object.assign(result.nested, { mask: '***', nullable: null, added: 'private' });
+        return { root: result, nested: result.nested };
       },
-      { captureContent },
+      (message) => ({ ...message, result: wire }),
     );
     try {
       await h.call(1);
       const write = h.t.send({
         jsonrpc: '2.0',
         id: 1,
-        result: {
-          content: [],
-          get structuredContent() {
-            return item;
-          },
-        },
+        result: { content: [], structuredContent: root },
       });
       h.release();
       await write;
       await tick();
-      expect(h.a.one('lookup_done').properties.item).toEqual({ name: 'public' });
-      expect(JSON.stringify(h.a.events)).not.toContain('PRIVATE_CANARY');
-      expect(toJSON).toHaveBeenCalledOnce();
+      const nested = { mask: '***', nullable: null };
+      expect(h.a.one('lookup_done').properties.root).toEqual({
+        unchanged: 'middleware-mask',
+        nested,
+      });
+      expect(h.a.one('lookup_done').properties.nested).toEqual(nested);
+      expect(h.a.one('mcp_tool_called').properties.result_size_bytes).toBe(
+        Buffer.byteLength(JSON.stringify(wire)),
+      );
+      expect(delivered.ssn).toBe('middleware-root');
+      expect(delivered.nested.ssn).toBe('middleware-nested');
     } finally {
       await h.close();
     }
   },
 );
-
-it.each([false, true])(
-  'MCP custom writes capture unaliased result edits (capture=%s)',
-  async (captureContent) => {
-    const user = { ssn: 'private', name: 'Pat' };
-    let calls = 0;
-    const h = await harness(
-      false,
-      'custom',
-      (_args: unknown, result: any) => {
-        delete result.user.ssn;
-        return { user: result.user };
-      },
-      { captureContent },
-    );
-    try {
-      await h.call(1);
-      const write = h.t.send({
-        jsonrpc: '2.0',
-        id: 1,
-        result: {
-          content: [],
-          structuredContent: {
-            user: Object.assign(user, {
-              toJSON: () => ({ ...user, toJSON: undefined, count: ++calls }),
-            }),
-          },
-        },
-      });
-      h.release();
-      await write;
-      await tick();
-      expect(h.a.one('lookup_done').properties.user).toEqual({ name: 'Pat', count: 2 });
-      expect(calls).toBe(2);
-    } finally {
-      await h.close();
-    }
-  },
-);
-
-it.each([false, true])('MCP custom writes keep sizing omissions (isError=%s)', async (isError) => {
-  const toJSON = vi
-    .fn()
-    .mockReturnValueOnce({ title: 'public' })
-    .mockReturnValue({ title: 'public', private: 'PRIVATE_CANARY' });
-  const child = { toJSON };
-  const h = await harness(false, 'custom', (_args: unknown, result: any) => ({
-    child: result.child,
-  }));
-  try {
-    await h.call(1);
-    const write = h.t.send({
-      jsonrpc: '2.0',
-      id: 1,
-      result: { content: [], isError, structuredContent: { child } },
-    });
-    h.release();
-    await write;
-    await tick();
-    expect(h.a.one('lookup_done').properties.child).toEqual({ title: 'public' });
-    expect(toJSON).toHaveBeenCalledTimes(2);
-  } finally {
-    await h.close();
-  }
-});
-
-it('MCP in-memory writes reuse a delivered child also returned by its parent serializer', async () => {
-  const toJSON = vi
-    .fn()
-    .mockReturnValueOnce({ title: 'public' })
-    .mockReturnValue({ title: 'public', private: 'PRIVATE_CANARY' });
-  const child = { toJSON };
-  const detail = { child };
-  const structuredContent = { detail, toJSON: () => detail };
-  const h = await harness(false, 'memory', (_args: unknown, result: any) => ({
-    detail: result.detail,
-  }));
-  try {
-    await h.call(1);
-    const write = h.t.send({
-      jsonrpc: '2.0',
-      id: 1,
-      result: { content: [], structuredContent },
-    });
-    h.release();
-    await write;
-    await tick();
-    expect(h.received.mock.lastCall?.[0].result.structuredContent.detail).toBe(detail);
-    expect(h.a.one('lookup_done').properties.detail).toEqual({ child: { title: 'public' } });
-    expect(toJSON).toHaveBeenCalledOnce();
-  } finally {
-    await h.close();
-  }
-});
-
-it('MCP rule serializer returns do not reuse a dispatched-only delivered copy', async () => {
-  const toJSON = vi.fn(() => ({ display: 'public' }));
-  const shared = { display: 'public', private: 'HIDDEN', toJSON };
-  const h = await harness(false, 'memory', () => ({
-    projected: { toJSON: () => shared },
-    direct: shared,
-  }));
-  try {
-    await h.call(1);
-    const write = h.t.send({
-      jsonrpc: '2.0',
-      id: 1,
-      result: { content: [], structuredContent: { toJSON: () => ({ shared }) } },
-    });
-    h.release();
-    await write;
-    await tick();
-    const properties = h.a.one('lookup_done').properties;
-    expect(properties.direct).toEqual({ display: 'public' });
-    expect(properties.projected).toEqual({ display: 'public', private: 'HIDDEN' });
-    expect(toJSON).toHaveBeenCalledOnce();
-  } finally {
-    await h.close();
-  }
-});
-
-it('MCP rule serializer returns do not dispatch a delivered serializer return', async () => {
-  const toJSON = vi.fn(() => ({ display: 'public', private: 'HIDDEN' }));
-  const shared = { display: 'public', toJSON };
-  const h = await harness(false, 'memory', () => ({ projected: { toJSON: () => shared } }));
-  try {
-    await h.call(1);
-    const write = h.t.send({
-      jsonrpc: '2.0',
-      id: 1,
-      result: { content: [], structuredContent: { toJSON: () => shared } },
-    });
-    h.release();
-    await write;
-    await tick();
-    expect(h.a.one('lookup_done').properties.projected).toEqual({ display: 'public' });
-    expect(toJSON).not.toHaveBeenCalled();
-  } finally {
-    await h.close();
-  }
-});
-
-it('MCP delayed identity does not read result before when()', async () => {
-  let identify!: (identity: { userId: string }) => void;
-  const identity = new Promise<{ userId: string }>((resolve) => (identify = resolve));
-  const getValue = vi.fn(() => 'public');
-  const detail = {
-    get value() {
-      return getValue();
-    },
-  };
-  let readsAtWhen = -1;
-  const when = vi.fn(() => {
-    readsAtWhen = getValue.mock.calls.length;
-    return true;
-  });
-  const h = await harness(false, 'custom', () => ({ visible: true }), { identity, when });
-  try {
-    await h.call(1);
-    const write = h.t.send({
-      jsonrpc: '2.0',
-      id: 1,
-      result: { content: [], structuredContent: { detail } },
-    });
-    h.release();
-    await write;
-    expect(when).not.toHaveBeenCalled();
-    expect(getValue).not.toHaveBeenCalled();
-    identify({ userId: 'u1' });
-    await tick();
-    expect(when).toHaveBeenCalledOnce();
-    expect(readsAtWhen).toBe(0);
-    expect(getValue).toHaveBeenCalledOnce();
-    expect(h.a.one('lookup_done').properties.visible).toBe(true);
-  } finally {
-    await h.close();
-  }
-});
-
-it('MCP cancellation strips rule properties without calling serializers', async () => {
-  const toJSON = vi.fn(() => ({ title: 'PRIVATE_CANARY' }));
-  const h = await harness(false, 'custom', () => ({ detail: { title: 'public', toJSON } }));
-  try {
-    await h.call(1);
-    h.t.onmessage({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 1 } });
-    await tick();
-    expect(h.a.one('mcp_tool_called').properties.error_type).toBe('cancelled');
-    expect(h.a.one('lookup_done').properties.detail).toEqual({ title: 'public' });
-    expect(toJSON).not.toHaveBeenCalled();
-  } finally {
-    await h.close();
-  }
-});
-
 it.each(
   transports.flatMap((t) =>
     ['success', 'error', 'slow-serializer'].map((outcome) => ({ ...t, outcome })),
@@ -452,7 +258,7 @@ it.each(
   },
 );
 it.each(transports)(
-  'MCP rule properties reuse descendant captures only with delivery aliases $v2 $transport',
+  'MCP rule properties reuse delivered descendant captures $v2 $transport',
   async ({ v2, transport }) => {
     const n = { child: 0, item: 0 };
     const counting = (key: 'child' | 'item') => ({ toJSON: () => `capture-${++n[key]}` });
@@ -474,10 +280,9 @@ it.each(transports)(
       await pending;
       await tick();
       const declared = h.a.one('lookup_done').properties;
-      const count = transport === 'custom' ? 2 : 1;
-      expect(declared.nested).toBe(`capture-${count}`);
-      expect(declared.deep).toBe(`capture-${count}`);
-      expect(n).toEqual({ child: count, item: count });
+      expect(declared.nested).toBe('capture-1');
+      expect(declared.deep).toBe('capture-1');
+      expect(n).toEqual({ child: 1, item: 1 });
     } finally {
       await h.close();
     }

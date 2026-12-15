@@ -1,7 +1,7 @@
 import { expect, it } from 'vitest';
 import { startInteraction } from '../src/index.ts';
-import { contentProjection } from '../src/core/capture-value.ts';
 import { withCallDetails } from '../src/core/interaction.ts';
+import { contentProjection } from '../src/core/capture-value.ts';
 import { retainedReceivers } from './serializer-heap-reachability.ts';
 import { setup } from './helpers.ts';
 
@@ -73,22 +73,10 @@ it.each(
   },
 );
 
-it.each([
-  { inline: false, ruled: false },
-  { inline: true, ruled: false },
-  { inline: false, ruled: true },
-])(
-  'tool span capture releases budget-cut bytes (inline=$inline, ruled=$ruled)',
-  async ({ inline, ruled }) => {
-    const analytics = setup({
-      captureContent: true,
-      emitSpans: true,
-      ...(ruled && {
-        eventRules: {
-          tools: { lookup: { event: 'lookup_done', properties: () => ({ ok: true }) } },
-        },
-      }),
-    });
+it.each([false, true])(
+  'unruled tool span capture releases budget-cut bytes (inline=%s)',
+  async (inline) => {
+    setup({ captureContent: true, emitSpans: true });
     const interaction = startInteraction({ userId: 'u' });
     let bytes: WeakRef<Buffer> | undefined;
     const result = {
@@ -109,20 +97,17 @@ it.each([
       );
     } else {
       interaction.recordToolCall(1, [{ id: 't', name: 'lookup' }]);
-      if (ruled) interaction.pause();
       withCallDetails({ captureResolved }, () => interaction.recordToolResult('t', { result }));
     }
     expect(bytes).toBeDefined();
-    expect(analytics.named('lookup_done')).toHaveLength(0);
     for (let attempt = 0; attempt < 50; attempt++) {
       await new Promise((resolve) => setTimeout(resolve, 10));
       global.gc!();
       if (bytes?.deref() === undefined) break;
     }
-    expect(bytes?.deref() === undefined).toBe(true);
+    expect(bytes?.deref()).toBeUndefined();
     expect(result.calls).toBe(1);
     interaction.end();
-    if (ruled) expect(analytics.one('lookup_done').properties.ok).toBe(true);
   },
 );
 

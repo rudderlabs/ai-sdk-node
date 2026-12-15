@@ -5,36 +5,6 @@ const isObject = (v: unknown): v is Record<string, unknown> =>
 
 const DATA_URI = /^data:([a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+)?(;[^,]*)?,/i;
 const PAYLOAD_KEYS = new Set(['data', 'bytes', 'base64', 'b64_json']);
-export interface ReportValue {
-  value: unknown;
-  placeholder?: boolean;
-}
-
-const reportFields = new WeakMap<object, Map<string | number, ReportValue>>();
-const reportItems = new WeakMap<unknown[], Set<unknown>>();
-export const reportArrayIndices = new WeakMap<unknown[], number[]>();
-
-export function reportField(report: object, key: string): ReportValue | undefined {
-  const field = reportFields.get(report)?.get(key);
-  return (
-    field ??
-    (Object.hasOwn(report, key) ? { value: (report as Record<string, unknown>)[key] } : undefined)
-  );
-}
-
-export function reportItem(
-  report: unknown[],
-  index: number,
-  item: unknown,
-): ReportValue | undefined {
-  const field = reportFields.get(report)?.get(index);
-  if (field && (field.placeholder || field.value === undefined)) {
-    let kept = reportItems.get(report);
-    if (!kept) reportItems.set(report, (kept = new Set(report)));
-    if (kept.has(item)) return undefined;
-  }
-  return field;
-}
 const MEDIA_KEYS = new Set(['mime_type', 'mimeType', 'media_type', 'mediaType', 'source_type']);
 const MEDIA_TYPES = new Set([
   'image',
@@ -52,11 +22,8 @@ const MEDIA_TYPES = new Set([
 ]);
 
 /** Native byte buffers and the serialized `{ type: 'Buffer', data: [...] }` shape. */
-function isBytes(v: unknown, byteViews?: WeakSet<object>): boolean {
-  const native = byteViews
-    ? v !== null && typeof v === 'object' && byteViews.has(v)
-    : v instanceof ArrayBuffer || ArrayBuffer.isView(v);
-  if (native) return true;
+function isBytes(v: unknown): boolean {
+  if (v instanceof ArrayBuffer || ArrayBuffer.isView(v)) return true;
   if (!isObject(v)) return false;
   const byte = (n: unknown): boolean =>
     Number.isInteger(n) && (n as number) >= 0 && (n as number) <= 255;
@@ -69,11 +36,7 @@ function isBytes(v: unknown, byteViews?: WeakSet<object>): boolean {
  * `mime_type`, `mimeType`, `media_type`, `mediaType` or `source_type` key, or a media
  * `type`) loses its `data`, `bytes`, `base64` and `b64_json` keys.
  */
-function stripNormal(
-  value: unknown,
-  shared?: WeakMap<object, unknown>,
-  byteViews?: WeakSet<object>,
-): unknown {
+function stripNormal(value: unknown, shared?: Map<object, unknown>): unknown {
   if (typeof value === 'string') {
     const uri = DATA_URI.exec(value);
     return uri ? `data:${uri[1] ?? ''}` : value;
@@ -83,37 +46,14 @@ function stripNormal(
   const known = shared?.get(value);
   if (known !== undefined) return known;
   const media = !Array.isArray(value) && isMedia(value);
-  let fields: Map<string | number, ReportValue> | undefined;
-  const note = (key: string | number, original: unknown, stripped: unknown): void => {
-    const placeholder = typeof original === 'string' && original !== stripped;
-    if (shared && (typeof key === 'number' || placeholder))
-      (fields ??= new Map()).set(key, { value: stripped, placeholder });
-  };
-  let out: object;
-  if (Array.isArray(value)) {
-    const items: unknown[] = [];
-    const indices = shared && reportArrayIndices.get(value);
-    value.forEach((item: unknown, index) => {
-      const key = indices?.[index] ?? index;
-      const bytes = isBytes(item, byteViews);
-      const stripped = bytes ? undefined : stripNormal(item, shared, byteViews);
-      note(key, item, stripped);
-      if (!bytes) items.push(stripped);
-    });
-    out = items;
-  } else {
-    out = Object.fromEntries(
-      Object.entries(value)
-        .filter(([key, item]) => !isBytes(item, byteViews) && !(media && PAYLOAD_KEYS.has(key)))
-        .map(([key, item]) => {
-          const stripped = stripNormal(item, shared, byteViews);
-          note(key, item, stripped);
-          return [key, stripped];
-        }),
-    );
-  }
+  const out = Array.isArray(value)
+    ? value.filter((v) => !isBytes(v)).map((v) => stripNormal(v, shared))
+    : Object.fromEntries(
+        Object.entries(value)
+          .filter(([k, v]) => !isBytes(v) && !(media && PAYLOAD_KEYS.has(k)))
+          .map(([k, v]) => [k, stripNormal(v, shared)]),
+      );
   shared?.set(value, out);
-  if (fields) reportFields.set(out, fields);
   return out;
 }
 
@@ -121,18 +61,6 @@ function stripNormal(
 const isMedia = (value: Record<string, unknown>, kind: unknown = value.type): boolean =>
   Object.keys(value).some((k) => MEDIA_KEYS.has(k)) ||
   (typeof kind === 'string' && MEDIA_TYPES.has(kind));
-
-export const isMediaMarker = (key: string): boolean => key === 'type' || MEDIA_KEYS.has(key);
-
-export function stripHiddenMedia(
-  fresh: Record<string, unknown>,
-  markers: Array<[string, unknown]>,
-): Record<string, unknown> | undefined {
-  const shape = Object.fromEntries(markers);
-  if (isBytes({ type: shape.type ?? fresh.type, data: fresh.data })) return undefined;
-  if (!isMedia(shape)) return fresh;
-  return Object.fromEntries(Object.entries(fresh).filter(([key]) => !PAYLOAD_KEYS.has(key)));
-}
 
 /** A media or `Buffer`-typed object the budget cut: its marker may be among the values left out, so its payload goes too. */
 export const cutMedia = (
@@ -540,6 +468,22 @@ export function stripBinary(value: unknown, budget = new Budget(), path: object[
   return isBytes(normal) ? undefined : stripNormal(normal);
 }
 
+/** The shallow binary policy for an SDK-owned map, without revisiting unchanged child copies. */
+export function stripMapFields(
+  value: Record<string, unknown>,
+): Record<string, unknown> | undefined {
+  if (isBytes(value)) return undefined;
+  const media = isMedia(value);
+  return Object.fromEntries(
+    Object.entries(value)
+      .filter(([key, item]) => !isBytes(item) && !(media && PAYLOAD_KEYS.has(key)))
+      .map(([key, item]) => [key, typeof item === 'string' ? stripNormal(item) : item]),
+  );
+}
+
+export const isDataPlaceholder = (value: unknown): boolean =>
+  typeof value === 'string' && /^data:(?:[a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+)?$/i.test(value);
+
 /**
  * One entry of a bag as {@link stripBinary} of the whole bag has it, copied unbudgeted: `present` is
  * false when the whole-bag copy leaves the entry out (a function, undefined, native bytes).
@@ -551,12 +495,8 @@ export function stripEntry(value: unknown, bag: object): { present: boolean; val
 }
 
 /** {@link stripBinary} of an already captured value, each distinct container stripped once (see `shared`). */
-export function stripShared(
-  value: unknown,
-  shared: WeakMap<object, unknown>,
-  byteViews?: WeakSet<object>,
-): unknown {
-  return isBytes(value, byteViews) ? undefined : stripNormal(value, shared, byteViews);
+export function stripShared(value: unknown, shared: Map<object, unknown>): unknown {
+  return isBytes(value) ? undefined : stripNormal(value, shared);
 }
 
 /** {@link stripBinary} of each entry on its own, so each has its own budget; undefined entries go. */
