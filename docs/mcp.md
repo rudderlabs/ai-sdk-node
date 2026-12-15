@@ -285,6 +285,8 @@ A high-level `McpServer` tool that already has a `request_context` argument keep
 
 `when()` returning false or throwing sends nothing; `properties()` throwing sends the event without its output. The event's properties have a 30,000-byte budget (serialized JSON, UTF-8), as every event does: when `properties()` output takes it over, the event is sent without that output and a warning is logged once.
 
+A value `properties` returns from a reported argument or result may be sent as its report-time copy, so fields the rule deletes can still be sent. Build a fresh object with only the fields you intend to send.
+
 ## Server feedback: submit_feedback
 
 `feedbackRequests: { capabilities: ['bulk_export', 'edit_permissions'] }` adds `submit_feedback`; `{}` offers only `other`. With no option, the tool is absent. It reports a problem, a missing capability or what worked well as `mcp_feedback_submitted`, using the usual MCP identity and fields. Each successful call returns "Sent to the server owner. Tell the user it was sent; nobody replies." The SDK handles the call itself without a second `mcp_tool_called`. A server-defined `submit_feedback` keeps its metadata and behavior and sends no feedback event.
