@@ -1,0 +1,4 @@
+# actionlint fails on a vars.* name missing from this list.
+config-variables:
+  - RELEASE_APP_CLIENT_ID
+  - RUDDERSTACK_DATA_PLANE_URL

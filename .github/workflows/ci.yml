@@ -15,6 +15,10 @@ permissions: {}
 
 env:
   HUSKY: 0
+  ACTIONLINT_VERSION: '1.7.12'
+  ACTIONLINT_SHA256: 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
+  GITLEAKS_VERSION: '8.30.1'
+  GITLEAKS_SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
 
 jobs:
   quality:
@@ -33,6 +37,27 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      - name: Install actionlint
+        run: |
+          archive="${RUNNER_TEMP}/actionlint.tar.gz"
+          curl -fsSL -o "${archive}" "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
+          echo "${ACTIONLINT_SHA256}  ${archive}" | sha256sum -c -
+          tar -xzf "${archive}" -C "${RUNNER_TEMP}" actionlint
+
+      - name: Lint workflows
+        run: '"${RUNNER_TEMP}/actionlint" -color'
+
+      - name: Install gitleaks
+        run: |
+          archive="${RUNNER_TEMP}/gitleaks.tar.gz"
+          curl -fsSL -o "${archive}" "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          echo "${GITLEAKS_SHA256}  ${archive}" | sha256sum -c -
+          tar -xzf "${archive}" -C "${RUNNER_TEMP}" gitleaks
+
+      # Reads .gitleaks.toml from the repo root; --redact keeps any match out of the log.
+      - name: Scan for secrets
+        run: '"${RUNNER_TEMP}/gitleaks" dir --redact --no-banner .'
 
       - name: Setup Node.js
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
@@ -159,6 +184,10 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: read # actions/checkout
+    env:
+      # Bump both together, from the release's osv-scanner_SHA256SUMS.
+      OSV_SCANNER_VERSION: 2.7.1
+      OSV_SCANNER_SHA256: fb7dab19a8bd9bbe5c3189f09d4b7ee1820c9553a23bac202648a56efd2f6ee8
     steps:
       - name: Harden the runner (Audit all outbound calls)
         uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
@@ -189,6 +218,19 @@ jobs:
       # The published package only: example workspaces pull deepagents' transitive braces, which has no fix.
       - name: Audit production dependencies
         run: npm run check:security
+
+      - name: Install osv-scanner
+        run: |
+          dir="$RUNNER_TEMP/osv-scanner"
+          mkdir -p "$dir"
+          curl --fail --show-error --silent --location --output "$dir/osv-scanner" \
+            "https://github.com/google/osv-scanner/releases/download/v${OSV_SCANNER_VERSION}/osv-scanner_linux_amd64"
+          echo "${OSV_SCANNER_SHA256}  $dir/osv-scanner" | sha256sum --check
+          chmod +x "$dir/osv-scanner"
+          echo "$dir" >> "$GITHUB_PATH"
+
+      - name: Audit every lockfile
+        run: python3 .github/scripts/check_osv.py
 
   examples:
     name: Examples end to end (Node ${{ matrix.node }})
@@ -266,11 +308,11 @@ jobs:
         run: npm run build
 
       - name: Setup Ollama
-        uses: ./.github/actions/setup-ollama
+        uses: ./.github/actions/setup-ollama # zizmor: ignore[self-repository] actionlint 1.7.12 rejects the $/ form (rhysd/actionlint#711)
 
       - name: Setup LiteLLM
         if: matrix.tier == 'litellm'
-        uses: ./.github/actions/setup-litellm
+        uses: ./.github/actions/setup-litellm # zizmor: ignore[self-repository] actionlint 1.7.12 rejects the $/ form (rhysd/actionlint#711)
         with:
           config: testkit/litellm/config.yaml
 
