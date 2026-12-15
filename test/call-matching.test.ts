@@ -112,18 +112,30 @@ describe('call matching', () => {
     }
   });
 
-  it.each([false, true])(
-    'prices merged usage with the deployed wrapper model (span first: %s)',
-    async (spanFirst) => {
-      const model = 'us.anthropic.claude-opus-5-20261101-v1:0';
+  const deployedModel = 'us.anthropic.claude-opus-5-20261101-v1:0';
+  const deployedPricingScenarios = [
+    ['option off', false, true, true, 0.00072, 'registered'],
+    ['both rates', true, true, true, 0.00072, 'registered'],
+    ['deployed rate only', true, true, false, 0.00072, 'registered'],
+    ['family rate only', true, false, true, 0.0072, 'registered'],
+  ] as const;
+
+  it.each(
+    [false, true].flatMap((spanFirst) =>
+      deployedPricingScenarios.map((scenario) => [spanFirst, ...scenario] as const),
+    ),
+  )(
+    'prices merged usage with the deployed wrapper model (span first: %s, %s)',
+    async (spanFirst, _, preferRegisteredPrices, deployedRate, familyRate, cost, source) => {
       for (const responseId of [undefined, 'deployed-aggregate']) {
         const analytics = setup({
           emitLlmCalls: true,
+          preferRegisteredPrices,
           prices: {
-            [model]: { inputPerMtok: 2, outputPerMtok: 4 },
-            'claude-opus-5': { inputPerMtok: 20, outputPerMtok: 40 },
+            ...(deployedRate && { [deployedModel]: { inputPerMtok: 2, outputPerMtok: 4 } }),
+            ...(familyRate && { 'claude-opus-5': { inputPerMtok: 20, outputPerMtok: 40 } }),
           },
-          credits: (call) => (call.model === model ? 7 * call.callCount : 0),
+          credits: (call) => (call.model === deployedModel ? 7 * call.callCount : 0),
         });
         await aiInteraction({ userId: 'u' }, (i) => {
           const tracing: LlmCall = {
@@ -137,10 +149,11 @@ describe('call matching', () => {
           const wrapper: LlmCall = {
             ...tracing,
             integration: 'bedrock',
-            model,
+            model: deployedModel,
             callCount: 1,
             inputTokens: 300,
             outputTokens: 30,
+            costUsd: preferRegisteredPrices ? 0.5 : undefined,
           };
           i.recordCall(spanFirst ? tracing : wrapper);
           i.recordCall(spanFirst ? wrapper : tracing);
@@ -150,26 +163,33 @@ describe('call matching', () => {
           llm_call_count: 3,
           total_input_tokens: 300,
           total_output_tokens: 30,
-          total_cost_usd: 0.00072,
+          total_cost_usd: cost,
+          total_cost_source: source,
           total_credits: 21,
           usage_breakdown: [
             expect.objectContaining({
               model: 'claude-opus-5',
               call_count: 3,
-              cost_usd: 0.00072,
+              cost_usd: cost,
+              cost_source: source,
               credits: 21,
             }),
           ],
         });
         expect(analytics.one('ai_llm_response_received').properties).toMatchObject({
           model: 'claude-opus-5',
-          cost_usd: 0.00072,
+          ...(!preferRegisteredPrices && { cost_usd: cost }),
         });
       }
+    },
+  );
 
-      // A later metadata enrichment must still use the merged wrapper's deployed ID.
+  it.each([false, true])(
+    'keeps the deployed wrapper model for credits after enrichment (span first: %s)',
+    async (spanFirst) => {
       const analytics = setup({
-        credits: (call) => (call.model === model ? 7 * call.callCount : 0),
+        preferRegisteredPrices: false,
+        credits: (call) => (call.model === deployedModel ? 7 * call.callCount : 0),
       });
       await aiInteraction({ userId: 'u' }, (i) => {
         const tracing: LlmCall = {
@@ -183,7 +203,7 @@ describe('call matching', () => {
         const wrapper: LlmCall = {
           ...tracing,
           integration: 'bedrock',
-          model,
+          model: deployedModel,
           callCount: 1,
           inputTokens: 300,
         };

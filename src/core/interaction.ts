@@ -619,12 +619,34 @@ const FINISH_ERRORS: ReadonlyMap<string, string> = new Map([
   ['content_filter', 'content_filter'],
 ]);
 
-interface RecordedCall {
+interface CallPricing {
+  provider: string | null | undefined;
+  inputTokens: number;
+  outputTokens: number;
+  cachedInputTokens: number;
+  cacheWriteTokens: number;
+  cacheWrite1hTokens: number;
+  serviceTier: ServiceTier | undefined;
+  serverToolCallCount: number;
+  serverToolCalls?: Record<string, number> | undefined;
+  /** Fees of the server-tool calls, when priced; included in `costUsd`. */
+  serverToolCostUsd: number | undefined;
+  costUsd: number | undefined;
+  /** The report supplied USD, rather than the SDK estimating it from usage. */
+  costExplicit?: boolean | undefined;
+  reportedCost?: { usd: number; source: 'reported' } | undefined;
+  /** Where `costUsd` came from; set exactly when it is. */
+  costSource?: CostSource | undefined;
+  errorType: string | undefined;
+  /** Tokens were reported (not unknown or partial). */
+  usageKnown: boolean;
+}
+
+interface RecordedCall extends CallPricing {
   spanSource?: SpanSource | undefined;
   callEventEmitted?: boolean | undefined;
   answerText?: string | undefined;
   answerFiltered?: boolean;
-  provider: string | null | undefined;
   model: string | null | undefined;
   /** Deployed ID of the authoritative usage report, before event canonicalization. */
   rawModel?: string | null | undefined;
@@ -632,21 +654,7 @@ interface RecordedCall {
   agentName: string | undefined;
   callCount: number;
   errorCount: number;
-  inputTokens: number;
-  outputTokens: number;
   reasoningTokens: number | undefined;
-  cachedInputTokens: number;
-  cacheWriteTokens: number;
-  cacheWrite1hTokens: number;
-  serviceTier: ServiceTier | undefined;
-  serverToolCallCount: number;
-  /** Fees of the server-tool calls, when priced; included in `costUsd`. */
-  serverToolCostUsd: number | undefined;
-  costUsd: number | undefined;
-  /** The report supplied USD, rather than the SDK estimating it from usage. */
-  costExplicit?: boolean | undefined;
-  /** Where `costUsd` came from; set exactly when it is. */
-  costSource?: CostSource | undefined;
   credits: number | undefined;
   /** `credits` came from the report itself, not the hook: enrichment never replaces it. */
   pricingRevision?: number | undefined;
@@ -662,10 +670,7 @@ interface RecordedCall {
   /** Earliest first token (epoch ms) its successful reports offered the answer; see `#holdFirstToken`. */
   answerFirstTokenAt?: number | undefined;
   finishReason: string | undefined;
-  errorType: string | undefined;
   responseId: string | undefined;
-  /** Tokens were reported (not unknown or partial). */
-  usageKnown: boolean;
   fromSpan: boolean;
   startedAt: number;
   endedAt: number;
@@ -1819,26 +1824,26 @@ export class Interaction {
       if (count(n)) serverToolCalls[kind] = count(n);
     const serverToolCallCount = Object.values(serverToolCalls).reduce((a, n) => a + n, 0);
     // An invalid framework cost is ignored, so registered prices can apply instead.
-    let costUsd = creditsOf(call.costUsd);
-    const costExplicit = costUsd !== undefined;
-    let costSource: CostSource | undefined = costExplicit ? 'reported' : undefined;
-    let serverToolCostUsd: number | undefined;
-    // Failed calls keep reported amounts, but never estimates from usage.
-    if (!call.errorType && costUsd === undefined && call.usageKnown !== false) {
-      const priced = priceCall(
-        call.provider,
-        call.model,
-        inputTokens,
-        outputTokens,
-        cachedInputTokens,
-        cacheWriteTokens,
-        cacheWrite1hTokens,
-        { serviceTier, serverToolCalls },
-      );
-      costUsd = priced?.costUsd;
-      costSource = priced?.source;
-      serverToolCostUsd = priced?.serverToolCostUsd;
-    }
+    const reportedUsd = creditsOf(call.costUsd);
+    const pricing: CallPricing = {
+      provider: call.provider,
+      inputTokens,
+      outputTokens,
+      cachedInputTokens,
+      cacheWriteTokens,
+      cacheWrite1hTokens,
+      serviceTier,
+      serverToolCallCount,
+      serverToolCalls: serverToolCallCount ? serverToolCalls : undefined,
+      serverToolCostUsd: undefined,
+      costUsd: undefined,
+      reportedCost:
+        reportedUsd === undefined ? undefined : { usd: reportedUsd, source: 'reported' },
+      errorType: call.errorType,
+      usageKnown: call.usageKnown !== false,
+    };
+    if (pricing.reportedCost) applyReportedCost(pricing, call.model);
+    else if (!pricing.errorType && pricing.usageKnown) applyEstimatedCost(pricing, call.model);
     const callCount = Math.max(count(call.callCount), 1);
     // Masked here, so an event never holds unmasked content; sent and dropped with the call event.
     let outputText: string | undefined;
@@ -1884,26 +1889,15 @@ export class Interaction {
       Number.isFinite(endedAt - startedAt);
     const firstTokenAt = call.firstTokenAt ?? currentCallDetails()?.firstTokenAt;
     const recorded: RecordedCall = {
+      ...pricing,
       spanSource: call.spanSource,
       answerText: this.keepsText || this.capture.answerText ? outputText : undefined,
-      provider: call.provider,
       model: call.model ? canonicalModel(call.model) : call.model,
       rawModel: call.model,
       requestedModel: call.requestedModel ?? undefined,
       callCount,
       errorCount: Math.min(count(call.errorCount ?? (call.errorType ? callCount : 0)), callCount),
-      inputTokens,
-      outputTokens,
       reasoningTokens,
-      cachedInputTokens,
-      cacheWriteTokens,
-      cacheWrite1hTokens,
-      serviceTier,
-      serverToolCallCount,
-      serverToolCostUsd,
-      costUsd,
-      costExplicit: costUsd === undefined ? undefined : costExplicit,
-      costSource: costUsd === undefined ? undefined : costSource,
       credits,
       creditsExplicit: credits !== undefined,
       agentName: call.agentName,
@@ -1920,9 +1914,7 @@ export class Interaction {
           ? Math.round(firstTokenAt - startedAt)
           : undefined,
       finishReason: call.finishReason,
-      errorType: call.errorType,
       responseId: call.responseId,
-      usageKnown: call.usageKnown !== false,
       fromSpan,
       startedAt,
       endedAt,
@@ -3137,7 +3129,8 @@ export class Interaction {
         endedAt: restored.endedAt ?? Date.now(),
       } as unknown as RecordedCall;
       if (c.errorType) {
-        if (!c.costExplicit) c.costUsd = undefined;
+        if (!c.costExplicit && (c.errorType === 'cancelled' || c.costSource !== 'registered'))
+          c.costUsd = undefined;
         if (!c.creditsExplicit) c.credits = undefined;
       }
       if (p.unpriced === true) {
@@ -3154,6 +3147,8 @@ export class Interaction {
             : c.costExplicit
               ? 'reported'
               : 'registered';
+      if (c.costExplicit && c.costUsd !== undefined)
+        c.reportedCost = { usd: c.costUsd, source: 'reported' };
       // Legacy Go snapshots used this flag for a folded group's partial credits.
       if (p.uncredited === true) c.credits = undefined;
       // Neither marker: a folded group's unsent call event, not the last call's outcome.
@@ -4137,7 +4132,7 @@ export class Interaction {
 /**
  * Sum of the known call costs, or `undefined` when no call was priced or a successful call
  * was not (a partial total would understate spend). Failed and cancelled calls add only a
- * cost their framework reported.
+ * reported cost, or, for failed calls, the registered price that replaced it (`preferRegisteredPrices`).
  */
 function pricedTotal(calls: readonly RecordedCall[]): number | undefined {
   const priced = calls.filter((c) => c.costUsd !== undefined);
@@ -4186,21 +4181,60 @@ function enrichCall(kept: RecordedCall, later: RecordedCall): void {
   }
 }
 
+function applyEstimatedCost(
+  call: CallPricing,
+  model: RecordedCall['model'],
+  registeredOnly = false,
+): boolean {
+  const priced = priceCall(
+    call.provider,
+    model,
+    call.inputTokens,
+    call.outputTokens,
+    call.cachedInputTokens,
+    call.cacheWriteTokens,
+    call.cacheWrite1hTokens,
+    call,
+    registeredOnly,
+  );
+  if (!priced) return false;
+  call.costUsd = priced.costUsd;
+  call.costExplicit = false;
+  call.costSource = priced.source;
+  call.serverToolCostUsd = priced.serverToolCostUsd;
+  return true;
+}
+
+function applyReportedCost(call: CallPricing, model: RecordedCall['model']): void {
+  const reported = call.reportedCost;
+  if (
+    reported &&
+    state.config.preferRegisteredPrices &&
+    call.usageKnown &&
+    call.inputTokens + call.outputTokens > 0 &&
+    call.errorType !== 'cancelled' &&
+    applyEstimatedCost(call, model, true)
+  )
+    return;
+  call.costUsd = reported?.usd;
+  call.costExplicit = reported !== undefined;
+  call.costSource = reported?.source;
+  call.serverToolCostUsd = undefined;
+}
+
 /**
  * Folds a second report of one call into the first: the adapter's numbers win when it knew the
  * usage, and fields the kept report lacks are filled in.
  */
 function mergeTwin(kept: RecordedCall, later: RecordedCall): void {
-  // Capture reported amounts before authoritative usage replaces either report's pricing.
-  const reportedCost = later.costExplicit
-    ? later.costUsd
-    : kept.costExplicit
-      ? kept.costUsd
-      : undefined;
+  const reportedCost = later.reportedCost ?? kept.reportedCost;
   const keptCredits = kept.creditsExplicit ? kept.credits : undefined;
   const laterCredits = later.creditsExplicit ? later.credits : undefined;
   const takesUsage =
     later.usageKnown && ((!later.fromSpan && !later.errorType) || !kept.usageKnown);
+  const usageReport = takesUsage ? later : kept;
+  const otherReport = takesUsage ? kept : later;
+  const fallbackModel = otherReport.rawModel ?? otherReport.model;
   kept.matched = true;
   kept.spanId ??= later.spanId;
   kept.spanSource ??= later.spanSource;
@@ -4218,6 +4252,7 @@ function mergeTwin(kept: RecordedCall, later: RecordedCall): void {
     kept.cacheWriteTokens = later.cacheWriteTokens;
     kept.cacheWrite1hTokens = later.cacheWrite1hTokens;
     kept.serverToolCallCount = later.serverToolCallCount;
+    kept.serverToolCalls = later.serverToolCalls;
     kept.serverToolCostUsd = later.serverToolCostUsd;
     kept.costUsd = later.costUsd;
     kept.costExplicit = later.costExplicit;
@@ -4237,18 +4272,12 @@ function mergeTwin(kept: RecordedCall, later: RecordedCall): void {
     kept.finishReason = nonEmpty(later.finishReason) ?? kept.finishReason;
   else if (FINISH_ERRORS.get(String(later.finishReason)) === 'length')
     kept.finishReason = later.finishReason;
-  const adoptsReportedCost = !kept.costExplicit && reportedCost !== undefined;
-  if (kept.errorType) {
-    kept.costUsd = reportedCost;
-    kept.costExplicit = reportedCost !== undefined;
-    kept.costSource = reportedCost !== undefined ? 'reported' : undefined;
-    kept.serverToolCostUsd = undefined;
-  } else if (adoptsReportedCost) {
-    kept.costUsd = reportedCost;
-    kept.costExplicit = true;
-    kept.costSource = 'reported';
-    kept.serverToolCostUsd = undefined;
-  }
+  kept.reportedCost = (kept.errorType ? undefined : usageReport.reportedCost) ?? reportedCost;
+  if (
+    kept.errorType ||
+    (kept.reportedCost && (state.config.preferRegisteredPrices || !kept.costExplicit))
+  )
+    applyReportedCost(kept, kept.rawModel ?? usageReport.model ?? fallbackModel);
   kept.credits =
     kept.errorType || takesUsage ? (laterCredits ?? keptCredits) : (keptCredits ?? laterCredits);
   kept.creditsExplicit = kept.credits !== undefined;

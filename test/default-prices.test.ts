@@ -35,7 +35,7 @@ const call = (over: Partial<LlmCall> = {}): LlmCall => ({
 
 beforeEach(() => clearPrices());
 afterEach(() => {
-  configure({ defaultPrices: true });
+  configure({ defaultPrices: true, preferRegisteredPrices: false });
   setDefaultPrices([]);
 });
 
@@ -214,6 +214,298 @@ describe('cost_source', () => {
       calls: calls.map((p) => [p.cost_usd, p.cost_source]),
     };
   };
+
+  it.each([
+    ['enabled', true, true, {}, 0.007, 'registered'],
+    ['disabled', false, true, {}, 0.5, 'reported'],
+    ['no registered price', true, false, {}, 0.5, 'reported'],
+    ['unknown usage', true, true, { usageKnown: false }, 0.5, 'reported'],
+    ['zero tokens', true, true, { inputTokens: 0, outputTokens: 0 }, 0.5, 'reported'],
+    ['failed call', true, true, { errorType: 'api_error' }, 0.007, 'registered'],
+    [
+      'failed call without a reported cost',
+      true,
+      true,
+      { errorType: 'api_error', costUsd: undefined },
+      undefined,
+      undefined,
+    ],
+    [
+      'failed call without a registered price',
+      true,
+      false,
+      { errorType: 'api_error' },
+      0.5,
+      'reported',
+    ],
+    [
+      'cancelled call',
+      true,
+      true,
+      { errorType: 'cancelled', costUsd: undefined },
+      undefined,
+      undefined,
+    ],
+  ] as const)(
+    'prefers registered prices only when applicable (%s)',
+    (_, preferRegisteredPrices, registered, fields, cost, source) => {
+      const credits = vi.fn((_call: CreditCall) => undefined);
+      const analytics = setup({ emitLlmCalls: true, preferRegisteredPrices, credits });
+      setDefaultPrices([entry('m')]);
+      if (registered) registerPrice('m', { inputPerMtok: 5, outputPerMtok: 20 });
+      const interaction = startInteraction({ userId: 'u' });
+      interaction.recordCall(call({ costUsd: 0.5, ...fields }));
+      interaction.end();
+
+      expect(sourcesOf(analytics)).toEqual({
+        total: [cost, source],
+        entries: [['m', cost, source]],
+        calls: [[cost, source]],
+      });
+      if (!('errorType' in fields) && !('usageKnown' in fields))
+        expect(credits).toHaveBeenCalledWith(
+          expect.objectContaining({ costUsd: cost, costSource: source }),
+        );
+    },
+  );
+
+  it.each([
+    [true, undefined, 'span first', 0.007, 'registered'],
+    [false, undefined, 'span first', 0.5, 'reported'],
+    [true, 'api_error', 'span first', 0.007, 'registered'],
+    [true, 'api_error', 'wrapper first', 0.007, 'registered'],
+    [false, 'api_error', 'span first', 0.5, 'reported'],
+  ] as const)(
+    'prices merged twins (prefer registered %s, error %s, %s)',
+    (preferRegisteredPrices, errorType, order, cost, source) => {
+      const credits = vi.fn((_call: CreditCall) => undefined);
+      const analytics = setup({ preferRegisteredPrices, credits });
+      registerPrice('m', { inputPerMtok: 5, outputPerMtok: 20 });
+      const interaction = startInteraction({ userId: 'u' });
+      const span = call({
+        integration: 'tracing',
+        responseId: 'twin',
+        usageKnown: false,
+        costUsd: errorType ? undefined : 0.5,
+      });
+      const wrapper = call({
+        integration: 'openai',
+        responseId: 'twin',
+        errorType,
+        costUsd: errorType ? 0.5 : undefined,
+      });
+      for (const report of order === 'span first' ? [span, wrapper] : [wrapper, span])
+        interaction.recordCall(report);
+      interaction.end();
+
+      expect(sourcesOf(analytics).total).toEqual([cost, source]);
+      expect(sourcesOf(analytics).entries).toEqual([['m', cost, source]]);
+      if (errorType) expect(credits).not.toHaveBeenCalled();
+      else {
+        expect(credits).toHaveBeenCalledTimes(1);
+        expect(credits).toHaveBeenCalledWith(
+          expect.objectContaining({ costUsd: cost, costSource: source }),
+        );
+      }
+    },
+  );
+
+  it.each(['span first', 'wrapper first'])(
+    'keeps a twin’s reported cost over a zero-token registered estimate (%s)',
+    (order) => {
+      const credits = vi.fn((_call: CreditCall) => undefined);
+      const analytics = setup({ preferRegisteredPrices: true, credits });
+      registerPrice('m', { inputPerMtok: 5, outputPerMtok: 20 });
+      const interaction = startInteraction({ userId: 'u' });
+      const span = call({
+        integration: 'tracing',
+        responseId: 'twin',
+        usageKnown: false,
+        costUsd: 0.5,
+      });
+      const wrapper = call({
+        integration: 'openai',
+        responseId: 'twin',
+        inputTokens: 0,
+        outputTokens: 0,
+      });
+      for (const report of order === 'span first' ? [span, wrapper] : [wrapper, span])
+        interaction.recordCall(report);
+      interaction.end();
+
+      const { total, entries } = sourcesOf(analytics);
+      expect(total).toEqual([0.5, 'reported']);
+      expect(entries).toEqual([['m', 0.5, 'reported']]);
+      expect(credits).toHaveBeenLastCalledWith(
+        expect.objectContaining({ costUsd: 0.5, costSource: 'reported' }),
+      );
+    },
+  );
+
+  describe.each(['span first', 'wrapper first'])('reconciles twin costs (%s)', (order) => {
+    it.each([
+      ['cancelled', 'm', { errorType: 'cancelled' }],
+      ['zero tokens', 'm', { inputTokens: 0, outputTokens: 0 }],
+      ['different models', 'm-2025-01-01', {}],
+    ] as const)('prices the merged call with %s', (_, spanModel, wrapperFields) => {
+      const analytics = setup({ emitLlmCalls: true, preferRegisteredPrices: true });
+      setDefaultPrices([entry('m')]);
+      registerPrice(spanModel, { inputPerMtok: 5, outputPerMtok: 20 });
+      const interaction = startInteraction({ userId: 'u' });
+      const span = call({
+        integration: 'tracing',
+        responseId: 'twin',
+        model: spanModel,
+        costUsd: 0.5,
+      });
+      const wrapper = call({ integration: 'openai', responseId: 'twin', ...wrapperFields });
+      for (const report of order === 'span first' ? [span, wrapper] : [wrapper, span])
+        interaction.recordCall(report);
+      interaction.end();
+
+      const model = order === 'span first' ? spanModel : 'm';
+      expect(analytics.named('ai_llm_response_received')[0]?.properties.model).toBe(model);
+      // The first report's call event is sent before its twin arrives; totals carry the merge.
+      const { total, entries } = sourcesOf(analytics);
+      expect({ total, entries }).toEqual({
+        total: [0.5, 'reported'],
+        entries: [[model, 0.5, 'reported']],
+      });
+    });
+
+    it('prices failed twins using the retained tokens and tool counts', () => {
+      const analytics = setup({ emitLlmCalls: true, preferRegisteredPrices: true });
+      registerPrice('m', {
+        inputPerMtok: 5,
+        outputPerMtok: 20,
+        serverToolPerCall: { web_search: 0.01 },
+      });
+      const interaction = startInteraction({ userId: 'u' });
+      const span = call({
+        integration: 'tracing',
+        responseId: 'twin',
+        errorType: 'api_error',
+        costUsd: 0.5,
+        serverToolCalls: { web_search: 1 },
+      });
+      const wrapper = call({
+        integration: 'openai',
+        responseId: 'twin',
+        errorType: 'api_error',
+        costUsd: 0.6,
+        inputTokens: 2000,
+        serverToolCalls: { web_search: 2 },
+      });
+      const [retained, twin] = order === 'span first' ? [span, wrapper] : [wrapper, span];
+      interaction.recordCall(retained);
+      interaction.recordCall(twin);
+      interaction.end();
+
+      const [cost, fee] = order === 'span first' ? [0.017, 0.01] : [0.032, 0.02];
+      const usage = {
+        input_tokens: retained.inputTokens,
+        output_tokens: 100,
+        server_tool_call_count: fee === 0.01 ? 1 : 2,
+        server_tool_cost_usd: fee,
+      };
+      expect(analytics.named('ai_llm_response_received')[0]?.properties).toMatchObject(usage);
+      expect(analytics.response().usage_breakdown).toMatchObject([usage]);
+      expect(sourcesOf(analytics)).toEqual({
+        total: [cost, 'registered'],
+        entries: [['m', cost, 'registered']],
+        calls: [[cost, 'registered']],
+      });
+    });
+
+    it('uses the other twin’s model when the retained usage has none', () => {
+      const analytics = setup({ preferRegisteredPrices: true });
+      registerPrice('m', { inputPerMtok: 5, outputPerMtok: 20 });
+      const interaction = startInteraction({ userId: 'u' });
+      const span = call({ integration: 'tracing', responseId: 'twin', inputTokens: 10 });
+      const wrapper = call({
+        integration: 'openai',
+        responseId: 'twin',
+        model: null,
+        costUsd: 0.5,
+      });
+      for (const report of order === 'span first' ? [span, wrapper] : [wrapper, span])
+        interaction.recordCall(report);
+      interaction.end();
+
+      const { total, entries } = sourcesOf(analytics);
+      expect(total).toEqual([0.007, 'registered']);
+      expect(entries).toEqual([['m', 0.007, 'registered']]);
+    });
+
+    it('does not apply the discarded failed twin’s service tier', () => {
+      const analytics = setup({ preferRegisteredPrices: true });
+      registerPrice('m', {
+        inputPerMtok: 1000,
+        outputPerMtok: 5000,
+        tierMultipliers: { fast: 2 },
+        serverToolPerCall: { web_search: 0.25 },
+      });
+      const interaction = startInteraction({ userId: 'u' });
+      const retained = call({
+        integration: 'openai',
+        responseId: 'twin',
+        errorType: 'api_error',
+        costUsd: 0.5,
+        serverToolCalls: { web_search: 1 },
+      });
+      const discarded = call({
+        integration: 'tracing',
+        responseId: 'twin',
+        errorType: 'api_error',
+        costUsd: 0.6,
+        serviceTier: 'fast',
+        usageKnown: false,
+      });
+      for (const report of order === 'span first' ? [discarded, retained] : [retained, discarded])
+        interaction.recordCall(report);
+      interaction.end();
+
+      const { total, entries } = sourcesOf(analytics);
+      expect(total).toEqual([1.75, 'registered']);
+      expect(entries).toEqual([['m', 1.75, 'registered']]);
+    });
+  });
+
+  it('drops the registered cost when a merged call failed and neither twin reported a cost', () => {
+    const analytics = setup({ preferRegisteredPrices: true });
+    registerPrice('m', { inputPerMtok: 5, outputPerMtok: 20 });
+    const interaction = startInteraction({ userId: 'u' });
+    interaction.recordCall(call({ integration: 'tracing', responseId: 'twin' }));
+    interaction.recordCall(
+      call({ integration: 'openai', responseId: 'twin', errorType: 'api_error' }),
+    );
+    interaction.end();
+
+    expect(sourcesOf(analytics).total).toEqual([undefined, undefined]);
+    expect(sourcesOf(analytics).entries).toEqual([['m', undefined, undefined]]);
+  });
+
+  it('restores a failed pending call priced by the registered override with the option off', () => {
+    const analytics = setup({ preferRegisteredPrices: true });
+    registerPrice('m', { inputPerMtok: 5, outputPerMtok: 20 });
+    const interaction = startInteraction({ userId: 'u' });
+    const track = analytics.track.bind(analytics);
+    analytics.track = (message) => {
+      track(message);
+      if (message.properties?.response_status === 'paused')
+        interaction.recordCall(call({ errorType: 'api_error', costUsd: 0.5 }));
+    };
+    const snapshot = interaction.pause();
+    analytics.track = track;
+    configure({ preferRegisteredPrices: false });
+    startInteraction({ resume: JSON.parse(JSON.stringify(snapshot)) }).end();
+
+    expect(analytics.named('ai_response_received').at(-1)?.properties).toMatchObject({
+      total_cost_usd: 0.007,
+      total_cost_source: 'registered',
+      usage_breakdown: [expect.objectContaining({ cost_usd: 0.007, cost_source: 'registered' })],
+    });
+  });
 
   it.each(['openrouter', 'litellm', 'gateway'])(
     'ignores default variant prices for %s, but still matches registered prices',
