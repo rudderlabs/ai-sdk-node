@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/rudderlabs/ai-sdk-node/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/rudderlabs/ai-sdk-node/actions/workflows/ci.yml) [![npm](https://img.shields.io/npm/v/@rudderstack/ai)](https://www.npmjs.com/package/@rudderstack/ai)
 
-AI product events for Node.js backends. Each answer produces RudderStack track events for the prompt, answer totals and feedback, sent through your RudderStack Node.js client under the [AI events spec v0.4](spec/ai-events-v0.4.schema.json).
+AI product events for Node.js backends. Each answer produces RudderStack track events for the prompt and answer totals, and your app can add feedback (`trackAction`) and scores, all sent through your RudderStack Node.js client under the [AI events spec v0.4](spec/ai-events-v0.4.schema.json).
 
 ## What it is
 
