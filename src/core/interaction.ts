@@ -48,6 +48,7 @@ import {
 import { samplingProperties } from './sample.js';
 import { answerEnd, normalizeToolErrorType, statusForErrorType } from './errors.js';
 import { appValues, mergeAppMaps, ownCopy, stripBinary } from './normalize.js';
+import { liveGraph, withoutDeleted } from './rule-deletions.js';
 import { creditsOf, priceCall, round8, type CostSource } from './pricing.js';
 import {
   canonicalModel,
@@ -3629,10 +3630,13 @@ export class Interaction {
       if (rule?.properties) {
         try {
           const extra = rule.properties(args, result);
-          if (extra && typeof extra === 'object' && !Array.isArray(extra))
+          if (extra && typeof extra === 'object' && !Array.isArray(extra)) {
+            // The report-time copy, without the keys the rule has deleted since.
+            const live = liveGraph([extra]).nodes.get(extra);
+            const kept = (stripped: unknown): unknown => withoutDeleted(stripped, live);
             outcome.properties = resolve
               ? guardEventProperties(
-                  stripBinary(resolve(extra)) as Record<string, unknown> | undefined,
+                  kept(stripBinary(resolve(extra))) as Record<string, unknown> | undefined,
                   this.capture,
                   TOOL_EVENT_RESERVED,
                 )
@@ -3645,7 +3649,10 @@ export class Interaction {
                       TOOL_EVENT_RESERVED,
                     ),
                   tool.capturedValues,
+                  undefined,
+                  (built) => kept(stripBinary(built)),
                 );
+          }
         } catch (err) {
           reportError('user_callback', 'eventRules.properties', err);
         }

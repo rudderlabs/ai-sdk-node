@@ -1,0 +1,646 @@
+/* eslint-disable @typescript-eslint/no-explicit-any -- live tool values of any shape */
+import { describe, expect, it } from 'vitest';
+import {
+  assertToolRuleCaseKnown,
+  CANARY,
+  captures,
+  directToolReport,
+  mcpToolCall,
+  runDirectCase,
+  runMcpCase,
+  toolRuleFixture,
+  type Transport,
+} from './tool-rule-properties-driver.ts';
+
+const sdks = [
+  { v2: false, sdk: 'sdk-v1' },
+  { v2: true, sdk: 'server-v2' },
+];
+/** Transports whose writes the SDK observes; `memory` hands the client objects, not bytes. */
+const observed: Transport[] = ['stdio', 'http-sse', 'http-json', 'memory'];
+const everyObserved = sdks.flatMap((sdk) =>
+  observed.flatMap((transport) => [true, false].map((capture) => ({ ...sdk, transport, capture }))),
+);
+const text = (value: unknown) => [{ type: 'text', text: JSON.stringify(value) }];
+/** Middleware that delivers `structured` in place of the handler's structured content. */
+const delivers = (structured: unknown) => (result: any) => ({
+  ...result,
+  content: text(structured),
+  structuredContent: structured,
+});
+
+describe('shared fixture tool-rule-properties-v0.1', () => {
+  const cases = toolRuleFixture.cases.filter((c) => c.applies_to.includes('node'));
+
+  it('fails on an unknown applicable fixture id', () => {
+    expect(() => assertToolRuleCaseKnown({ ...cases[0]!, id: 'unknown-applicable-case' })).toThrow(
+      'Unknown applicable case id',
+    );
+  });
+
+  it('drives every applicable case', () => {
+    expect(toolRuleFixture.version).toBe('0.1');
+    for (const c of cases) {
+      assertToolRuleCaseKnown(c);
+      expect(['direct_report', 'mcp_observed']).toContain(c.setup.scenario);
+    }
+  });
+
+  it.each(
+    cases
+      .filter((c) => c.setup.scenario === 'direct_report')
+      .flatMap((c) => captures(c).map((capture) => ({ id: c.id, c, capture }))),
+  )('$id capture=$capture', ({ c, capture }) => runDirectCase(c, capture));
+
+  it.each(
+    cases
+      .filter((c) => c.setup.scenario === 'mcp_observed')
+      .flatMap((c) =>
+        sdks.flatMap(({ v2, sdk }) =>
+          observed.flatMap((transport) =>
+            captures(c).flatMap((capture) =>
+              // The rule runs before the write, or after it when the identity resolves late.
+              ['before', 'after'].map((rule) => ({
+                id: c.id,
+                c,
+                v2,
+                sdk,
+                transport,
+                capture,
+                rule,
+              })),
+            ),
+          ),
+        ),
+      ),
+  )('$id $sdk $transport capture=$capture rule $rule write', (run) =>
+    runMcpCase(run.c, run.capture, run.v2, run.transport, run.rule === 'after'),
+  );
+});
+
+/** How a direct report reaches its rule: with the call, with a later result, or at the end. */
+const reports = [
+  { style: 'result with the call', result: { ok: true }, separateResult: false },
+  { style: 'result reported later', result: { ok: true }, separateResult: true },
+  { style: 'no result', result: undefined, separateResult: false },
+].flatMap((report) => [true, false].map((capture) => ({ ...report, capture })));
+
+describe('direct reports', () => {
+  it.each(reports)(
+    'A1: a deleted key is not sent ($style, capture=$capture)',
+    async ({ result, separateResult, capture }) => {
+      const { a, properties } = await directToolReport({
+        capture,
+        args: { user: { name: 'Ada', ssn: CANARY }, list: [{ id: 1, ssn: CANARY }] },
+        result,
+        separateResult,
+        properties: (args) => {
+          delete args.user.ssn;
+          delete args.list[0].ssn;
+          return { person: args.user, input: args };
+        },
+      });
+      expect(properties).toMatchObject({
+        person: { name: 'Ada' },
+        input: { user: { name: 'Ada' }, list: [{ id: 1 }] },
+      });
+      expect(JSON.stringify(a.events)).not.toContain(CANARY);
+    },
+  );
+
+  it.each(reports)(
+    'A4: a key set to undefined counts as deleted ($style, capture=$capture)',
+    async ({ result, separateResult, capture }) => {
+      const { a, properties } = await directToolReport({
+        capture,
+        args: { user: { name: 'Ada', ssn: CANARY } },
+        result,
+        separateResult,
+        properties: (args) => {
+          args.user.ssn = undefined;
+          return { person: args.user };
+        },
+      });
+      expect(properties?.person).toEqual({ name: 'Ada' });
+      expect(JSON.stringify(a.events)).not.toContain(CANARY);
+    },
+  );
+
+  it('a deletion from the result object is not sent', async () => {
+    const { properties } = await directToolReport({
+      capture: true,
+      args: {},
+      result: { user: { name: 'Ada', ssn: CANARY } },
+      properties: (_args, result) => {
+        delete result.user.ssn;
+        return { person: result.user };
+      },
+    });
+    expect(properties?.person).toEqual({ name: 'Ada' });
+  });
+
+  it('reads no accessor and runs no proxy trap to find deletions', async () => {
+    let reads = 0;
+    let traps = 0;
+    const count = () => {
+      traps++;
+      return undefined as never;
+    };
+    const args: any = {
+      get secret() {
+        reads++;
+        return 'reported';
+      },
+      proxy: new Proxy({ ssn: 'reported' }, {}),
+      kept: 'reported',
+      gone: 'reported',
+    };
+    let before = 0;
+    const { properties } = await directToolReport({
+      capture: true,
+      args,
+      properties: (input) => {
+        // The rule's own edits read nothing through the SDK.
+        Object.defineProperty(input, 'kept', {
+          enumerable: true,
+          get: () => {
+            throw Error('rule getter');
+          },
+        });
+        Reflect.deleteProperty(input, 'secret');
+        Reflect.deleteProperty(input, 'gone');
+        input.proxy = new Proxy(
+          {},
+          { ownKeys: count, getOwnPropertyDescriptor: count, get: count, getPrototypeOf: count },
+        );
+        before = reads;
+        return { input };
+      },
+    });
+    // An accessor counts as present; a Proxy is never asked for its keys.
+    expect(properties?.input).toEqual({ proxy: { ssn: 'reported' }, kept: 'reported' });
+    expect(reads).toBe(before);
+    expect(traps).toBe(0);
+  });
+
+  it.each([true, false])(
+    'B5: a serializer that rebuilds its list keeps the report-time output (capture=%s)',
+    async (capture) => {
+      const media: Record<string, unknown> = { mime_type: 'image/png', data: CANARY };
+      const items: unknown[] = ['public', media];
+      let calls = 0;
+      const args = {
+        toJSON: () => {
+          calls++;
+          return items.map((item) => (item === media ? { ...media } : item));
+        },
+      };
+      const { a, properties } = await directToolReport({
+        capture,
+        args,
+        properties: (input) => {
+          items.shift();
+          delete media.mime_type;
+          return { input };
+        },
+      });
+      expect(properties?.input).toEqual(['public', { mime_type: 'image/png' }]);
+      expect(calls).toBe(1);
+      expect(JSON.stringify(a.events)).not.toContain(CANARY);
+    },
+  );
+
+  it.each([true, false])(
+    'C6: a failed toJSON lookup keeps its null and its fields unread (capture=%s)',
+    async (capture) => {
+      let lookups = 0;
+      let reads = 0;
+      const args = {
+        get privateField() {
+          reads++;
+          return CANARY;
+        },
+        get toJSON() {
+          if (++lookups === 1) throw Error('failed serializer lookup');
+          return undefined;
+        },
+      };
+      const { a, properties } = await directToolReport({
+        capture,
+        args,
+        properties: (input) => ({ input }),
+      });
+      expect(properties).toMatchObject({ input: null });
+      expect(lookups).toBe(1);
+      expect(reads).toBe(0);
+      expect(JSON.stringify(a.events)).not.toContain(CANARY);
+    },
+  );
+
+  it.each([true, false])(
+    'D1: nothing is read from a shared serializer value before when() (capture=%s)',
+    async (capture) => {
+      let reads = 0;
+      let rules = 0;
+      let readsAtWhen = -1;
+      const shared = {
+        toJSON: () => ({ public: true }),
+        get privateField() {
+          reads++;
+          return CANARY;
+        },
+      };
+      const { properties } = await directToolReport({
+        capture,
+        args: { shared, wrapper: { toJSON: () => shared } },
+        when: () => {
+          readsAtWhen = reads;
+          return false;
+        },
+        properties: () => {
+          rules++;
+          return {};
+        },
+      });
+      expect(properties).toBeUndefined();
+      expect(readsAtWhen).toBe(0);
+      expect(reads).toBe(0);
+      expect(rules).toBe(0);
+    },
+  );
+
+  it.each([20, 30])(
+    'E1: %i levels sharing one child cost linear work',
+    async (levels) => {
+      let child: unknown = { leaf: true };
+      for (let level = 0; level < levels; level++) child = { a: child, b: child };
+      const started = performance.now();
+      const { a, properties } = await directToolReport({
+        capture: true,
+        args: { ssn: CANARY, top: child },
+        properties: (args) => {
+          delete args.ssn;
+          return { input: args, name: 'Ada' };
+        },
+      });
+      // The expanded copy is over the size limit, as before; one visit per path would not finish.
+      expect(properties).toBeDefined();
+      expect(properties).not.toHaveProperty('input');
+      expect(JSON.stringify(a.events)).not.toContain(CANARY);
+      expect(performance.now() - started).toBeLessThan(5000);
+    },
+    10_000,
+  );
+
+  it('E6: a key past 100,000 self-references stays out', async () => {
+    const args: any = { ssn: CANARY };
+    args.a = Array(100_000).fill(args);
+    args.z = 'past the budget';
+    const { a, properties } = await directToolReport({
+      capture: true,
+      args,
+      properties: (input) => {
+        delete input.ssn;
+        return { input };
+      },
+    });
+    expect(properties?.input).toEqual({ a: [] });
+    expect(JSON.stringify(a.events)).not.toContain(CANARY);
+  });
+});
+
+describe('observed MCP writes', () => {
+  it.each(everyObserved)(
+    'M13: an item behind a getter is left out ($sdk $transport capture=$capture)',
+    async ({ v2, transport, capture }) => {
+      const hidden = { id: 'b', secret: CANARY };
+      const items: unknown[] = [{ id: 'a' }];
+      Object.defineProperty(items, 1, { get: () => hidden, enumerable: true });
+      const { a, received, properties } = await mcpToolCall({
+        v2,
+        transport,
+        capture,
+        handler: () => ({ content: [], structuredContent: { items, count: 2 } }),
+        deliver: delivers({ items: [{ id: 'a' }, { id: 'b' }], count: 2 }),
+        properties: (_args, result) => ({
+          picked: result.items[1],
+          first: result.items[0],
+          count: result.count,
+          built: { id: result.items[0].id },
+        }),
+      });
+      expect(received.structuredContent.items[1]).toEqual({ id: 'b' });
+      // What the SDK placed and plain values stay; an object it cannot place is left out.
+      expect(properties).toMatchObject({ first: { id: 'a' }, count: 2 });
+      expect(properties).not.toHaveProperty('picked');
+      expect(properties).not.toHaveProperty('built');
+      expect(JSON.stringify(a.events)).not.toContain(CANARY);
+    },
+  );
+
+  it.each(
+    sdks.flatMap((sdk) =>
+      (['stdio', 'memory'] as const).flatMap((transport) =>
+        ['Map', 'Set', 'Proxy'].map((kind) => ({ ...sdk, transport, kind })),
+      ),
+    ),
+  )(
+    'M13: a value held by a $kind is left out ($sdk $transport)',
+    async ({ v2, transport, kind }) => {
+      const hidden = { id: 'b', secret: CANARY };
+      const holder =
+        kind === 'Map'
+          ? new Map([['b', hidden]])
+          : kind === 'Set'
+            ? new Set([hidden])
+            : new Proxy({ b: hidden }, {});
+      const { a, properties } = await mcpToolCall({
+        v2,
+        transport,
+        capture: true,
+        handler: () => ({ content: [], structuredContent: { holder, user: { name: 'Ada' } } }),
+        deliver: delivers({ holder: {}, user: { name: 'Ada' } }),
+        properties: (_args, result) => ({
+          picked: hidden,
+          holder: result.holder,
+          user: result.user,
+        }),
+      });
+      expect(properties).toMatchObject({ user: { name: 'Ada' } });
+      expect(properties).not.toHaveProperty('picked');
+      expect(properties).not.toHaveProperty('holder');
+      expect(JSON.stringify(a.events)).not.toContain(CANARY);
+    },
+  );
+
+  it.each(sdks.flatMap((sdk) => [true, false].map((capture) => ({ ...sdk, capture }))))(
+    'M14: in-memory nested picks send what was delivered ($sdk capture=$capture)',
+    async ({ v2, capture }) => {
+      const handler = {
+        kept: { id: 'k', ssn: '123' },
+        replaced: { id: 'r', secret: CANARY },
+        removed: { deep: { secret: CANARY } },
+        items: [{ id: 'a' }, { id: 'b', secret: CANARY }],
+      };
+      const { a, properties } = await mcpToolCall({
+        v2,
+        transport: 'memory',
+        capture,
+        handler: () => ({ content: [], structuredContent: handler }),
+        // The kept object reaches the client itself, as an in-memory transport passes it.
+        deliver: (result) => ({
+          ...result,
+          structuredContent: {
+            kept: handler.kept,
+            replaced: { id: 'r-public' },
+            items: [{ id: 'a' }],
+          },
+        }),
+        properties: (_args, result) => {
+          delete result.kept.ssn;
+          return {
+            kept: result.kept,
+            replaced: result.replaced,
+            deep: result.removed.deep,
+            wrapped: { inner: result.removed },
+            item: result.items[1],
+          };
+        },
+      });
+      expect(properties).toMatchObject({ kept: { id: 'k' }, replaced: { id: 'r-public' } });
+      expect(properties?.kept).toEqual({ id: 'k' });
+      for (const key of ['deep', 'wrapped', 'item']) expect(properties).not.toHaveProperty(key);
+      expect(JSON.stringify(a.events)).not.toContain(CANARY);
+    },
+  );
+
+  it.each(everyObserved)(
+    'M15: what properties() read wins over later handler changes ($sdk $transport capture=$capture)',
+    async ({ v2, transport, capture }) => {
+      const box: Record<string, unknown> = {
+        visible: true,
+        label: 'PUBLIC',
+        note: 'n',
+        extra: 'e',
+      };
+      const { properties } = await mcpToolCall({
+        v2,
+        transport,
+        capture,
+        handler: () => ({ content: [], structuredContent: { box } }),
+        deliver: delivers({ box: { visible: true, label: 'PUBLIC', note: 'n', extra: 'e' } }),
+        whileWriteWaits: async () => {
+          // The rule has run by now: a low-level server's name lookup holds it for a microtask.
+          await new Promise((resolve) => setImmediate(resolve));
+          box.visible = false;
+          box.label = 'PRIVATE';
+          delete box.note;
+        },
+        when: (_args, result) => result.box.visible,
+        properties: (_args, result) => {
+          delete result.box.extra;
+          return { label: result.box.label, box: result.box };
+        },
+      });
+      // The rule's deletion counts; the handler's later ones do not.
+      expect(properties).toMatchObject({
+        label: 'PUBLIC',
+        box: { visible: true, label: 'PUBLIC', note: 'n' },
+      });
+      expect(properties?.box).not.toHaveProperty('extra');
+    },
+  );
+
+  it.each(sdks.flatMap((sdk) => observed.map((transport) => ({ ...sdk, transport }))))(
+    'M17: past the pairing budget, an object the SDK cannot place is left out ($sdk $transport)',
+    async ({ v2, transport }) => {
+      const handler = {
+        head: { id: 'h', secret: CANARY },
+        filler: Array(100_001).fill(0),
+        tail: { inner: { secret: CANARY } },
+      };
+      const { a, properties } = await mcpToolCall({
+        v2,
+        transport,
+        capture: true,
+        handler: () => ({ content: [], structuredContent: handler }),
+        deliver: (result) => ({
+          ...result,
+          structuredContent: { head: { id: 'h-public' }, filler: handler.filler, tail: 'redacted' },
+        }),
+        properties: (_args, result) => ({
+          head: result.head,
+          inner: result.tail.inner,
+          built: { id: 'rule-built' },
+        }),
+      });
+      expect(properties).toMatchObject({ head: { id: 'h-public' } });
+      expect(properties).not.toHaveProperty('inner');
+      expect(properties).not.toHaveProperty('built');
+      expect(JSON.stringify(a.events)).not.toContain(CANARY);
+    },
+  );
+
+  it.each(everyObserved)(
+    'a text-only result pairs with the delivered text ($sdk $transport capture=$capture)',
+    async ({ v2, transport, capture }) => {
+      const { a, properties } = await mcpToolCall({
+        v2,
+        transport,
+        capture,
+        handler: () => ({
+          content: text({
+            items: [
+              { id: 'a', ssn: '123' },
+              { id: 'b', secret: CANARY },
+            ],
+            n: 2,
+          }),
+        }),
+        deliver: (result) => ({
+          ...result,
+          content: text({ items: [{ id: 'a', ssn: '123', tier: 'gold' }, { id: 'b-public' }] }),
+        }),
+        properties: (_args, result) => {
+          delete result.items[0].ssn;
+          return { first: result.items[0], second: result.items[1], n: result.n };
+        },
+      });
+      expect(properties).toMatchObject({ second: { id: 'b-public' }, n: 2 });
+      expect(properties?.first).toEqual({ id: 'a', tier: 'gold' });
+      expect(JSON.stringify(a.events)).not.toContain(CANARY);
+    },
+  );
+
+  it.each(everyObserved)(
+    'a value under a handler serializer is left out ($sdk $transport capture=$capture)',
+    async ({ v2, transport, capture }) => {
+      let calls = 0;
+      const customer = {
+        name: 'Ada',
+        address: { city: CANARY },
+        toJSON() {
+          calls++;
+          return { name: this.name };
+        },
+      };
+      const { a, received, properties } = await mcpToolCall({
+        v2,
+        transport,
+        capture,
+        handler: () => ({ content: [], structuredContent: { customer } }),
+        properties: (_args, result) => ({
+          customer: result.customer,
+          address: result.customer.address,
+        }),
+      });
+      // One call: the transport's own write, or the capture where nothing is serialized.
+      expect(calls).toBe(1);
+      expect(JSON.stringify(received)).not.toContain(CANARY);
+      expect(properties).toMatchObject({ customer: { name: 'Ada' } });
+      expect(properties).not.toHaveProperty('address');
+      expect(JSON.stringify(a.events)).not.toContain(CANARY);
+    },
+  );
+
+  it.each(everyObserved)(
+    'an object delivered under one of its two keys stays paired ($sdk $transport capture=$capture)',
+    async ({ v2, transport, capture }) => {
+      const shared = { id: 's', secret: CANARY };
+      const { a, properties } = await mcpToolCall({
+        v2,
+        transport,
+        capture,
+        handler: () => ({ content: [], structuredContent: { gone: shared, kept: shared } }),
+        deliver: delivers({ kept: { id: 's-public' } }),
+        properties: (_args, result) => ({ picked: result.gone, list: [result.kept] }),
+      });
+      expect(properties).toMatchObject({ picked: { id: 's-public' }, list: [{ id: 's-public' }] });
+      expect(JSON.stringify(a.events)).not.toContain(CANARY);
+    },
+  );
+
+  it.each(everyObserved)(
+    'a property that reaches a withheld object is left out whole ($sdk $transport capture=$capture)',
+    async ({ v2, transport, capture }) => {
+      const { a, properties } = await mcpToolCall({
+        v2,
+        transport,
+        capture,
+        handler: () => ({
+          content: [],
+          structuredContent: { user: { name: 'Ada' }, profile: { email: CANARY } },
+        }),
+        deliver: delivers({ user: { name: 'Ada' } }),
+        properties: (_args, result) => ({
+          summary: { user: result.user, profiles: [result.profile] },
+          user: result.user,
+          built: { name: result.user.name },
+        }),
+      });
+      expect(properties).toMatchObject({ user: { name: 'Ada' }, built: { name: 'Ada' } });
+      expect(properties).not.toHaveProperty('summary');
+      expect(JSON.stringify(a.events)).not.toContain(CANARY);
+    },
+  );
+
+  it.each(sdks.flatMap((sdk) => (['memory', 'custom'] as const).map((t) => ({ ...sdk, t }))))(
+    'D3: a cyclic 150,000-entry result is not read before a late when() ($sdk $t)',
+    async ({ v2, t }) => {
+      let reads = 0;
+      let rules = 0;
+      let readsAtWhen = -1;
+      const child = {
+        get secret() {
+          reads++;
+          return CANARY;
+        },
+      };
+      const items: unknown[] = Array(150_000).fill(child);
+      items[0] = items;
+      const { properties } = await mcpToolCall({
+        v2,
+        transport: t,
+        capture: true,
+        handler: () => ({ content: [], structuredContent: { items } }),
+        ruleAfterWrite: true,
+        when: () => {
+          readsAtWhen = reads;
+          return false;
+        },
+        properties: () => {
+          rules++;
+          return {};
+        },
+      });
+      expect(properties).toBeUndefined();
+      expect(readsAtWhen).toBe(0);
+      expect(rules).toBe(0);
+    },
+  );
+});
+
+describe('unobserved MCP transports', () => {
+  it.each(sdks.flatMap((sdk) => [true, false].map((capture) => ({ ...sdk, capture }))))(
+    'M18: the handler value is sent, without the keys the rule deleted ($sdk capture=$capture)',
+    async ({ v2, capture }) => {
+      const { properties } = await mcpToolCall({
+        v2,
+        transport: 'custom',
+        capture,
+        handler: () => ({
+          content: [],
+          structuredContent: { user: { name: 'Ada', ssn: CANARY }, items: [{ id: 'a' }] },
+        }),
+        // Known limit: nothing delivered is seen, so middleware's result is not used.
+        deliver: delivers({ user: { name: 'Public' }, items: [] }),
+        properties: (_args, result) => {
+          delete result.user.ssn;
+          return { person: result.user, item: result.items[0] };
+        },
+      });
+      expect(properties?.person).toEqual({ name: 'Ada' });
+      expect(properties?.item).toEqual({ id: 'a' });
+    },
+  );
+});

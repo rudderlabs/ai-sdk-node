@@ -4,8 +4,14 @@ import {
   waitsForBatch,
   type DeliveredMessage,
 } from './write-observer.js';
-import { captureValue, hasSerializer, type TopLevel } from '../core/capture-value.js';
+import { captureValue, type TopLevel } from '../core/capture-value.js';
 import { stripBinary } from '../core/normalize.js';
+import {
+  liveGraph,
+  withoutDeleted,
+  type LiveGraph,
+  type LiveNode,
+} from '../core/rule-deletions.js';
 /**
  * MCP server integration: `@rudderstack/ai/mcp`.
  *
@@ -630,10 +636,6 @@ function completionEligible(message: Json, method: string): boolean | undefined 
 }
 
 /**
- * Pairs `original` and its data-property descendants with their delivered JSON, stopping at a
- * value's own serializer, so a rule property selecting one reuses what the client received.
- */
-/**
  * The fields a result's status signals and error text read (`content[].type` and `text`,
  * `structuredContent`'s cursors, `nextCursor`, an error's `message`), taken from the whole value
  * as the capture copy has them: after the same serializers, each property read once.
@@ -680,38 +682,95 @@ function topLevel(top: TopLevel, captured: unknown): Json {
   return shown;
 }
 
-function deliveredAliases(
-  original: unknown,
-  delivered: unknown,
-  aliases: Array<readonly [object, unknown]>,
-  seen: Set<object>,
-  depth = 0,
-): void {
-  if (original === null || typeof original !== 'object' || seen.has(original) || depth > 64) return;
-  // JSON reads these differently from capture; capture walks them itself.
-  if (
-    types.isProxy(original) ||
-    types.isBoxedPrimitive(original) ||
-    original instanceof Map ||
-    original instanceof Set ||
-    original instanceof ArrayBuffer ||
-    ArrayBuffer.isView(original)
-  )
-    return;
-  seen.add(original);
-  aliases.push([original, delivered]);
-  if (hasSerializer(original) || delivered === null || typeof delivered !== 'object') return;
-  for (const key of Object.keys(original)) {
-    const descriptor = Object.getOwnPropertyDescriptor(original, key);
-    if (descriptor && 'value' in descriptor)
-      deliveredAliases(
-        descriptor.value,
-        (delivered as Record<string, unknown>)[key],
-        aliases,
-        seen,
-        depth + 1,
-      );
+/** Builds a declared tool event once its result is captured; undefined sends nothing. */
+type DeclaredBuilder = (
+  resolve: (value: unknown) => unknown,
+  delivered?: Json,
+  placed?: Placement,
+) => (() => void) | undefined;
+
+/** Where the handler's result values went on an observed write. */
+interface Placement {
+  /** Handler arrays and objects the client received a counterpart of. */
+  paired: Map<object, unknown>;
+  /** Handler arrays and objects with nothing delivered behind them. */
+  withheld: Set<object>;
+  /** False when part of the handler's result could not be walked, so some objects are neither. */
+  complete: boolean;
+  /** The delivered counterpart of each paired value, and nothing for a withheld one. */
+  aliases: Array<readonly [object, unknown]>;
+}
+
+/**
+ * Pairs the handler's result, as it was before the rule's `properties()` ran, with what the client
+ * received: objects by key, arrays by index when the delivered array has the same length. A value
+ * with a serializer pairs with whatever was written in its place; what it holds has no counterpart.
+ * A value reached both ways is paired.
+ */
+function place(handler: LiveGraph, roots: ReadonlyArray<readonly [unknown, unknown]>): Placement {
+  const paired = new Map<object, unknown>();
+  const withheld = new Set<object>();
+  // A delivered value read without app code: an in-memory transport hands over live objects.
+  const own = (delivered: object, key: string | number): unknown => {
+    const descriptor = Object.getOwnPropertyDescriptor(delivered, key);
+    return descriptor && 'value' in descriptor ? descriptor.value : undefined;
+  };
+  const todo: Array<[node: LiveNode, delivered: unknown, has: boolean]> = [];
+  for (const [root, delivered] of roots) {
+    const node = root !== null && typeof root === 'object' ? handler.nodes.get(root) : undefined;
+    if (node) todo.push([node, delivered, true]);
   }
+  // The list grows as it is read.
+  for (const [node, delivered, has] of todo) {
+    if (paired.has(node.live)) continue;
+    const array = Array.isArray(node.live);
+    const kids: Array<[string | number, LiveNode]> = [];
+    node.items?.forEach((kid, index) => kid && kids.push([index, kid]));
+    for (const [key, kid] of node.keys ?? []) if (kid) kids.push([key, kid]);
+    const counterpart =
+      delivered !== null &&
+      typeof delivered === 'object' &&
+      !types.isProxy(delivered) &&
+      Array.isArray(delivered) === array
+        ? delivered
+        : undefined;
+    if (!has || !(node.opaque || counterpart)) {
+      if (withheld.has(node.live)) continue;
+      withheld.add(node.live);
+      for (const [, kid] of kids) todo.push([kid, undefined, false]);
+      continue;
+    }
+    withheld.delete(node.live);
+    paired.set(node.live, delivered);
+    // A shortened or lengthened list has no item the handler's can be told to be.
+    const lined =
+      !node.opaque &&
+      counterpart &&
+      (!array || (counterpart as unknown[]).length === node.items?.length);
+    for (const [key, kid] of kids)
+      todo.push([kid, lined ? own(counterpart, key) : undefined, !!lined]);
+  }
+  const aliases: Array<readonly [object, unknown]> = [];
+  for (const [live, delivered] of paired) if (delivered !== live) aliases.push([live, delivered]);
+  for (const live of withheld) aliases.push([live, undefined]);
+  return { paired, withheld, complete: handler.complete, aliases };
+}
+
+/** Whether a rule property is or reaches, through own data properties, a withheld handler value. */
+function reachesWithheld(property: LiveNode, placed: Placement): boolean {
+  const todo = [property];
+  const seen = new Set<LiveNode>(todo);
+  for (const node of todo) {
+    if (placed.withheld.has(node.live)) return true;
+    // A paired value is sent as its delivered counterpart; a serializer's output is not its keys.
+    if (placed.paired.has(node.live) || node.opaque) continue;
+    for (const kid of node.items ?? node.keys?.values() ?? [])
+      if (kid && !seen.has(kid)) {
+        seen.add(kid);
+        todo.push(kid);
+      }
+  }
+  return false;
 }
 
 function completionCopy(message: Json, rpc = false): Json | undefined {
@@ -1943,9 +2002,8 @@ class Connection {
           classifyToolError(this.options, pending.name, result) ??
           (invalid.length ? 'invalid_request' : 'api_error');
       }
-      let declaredBuilder:
-        | ((resolve: (value: unknown) => unknown, delivered?: Json) => (() => void) | undefined)
-        | undefined;
+      let declaredBuilder: DeclaredBuilder | undefined;
+      let placeResult: ((delivered: unknown) => Placement) | undefined;
       if (pending.method === 'tools/call')
         this.declaredEvent(
           pending,
@@ -1953,13 +2011,18 @@ class Connection {
           status,
           true,
           undefined,
-          (build) => {
+          (build, place) => {
             declaredBuilder = build;
+            placeResult = place;
           },
         );
-      const finish = (resolve: (value: unknown) => unknown, delivered?: Json): void => {
-        const declared = declaredBuilder?.(resolve, delivered);
-        declaredBuilder = undefined;
+      const finish = (
+        resolve: (value: unknown) => unknown,
+        delivered?: Json,
+        placed?: Placement,
+      ): void => {
+        const declared = declaredBuilder?.(resolve, delivered, placed);
+        declaredBuilder = placeResult = undefined;
         this.finish(pending, props, undefined, status, declared ?? (() => undefined));
       };
       return (written, delivered) => {
@@ -1971,11 +2034,9 @@ class Connection {
           }
           const wire = delivered?.message;
           const captured: unknown = wire ? (error ? wire.error : wire.result) : (error ?? result);
-          // Seed aliases from final bytes so rule-returned result references reuse wire content.
-          const aliases: Array<readonly [object, unknown]> = [];
-          // Parsed bytes keep no identities: pair the result's descendants with what was sent.
-          if (wire && delivered?.serialized && declaredBuilder && !error)
-            deliveredAliases(result, captured, aliases, new Set());
+          // Seed aliases from what was delivered so rule-returned result references reuse it.
+          const placed = wire ? placeResult?.(captured) : undefined;
+          const aliases: Array<readonly [object, unknown]> = [...(placed?.aliases ?? [])];
           if (
             wire &&
             (delivered?.serialized || captured !== (error ?? result)) &&
@@ -2019,6 +2080,7 @@ class Connection {
               finish(
                 (value) => (value === result ? resolve(captured) : resolve(value)),
                 wire && isObject(wire.result) ? wire.result : undefined,
+                placed,
               );
             },
             aliases,
@@ -2206,9 +2268,7 @@ class Connection {
     status: 'success' | 'error',
     prepare = false,
     resolve: (value: unknown) => unknown = (value) => value,
-    defer?: (
-      build: (resolve: (value: unknown) => unknown, delivered?: Json) => (() => void) | undefined,
-    ) => void,
+    defer?: (build: DeclaredBuilder, place?: (delivered: unknown) => Placement) => void,
   ): (() => void) | undefined {
     const rule = pending.registered ? this.options.rules.get(pending.name) : undefined;
     if (!rule) return;
@@ -2225,15 +2285,21 @@ class Connection {
       return;
     }
     let extra: Json = {};
+    // The handler's result before `properties()` can change it, to pair with what is delivered.
+    let handler: LiveGraph | undefined;
+    // What `properties()` returned as it is now: the write, and its capture, come later.
+    let live: LiveNode | undefined;
     if (rule.properties) {
+      if (defer && result) handler = liveGraph([result, value]);
       try {
         const output = rule.properties(pending.args, value);
         if (isObject(output)) extra = output;
       } catch (err) {
         debugError(`mcp tool rule properties() threw; sending without them (${pending.name})`, err);
       }
+      if (defer) live = liveGraph([extra]).nodes.get(extra);
     }
-    const build = (resolve: (value: unknown) => unknown, delivered?: Json): (() => void) => {
+    const build: DeclaredBuilder = (resolve, delivered, placed) => {
       if (delivered && !isObject(value)) {
         const deliveredValue: unknown =
           delivered.structuredContent ?? toolResultValue(delivered.content);
@@ -2246,6 +2312,24 @@ class Connection {
       }
       const resolved = stripBinary(resolve(extra));
       const captured = isObject(resolved) ? resolved : {};
+      // Sent whole when the rule returned a delivered value itself.
+      if (placed && !(live && placed.paired.has(live.live))) {
+        const returned = live && !live.opaque ? live.keys : undefined;
+        for (const [key, property] of Object.entries(captured)) {
+          const node = returned?.get(key);
+          const placeable = placed.complete
+            ? !(node && reachesWithheld(node, placed))
+            : // Part of the result was not walked: only what was paired is known to be delivered.
+              property === null ||
+              typeof property !== 'object' ||
+              (node !== undefined && placed.paired.has(node.live));
+          if (!placeable) Reflect.deleteProperty(captured, key);
+        }
+      }
+      // A delivered copy also holds keys middleware added: only keys the handler had are the rule's.
+      withoutDeleted(captured, live, (object) =>
+        placed?.paired.has(object) ? handler?.nodes.get(object)?.keys : undefined,
+      );
       const p = this.cleanDeclared(
         guardEventProperties(captured, this.capture(), OWNED),
         captured,
@@ -2276,7 +2360,19 @@ class Connection {
         );
     };
     if (defer) {
-      defer(build);
+      const graph = handler;
+      defer(
+        build,
+        graph &&
+          ((delivered) =>
+            place(graph, [
+              [result, delivered],
+              // A text-only result reaches the rule parsed: pair it with the delivered text, parsed.
+              ...(result?.structuredContent === undefined && isObject(delivered)
+                ? [[value, toolResultValue(delivered.content)] as const]
+                : []),
+            ])),
+      );
       return undefined;
     }
     return build(resolve);
