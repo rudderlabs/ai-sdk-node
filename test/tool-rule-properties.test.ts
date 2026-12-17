@@ -1,5 +1,12 @@
 /* eslint-disable @typescript-eslint/no-explicit-any -- live tool values of any shape */
+import { once } from 'node:events';
+import { PassThrough } from 'node:stream';
+import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { describe, expect, it, vi } from 'vitest';
+import { wrapMcpServer } from '../src/mcp/index.ts';
+import { resetMcpMemory } from '../src/mcp/memory.ts';
+import { setup } from './helpers.ts';
 import {
   assertToolRuleCaseKnown,
   CANARY,
@@ -310,6 +317,182 @@ describe('direct reports', () => {
 });
 
 describe('observed MCP writes', () => {
+  it('keeps the rule bag serializer on incomplete placement', async () => {
+    const toJSON = vi.fn(() => ({ value: 'MASKED' }));
+    const { properties } = await mcpToolCall({
+      v2: false,
+      transport: 'memory',
+      capture: true,
+      handler: () => ({ content: [], structuredContent: { map: new Map() } }),
+      properties: () => ({ value: CANARY, toJSON }),
+    });
+    expect(properties?.value).toBe('MASKED');
+    expect(toJSON).toHaveBeenCalledTimes(1);
+  });
+
+  it('withholds containers held by named array properties', async () => {
+    const list = Object.assign([{ id: 1 }], { hidden: { secret: CANARY } });
+    const { properties } = await mcpToolCall({
+      v2: false,
+      transport: 'stdio',
+      capture: true,
+      handler: () => ({ content: [], structuredContent: { list } }),
+      properties: (_args, result) => ({ hidden: result.list.hidden }),
+    });
+    expect(properties).not.toHaveProperty('hidden');
+  });
+
+  it('strips media payloads from an in-memory delivered serializer capture', async () => {
+    const toJSON = vi.fn(() => ({ data: CANARY }));
+    const { properties } = await mcpToolCall({
+      v2: false,
+      transport: 'memory',
+      capture: true,
+      handler: () => ({ content: [], structuredContent: { label: 'original' } }),
+      deliver: (result) => ({
+        ...result,
+        structuredContent: { type: 'image', data: CANARY, toJSON },
+      }),
+      properties: (_args, result) => ({ payload: result }),
+    });
+    expect(properties?.payload).toEqual({ type: 'image' });
+    expect(toJSON).toHaveBeenCalledTimes(1);
+  });
+
+  it('runs a rejecting when() before reading the stdio transport', async () => {
+    const order: string[] = [];
+    const analytics = setup();
+    const server = new McpServer({ name: 'stdio-rule-order', version: '1' });
+    server.registerTool('lookup', {}, () => ({ content: [] }));
+    wrapMcpServer(server, {
+      eventRules: {
+        tools: {
+          lookup: {
+            event: 'looked_up',
+            when: () => {
+              order.push('when');
+              return false;
+            },
+            properties: () => ({}),
+          },
+        },
+      },
+    });
+    const input = new PassThrough();
+    const output = new PassThrough();
+    const transport = new StdioServerTransport(input, output);
+    try {
+      await server.connect(transport);
+      Object.defineProperty(transport, '_stdout', {
+        get() {
+          order.push('read');
+          return output;
+        },
+      });
+      const written = once(output, 'data');
+      input.write('{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"lookup"}}\n');
+      await written;
+      expect(order).toEqual(['when', 'read', 'read']);
+      expect(analytics.named('looked_up')).toHaveLength(0);
+    } finally {
+      await server.close();
+      resetMcpMemory();
+    }
+  });
+
+  it('bounds descriptor reads on an incomplete 150,000-key rule bag', async () => {
+    const paired = { label: 'known' };
+    const bag: Record<string, unknown> = Object.fromEntries(
+      Array.from({ length: 150_000 }, (_, index) => [`key${index}`, index]),
+    );
+    bag.key149999 = paired;
+    const descriptor = Object.getOwnPropertyDescriptor;
+    let reads = 0;
+    const spy = vi.spyOn(Object, 'getOwnPropertyDescriptor').mockImplementation((owner, key) => {
+      if (owner === bag) reads++;
+      return descriptor(owner, key);
+    });
+    try {
+      const { properties } = await mcpToolCall({
+        v2: false,
+        transport: 'memory',
+        capture: true,
+        handler: () => ({ content: [], structuredContent: { paired, map: new Map() } }),
+        properties: () => bag,
+      });
+      expect(reads).toBeLessThan(210_000);
+      expect(properties).not.toHaveProperty('key149999');
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('checks placement once for 1,000 aliases of a shared 2,000-node chain', async () => {
+    const withheld = { secret: CANARY };
+    const shared = Array.from({ length: 1_999 }).reduce<object>((next) => ({ next }), withheld);
+    const aliases = Object.fromEntries(
+      Array.from({ length: 1_000 }, (_, index) => [`alias${index}`, shared]),
+    );
+    const has = Set.prototype.has;
+    let visits = 0;
+    const spy = vi.spyOn(Set.prototype, 'has').mockImplementation(function (
+      this: Set<unknown>,
+      value,
+    ) {
+      if (value === withheld) visits++;
+      return has.call(this, value);
+    });
+    try {
+      const { properties } = await mcpToolCall({
+        v2: false,
+        transport: 'memory',
+        capture: true,
+        handler: () => ({ content: [], structuredContent: { withheld } }),
+        deliver: delivers({}),
+        properties: () => aliases,
+      });
+      expect(properties).not.toHaveProperty('alias0');
+      expect(visits).toBeLessThan(10);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('withholds wrappers around omitted handler serializers', async () => {
+    const { properties } = await mcpToolCall({
+      v2: false,
+      transport: 'memory',
+      capture: true,
+      handler: () => ({ content: [], structuredContent: { child: { toJSON: () => CANARY } } }),
+      deliver: delivers({}),
+      properties: (_args, result) => ({ wrapped: { label: 'keep', child: result.child } }),
+    });
+    expect(properties).not.toHaveProperty('wrapped');
+  });
+
+  it('parses delivered scalar text once for the rule, not for a placement root', async () => {
+    const parse = JSON.parse;
+    let parses = 0;
+    const spy = vi.spyOn(JSON, 'parse').mockImplementation((input: string) => {
+      if (input === '7219') parses++;
+      return parse(input) as unknown;
+    });
+    try {
+      const { properties } = await mcpToolCall({
+        v2: false,
+        transport: 'memory',
+        capture: true,
+        handler: () => ({ content: text(10) }),
+        deliver: () => ({ content: text(7219) }),
+        properties: (_args, result) => ({ value: result }),
+      });
+      expect(properties?.value).toBe(7219);
+      expect(parses).toBe(1);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
   it('pairs with serialized memory replacements and withholds the original descendants', async () => {
     let calls = 0;
     const { a, properties } = await mcpToolCall({

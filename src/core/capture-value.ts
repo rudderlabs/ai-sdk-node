@@ -264,7 +264,7 @@ export function captureValue<T = unknown>(
     walkFailed: boolean,
     /** Reads the top-level fields of the whole value as the copy has them, without copying it. */
     top: TopLevel,
-    alias: (value: object, delivered: unknown, serialized?: boolean) => void,
+    alias: (value: object, delivered: unknown, isCaptured?: boolean) => void,
   ) => T,
   captured: ReadonlyArray<readonly [object, unknown]> | WeakMap<object, unknown> = [],
   remembered?: WeakMap<object, unknown>,
@@ -279,9 +279,11 @@ export function captureValue<T = unknown>(
   const path = new Set<object>();
   let aliases: Map<object, unknown> | undefined;
   let resolvingAlias = false;
-  const alias = (value: object, delivered: unknown, serialized = false): void => {
-    if (serialized) memo.set(value, { value: delivered, json: delivered });
-    else (aliases ??= new Map()).set(value, delivered);
+  const alias = (value: object, delivered: unknown, isCaptured = false): void => {
+    if (isCaptured) {
+      aliases?.delete(value);
+      memo.set(value, { value: delivered, json: delivered });
+    } else (aliases ??= new Map()).set(value, delivered);
   };
   const { once: readOnce, recall } = propertyReads();
   let walkFailed = false;

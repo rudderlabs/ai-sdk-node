@@ -752,27 +752,47 @@ function place(handler: LiveGraph, roots: ReadonlyArray<readonly [unknown, unkno
       (!array || (counterpart as unknown[]).length === node.items?.length);
     for (const [key, kid] of node.items?.entries() ?? node.keys ?? []) {
       if (!budget.take()) break;
-      if (kid) todo.push([kid, lined ? own(counterpart, key) : undefined, !!lined]);
+      if (kid) {
+        const child = lined ? own(counterpart, key) : undefined;
+        todo.push([kid, child, child !== undefined]);
+      }
+    }
+    for (const kid of node.unwritten ?? []) {
+      if (!budget.take()) break;
+      todo.push([kid, undefined, false]);
     }
   }
   return { paired, withheld, complete: handler.complete && !budget.cut, serialized };
 }
 
-/** Whether a rule property is or reaches, through own data properties, a withheld handler value. */
-function reachesWithheld(property: LiveNode, placed: Placement): boolean {
-  const todo = [property];
-  const seen = new Set<LiveNode>(todo);
+/** Finds the rule values that reach a withheld handler value, visiting shared nodes once. */
+function reachingWithheld(
+  properties: Iterable<LiveNode | undefined>,
+  placed: Placement,
+): Set<LiveNode> {
+  const todo: LiveNode[] = [];
+  const parents = new Map<LiveNode, LiveNode[]>();
+  const withheld = new Set<LiveNode>();
+  const enqueue = (node: LiveNode, parent?: LiveNode): void => {
+    let known = parents.get(node);
+    if (!known) {
+      parents.set(node, (known = []));
+      todo.push(node);
+    }
+    if (parent) known.push(parent);
+  };
+  for (const node of properties) if (node) enqueue(node);
   for (const node of todo) {
-    if (placed.withheld.has(node.live)) return true;
+    if (placed.withheld.has(node.live)) {
+      withheld.add(node);
+      continue;
+    }
     // A paired value is sent as its delivered counterpart; a serializer's output is not its keys.
     if (placed.paired.has(node.live) || node.opaque) continue;
-    for (const kid of node.items ?? node.keys?.values() ?? [])
-      if (kid && !seen.has(kid)) {
-        seen.add(kid);
-        todo.push(kid);
-      }
+    for (const kid of node.items ?? node.keys?.values() ?? []) if (kid) enqueue(kid, node);
   }
-  return false;
+  for (const node of withheld) for (const parent of parents.get(node) ?? []) withheld.add(parent);
+  return withheld;
 }
 
 function completionCopy(message: Json, rpc = false): Json | undefined {
@@ -1764,7 +1784,7 @@ class Connection {
   }
 
   /** Handles one message to the client; returns the message to send instead, if changed. */
-  outgoingMessage(message: Json, mayObserve: boolean): Json | undefined {
+  outgoingMessage(message: Json, mayObserve: () => boolean): Json | undefined {
     if ('id' in message && !('method' in message)) return this.response(message, mayObserve);
     if (message.method === 'elicitation/create' && 'id' in message) {
       const ctx = requestStore.getStore();
@@ -1810,7 +1830,7 @@ class Connection {
     return undefined;
   }
 
-  private response(message: Json, mayObserve: boolean): Json | undefined {
+  private response(message: Json, mayObserve: () => boolean): Json | undefined {
     const responseId: unknown = message.id;
     const id = idKey(responseId);
     this.seenAnswered(id, isObject(message.result));
@@ -1891,7 +1911,7 @@ class Connection {
           pending,
           copy ?? message,
           question,
-          mayObserve && (writeResult === undefined || observer.message !== undefined),
+          () => (writeResult === undefined || observer.message !== undefined) && mayObserve(),
         );
         if (writeResult !== undefined) {
           capture(writeResult, observer);
@@ -1985,7 +2005,7 @@ class Connection {
     pending: Pending,
     message: Json,
     question: InputQuestion | undefined,
-    mayObserve: boolean,
+    mayObserve: () => boolean,
   ): (written: boolean, delivered?: DeliveredMessage) => void {
     const run = (): ((written: boolean, delivered?: DeliveredMessage) => void) => {
       const error = isObject(message.error) ? message.error : undefined;
@@ -2067,31 +2087,36 @@ class Connection {
                   'error_message',
                   errorMessage(error ? { error: shown } : { result: shown }),
                 );
-              const deliveredText = (): unknown => {
+              let deliveredText: { value: unknown } | undefined;
+              const readDeliveredText = (): unknown => {
+                if (deliveredText) return deliveredText.value;
                 const parsed = toolResultValue(shown.content);
-                return parsed === shown.content && isObject(captured)
-                  ? top.read(captured, 'content')
-                  : parsed;
+                const value =
+                  parsed === shown.content && isObject(captured)
+                    ? top.read(captured, 'content')
+                    : parsed;
+                deliveredText = { value };
+                return value;
               };
-              const placed = wire ? placeResult?.(captured, deliveredText) : undefined;
+              const placed = wire ? placeResult?.(captured, readDeliveredText) : undefined;
               for (const [live, counterpart] of placed?.paired ?? [])
                 if (live !== counterpart) alias(live, counterpart, delivered?.serialized);
               for (const live of placed?.withheld ?? [])
                 alias(live, undefined, delivered?.serialized);
               if (wire && (delivered?.serialized || captured !== (error ?? result))) {
-                alias(error ?? result, captured, delivered?.serialized);
+                alias(error ?? result, captured, true);
                 for (const key of ['structuredContent', 'content']) {
                   const original: unknown = completionProperty(result, key)?.value;
                   if (isObject(original)) {
                     const counterpart = isObject(captured) ? top.read(captured, key) : undefined;
-                    alias(original, counterpart ?? null, delivered?.serialized);
+                    alias(original, counterpart ?? null, true);
                   }
                 }
               }
               finish(
                 (value) => (value === result ? resolve(captured) : resolve(value)),
                 wire && !error && isObject(captured)
-                  ? () => top.read(captured, 'structuredContent') ?? deliveredText()
+                  ? () => top.read(captured, 'structuredContent') ?? readDeliveredText()
                   : undefined,
                 placed,
               );
@@ -2284,12 +2309,13 @@ class Connection {
       build: DeclaredBuilder,
       place?: (delivered: unknown, deliveredText: () => unknown) => Placement,
     ) => void,
-    mayObserve = false,
+    mayObserve?: () => boolean,
   ): (() => void) | undefined {
     const rule = pending.registered ? this.options.rules.get(pending.name) : undefined;
     if (!rule) return;
     const structured: unknown = result?.structuredContent;
-    const value = structured === undefined ? toolResultValue(result?.content) : structured;
+    const content: unknown = structured === undefined ? result?.content : undefined;
+    const value = structured === undefined ? toolResultValue(content) : structured;
     try {
       if (rule.when && !rule.when(pending.args, value)) return;
     } catch (err) {
@@ -2302,7 +2328,7 @@ class Connection {
     // What `properties()` returned as it is now: the write, and its capture, come later.
     let live: LiveNode | undefined;
     if (rule.properties) {
-      if (mayObserve && result) handler = liveGraph([result, value]);
+      if (result && mayObserve?.()) handler = liveGraph([result, value]);
       try {
         const output = rule.properties(pending.args, value);
         if (isObject(output)) extra = output;
@@ -2312,22 +2338,30 @@ class Connection {
       if (defer) live = liveGraph([extra]).nodes.get(extra);
     }
     const build: DeclaredBuilder = (resolve, delivered, placed) => {
-      if (placed && !placed.complete && !(live && placed.paired.has(live.live))) {
-        extra = Object.fromEntries(
-          (types.isProxy(extra) ? [] : Object.keys(extra)).flatMap((key) => {
+      const paired = placed?.paired.has(extra);
+      const opaque = live ? live.opaque : !types.isProxy(extra) && serializes(extra);
+      if (placed?.withheld.has(extra)) extra = {};
+      else if (placed && !placed.complete && !paired && !opaque) {
+        const prototype: unknown = types.isProxy(extra) ? undefined : Object.getPrototypeOf(extra);
+        const entries: Array<[string, unknown]> = [];
+        if (prototype === null || prototype === Object.prototype) {
+          const budget = new Budget();
+          for (const key of Object.keys(extra)) {
+            if (!budget.take()) break;
             const descriptor = Object.getOwnPropertyDescriptor(extra, key);
-            if (!descriptor || !Object.hasOwn(descriptor, 'value')) return [];
+            if (!descriptor || !Object.hasOwn(descriptor, 'value')) continue;
             const property: unknown = descriptor.value;
             const placeable =
               property === null ||
               (typeof property === 'object'
                 ? placed.paired.has(property)
                 : typeof property !== 'function');
-            return placeable ? [[key, property]] : [];
-          }),
-        );
+            if (placeable) entries.push([key, property]);
+          }
+        }
+        extra = Object.fromEntries(entries);
       }
-      if (delivered && !isObject(value)) {
+      if (delivered && !isObject(value) && !opaque) {
         const deliveredValue = delivered();
         extra = Object.fromEntries(
           Object.entries(extra).map(([key, property]) => [
@@ -2339,12 +2373,15 @@ class Connection {
       const resolved = stripBinary(resolve(extra));
       const captured = isObject(resolved) ? resolved : {};
       // Sent whole when the rule returned a delivered value itself.
-      if (placed?.complete && !(live && placed.paired.has(live.live))) {
-        const returned = live && !live.opaque ? live.keys : undefined;
-        for (const key of Object.keys(captured)) {
-          const node = returned?.get(key);
-          if (node && reachesWithheld(node, placed)) Reflect.deleteProperty(captured, key);
-        }
+      if (placed?.complete && !paired && !opaque && live?.keys && placed.withheld.size) {
+        const keys = live.keys;
+        const entries = Object.keys(captured).map((key) => [key, keys.get(key)] as const);
+        const withheld = reachingWithheld(
+          entries.map(([, node]) => node),
+          placed,
+        );
+        for (const [key, node] of entries)
+          if (node && withheld.has(node)) Reflect.deleteProperty(captured, key);
       }
       // A delivered copy also holds keys middleware added: only keys the handler had are the rule's.
       withoutDeleted(captured, live, (object) => {
@@ -2389,7 +2426,11 @@ class Connection {
             place(graph, [
               [result, delivered],
               // A text-only result reaches the rule parsed: pair it with the delivered text, parsed.
-              ...(structured === undefined && isObject(delivered)
+              ...(structured === undefined &&
+              value !== content &&
+              value !== null &&
+              typeof value === 'object' &&
+              isObject(delivered)
                 ? [[value, deliveredText()] as const]
                 : []),
             ])),
@@ -2729,13 +2770,16 @@ function hookTransport(wrapped: Wrapped, transport: McpTransportLike, started: b
   const originalSend = transport.send.bind(transport);
   const conn = new Connection(wrapped, transport, originalSend);
   transport.send = (message: unknown, options?: unknown) => {
-    const mayObserve = safe(() => observeTransportWrites(transport), 'mcp') === true;
+    let observed: boolean | undefined;
+    const mayObserve = () =>
+      (observed ??= safe(() => observeTransportWrites(transport), 'mcp') === true);
     const replaced = isObject(message)
       ? safe(() => conn.outgoingMessage(message, mayObserve))
       : undefined;
     const outgoing = replaced ?? message;
     const observer = conn.writeObserver(outgoing);
     try {
+      mayObserve();
       const promise = observer
         ? withWriteObservation(observer, () => originalSend(outgoing, options))
         : withWriteObservation({ id: undefined, others: conn.observations }, () =>

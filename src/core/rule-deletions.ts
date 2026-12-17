@@ -10,6 +10,8 @@ export interface LiveNode {
   keys?: Map<string, LiveNode | undefined>;
   /** An array's containers by index. */
   items?: Array<LiveNode | undefined>;
+  /** Containers held by non-index array properties, which are not written. */
+  unwritten?: LiveNode[];
 }
 
 export interface LiveGraph {
@@ -58,7 +60,7 @@ export function liveGraph(roots: readonly unknown[], budget = new Budget()): Liv
     queue.push(added);
     return added;
   };
-  const held = (owner: object, key: string | number): LiveNode | undefined | null => {
+  const held = (owner: object, key: PropertyKey): LiveNode | undefined | null => {
     const descriptor = Object.getOwnPropertyDescriptor(owner, key);
     // A hole or a key set to undefined is not there, as in JSON.
     if (!descriptor || ('value' in descriptor && descriptor.value === undefined)) return null;
@@ -83,6 +85,17 @@ export function liveGraph(roots: readonly unknown[], budget = new Budget()): Liv
         items.push(held(live, i) ?? undefined);
       }
       next.items = items;
+      for (const key of Reflect.ownKeys(live)) {
+        const index = typeof key === 'string' ? Number(key) : NaN;
+        if (
+          key === 'length' ||
+          (Number.isInteger(index) && index >= 0 && index < items.length && String(index) === key)
+        )
+          continue;
+        if (!spend()) return graph;
+        const child = held(live, key);
+        if (child) (next.unwritten ??= []).push(child);
+      }
     } else {
       const keys = new Map<string, LiveNode | undefined>();
       for (const key of Object.keys(live)) {
