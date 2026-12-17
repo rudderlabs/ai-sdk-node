@@ -1,5 +1,5 @@
 /* eslint-disable @typescript-eslint/no-explicit-any -- live tool values of any shape */
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   assertToolRuleCaseKnown,
   CANARY,
@@ -310,6 +310,130 @@ describe('direct reports', () => {
 });
 
 describe('observed MCP writes', () => {
+  it('pairs with serialized memory replacements and withholds the original descendants', async () => {
+    let calls = 0;
+    const { a, properties } = await mcpToolCall({
+      v2: false,
+      transport: 'memory',
+      capture: true,
+      handler: () => ({
+        content: [],
+        structuredContent: { customer: { address: { secret: CANARY } } },
+      }),
+      deliver: (result) => ({
+        ...result,
+        structuredContent: {
+          customer: {
+            secret: CANARY,
+            address: { secret: CANARY },
+            toJSON() {
+              calls++;
+              return { name: 'Ada' };
+            },
+          },
+        },
+      }),
+      properties: (_args, result) => ({
+        customer: result.customer,
+        address: result.customer.address,
+      }),
+    });
+    expect(properties?.customer).toEqual({ name: 'Ada' });
+    expect(properties).not.toHaveProperty('address');
+    expect(JSON.stringify(a.events)).not.toContain(CANARY);
+    expect(calls).toBe(1);
+  });
+
+  it('does not resolve an unplaced serializer beyond the pairing budget', async () => {
+    let calls = 0;
+    const inner = { toJSON: () => (++calls === 1 ? 'MASKED' : CANARY) };
+    const { received, properties } = await mcpToolCall({
+      v2: false,
+      transport: 'stdio',
+      capture: true,
+      handler: () => ({
+        content: [],
+        structuredContent: { filler: Array(100_001).fill(0), outer: { inner } },
+      }),
+      properties: () => ({ inner, scalar: 'kept' }),
+    });
+    expect(received.structuredContent.outer.inner).toBe('MASKED');
+    expect(calls).toBe(1);
+    expect(properties).toMatchObject({ scalar: 'kept' });
+    expect(properties).not.toHaveProperty('inner');
+  });
+
+  it('does not enumerate an already-withheld shared list again', async () => {
+    const shared = Array(400).fill({ name: 'Ada' });
+    const forEach = Array.prototype.forEach;
+    let visits = 0;
+    const spy = vi.spyOn(Array.prototype, 'forEach').mockImplementation(function (
+      this: unknown[],
+      callback,
+      thisArg,
+    ) {
+      if (this.length === shared.length && (this[0] as { live?: unknown })?.live === shared[0])
+        visits++;
+      forEach.call(this, callback, thisArg);
+    });
+    try {
+      const { properties } = await mcpToolCall({
+        v2: false,
+        transport: 'memory',
+        capture: true,
+        handler: () => ({ content: [], structuredContent: { removed: Array(400).fill(shared) } }),
+        deliver: delivers({}),
+        properties: () => ({ shared, scalar: 'kept' }),
+      });
+      expect(properties).toMatchObject({ scalar: 'kept' });
+      expect(properties).not.toHaveProperty('shared');
+      expect(visits).toBeLessThanOrEqual(1);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('reads delivered text once and pairs with its parsed value', async () => {
+    let reads = 0;
+    const { properties } = await mcpToolCall({
+      v2: false,
+      transport: 'memory',
+      capture: true,
+      handler: () => ({ content: text({ name: 'Ada' }) }),
+      deliver: () => ({
+        content: [
+          {
+            type: 'text',
+            get text() {
+              reads++;
+              return '{"name":"Ada","added":true}';
+            },
+          },
+        ],
+      }),
+      properties: (_args, result) => ({ person: result }),
+    });
+    expect(properties?.person).toEqual({ name: 'Ada', added: true });
+    expect(reads).toBe(1);
+  });
+
+  it('marks pairing incomplete when a shared list exhausts the visit budget', async () => {
+    const shared = Array(55_000).fill(0);
+    const { properties } = await mcpToolCall({
+      v2: false,
+      transport: 'memory',
+      capture: true,
+      handler: () => ({
+        content: [],
+        structuredContent: { removed: { shared }, kept: { shared } },
+      }),
+      deliver: (result) => ({ ...result, structuredContent: { kept: { shared } } }),
+      properties: () => ({ built: { name: 'Ada' }, scalar: 'kept' }),
+    });
+    expect(properties).toMatchObject({ scalar: 'kept' });
+    expect(properties).not.toHaveProperty('built');
+  });
+
   it.each(everyObserved)(
     'M13: an item behind a getter is left out ($sdk $transport capture=$capture)',
     async ({ v2, transport, capture }) => {
@@ -621,6 +745,33 @@ describe('observed MCP writes', () => {
 });
 
 describe('unobserved MCP transports', () => {
+  it('does not enumerate the handler result before the rule properties callback', async () => {
+    const customer = { name: 'Ada' };
+    const keys = Object.keys;
+    let walks = 0;
+    let beforeProperties = -1;
+    const spy = vi.spyOn(Object, 'keys').mockImplementation((value) => {
+      if (value === customer) walks++;
+      return keys(value);
+    });
+    try {
+      const { properties } = await mcpToolCall({
+        v2: false,
+        transport: 'custom',
+        capture: true,
+        handler: () => ({ content: [], structuredContent: { customer } }),
+        properties: () => {
+          beforeProperties = walks;
+          return { customer };
+        },
+      });
+      expect(properties?.customer).toEqual({ name: 'Ada' });
+      expect(beforeProperties).toBe(0);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
   it.each(sdks.flatMap((sdk) => [true, false].map((capture) => ({ ...sdk, capture }))))(
     'M18: the handler value is sent, without the keys the rule deleted ($sdk capture=$capture)',
     async ({ v2, capture }) => {

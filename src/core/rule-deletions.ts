@@ -20,13 +20,17 @@ export interface LiveGraph {
 }
 
 /** Whether capture would call a serializer of `value`. A Proxy in its prototype chain is not asked. */
-function serializes(value: object): boolean {
+export function serializes(value: object): boolean {
   for (
     let owner: object | null = value;
     owner && owner !== Object.prototype;
     owner = Object.getPrototypeOf(owner) as object | null
-  )
-    if (types.isProxy(owner) || Object.hasOwn(owner, 'toJSON')) return true;
+  ) {
+    if (types.isProxy(owner)) return true;
+    const descriptor = Object.getOwnPropertyDescriptor(owner, 'toJSON');
+    if (descriptor)
+      return !Object.hasOwn(descriptor, 'value') || typeof descriptor.value === 'function';
+  }
   return false;
 }
 
@@ -42,7 +46,7 @@ export function liveGraph(roots: readonly unknown[], budget = new Budget()): Liv
     if (value === null || typeof value !== 'object') return undefined;
     const known = graph.nodes.get(value);
     if (known) return known;
-    if (types.isProxy(value) || value instanceof Map || value instanceof Set) {
+    if (types.isProxy(value) || types.isMap(value) || types.isSet(value)) {
       graph.complete = false;
       return undefined;
     }
@@ -96,23 +100,25 @@ export function liveGraph(roots: readonly unknown[], budget = new Budget()): Liv
  * Removes from `copy` the object keys the rule deleted: those `live` no longer has. Only removes,
  * so the result never holds more than `copy`. Stops, leaving the copy as it is, at a serializer's
  * output, a scalar, a type mismatch and an array of another length. `had` names the keys a live
- * object had before the rule ran, when its copy may hold keys it never had.
+ * object had before the rule ran, when its copy may hold keys it never had. `null` stops the walk
+ * at a delivered serializer's output.
  *
  * Changes `copy` in place: pass a tree nothing else holds (`stripBinary` returns one).
  */
 export function withoutDeleted(
   copy: unknown,
   live: LiveNode | undefined,
-  had?: (live: object) => ReadonlyMap<string, unknown> | undefined,
+  had?: (live: object) => ReadonlyMap<string, unknown> | null | undefined,
 ): unknown {
   if (!live || live.opaque || copy === null || typeof copy !== 'object') return copy;
+  const before = had?.(live.live);
+  if (before === null) return copy;
   if (Array.isArray(copy)) {
     if (live.items?.length === copy.length)
       for (let i = 0; i < copy.length; i++) withoutDeleted(copy[i], live.items[i], had);
     return copy;
   }
   if (!live.keys) return copy;
-  const before = had?.(live.live);
   const bag = copy as Record<string, unknown>;
   for (const key of Object.keys(bag)) {
     if (live.keys.has(key)) withoutDeleted(bag[key], live.keys.get(key), had);

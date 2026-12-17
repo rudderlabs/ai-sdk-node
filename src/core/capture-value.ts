@@ -264,6 +264,7 @@ export function captureValue<T = unknown>(
     walkFailed: boolean,
     /** Reads the top-level fields of the whole value as the copy has them, without copying it. */
     top: TopLevel,
+    alias: (value: object, delivered: unknown, serialized?: boolean) => void,
   ) => T,
   captured: ReadonlyArray<readonly [object, unknown]> | WeakMap<object, unknown> = [],
   remembered?: WeakMap<object, unknown>,
@@ -276,6 +277,12 @@ export function captureValue<T = unknown>(
       : captured.map(([key, value]) => [key, { value, json: value }]),
   );
   const path = new Set<object>();
+  let aliases: Map<object, unknown> | undefined;
+  let resolvingAlias = false;
+  const alias = (value: object, delivered: unknown, serialized = false): void => {
+    if (serialized) memo.set(value, { value: delivered, json: delivered });
+    else (aliases ??= new Map()).set(value, delivered);
+  };
   const { once: readOnce, recall } = propertyReads();
   let walkFailed = false;
   // Each root has its own budget; walks nested in one (a recipe's resolves) share it.
@@ -347,6 +354,14 @@ export function captureValue<T = unknown>(
     if (value === null || typeof value !== 'object') {
       const normal = typeof value === 'number' && !Number.isFinite(value) ? null : value;
       return { value: normal, json: normal };
+    }
+    if (!resolvingAlias && aliases?.has(value)) {
+      resolvingAlias = true;
+      try {
+        return walk(aliases.get(value), key, depth, strict, dispatch);
+      } finally {
+        resolvingAlias = false;
+      }
     }
     if (ArrayBuffer.isView(value) || value instanceof ArrayBuffer) {
       // Native bytes remain in the pass view only. Sizing converts them without toJSON.
@@ -585,7 +600,7 @@ export function captureValue<T = unknown>(
   };
   try {
     const resolved = resolve(value);
-    return detach(build ? build(resolved, resolve, size, walkFailed, top) : resolved) as T;
+    return detach(build ? build(resolved, resolve, size, walkFailed, top, alias) : resolved) as T;
   } finally {
     if (remembered) {
       // One pass: each distinct container is stripped once and reused where it appears; consumers

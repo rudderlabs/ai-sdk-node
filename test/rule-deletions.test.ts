@@ -26,6 +26,23 @@ describe('liveGraph', () => {
 });
 
 describe('withoutDeleted', () => {
+  it('does not touch a proxy in a replacement child’s prototype chain', () => {
+    let traps = 0;
+    const trap = () => {
+      traps++;
+      return null as never;
+    };
+    const child: object = Object.create(
+      new Proxy({}, { getPrototypeOf: trap, has: trap, get: trap, getOwnPropertyDescriptor: trap }),
+    );
+    const live = { child };
+    const copy = { child: { name: 'Ada' } };
+    expect(withoutDeleted(copy, liveGraph([live]).nodes.get(live))).toEqual({
+      child: { name: 'Ada' },
+    });
+    expect(traps).toBe(0);
+  });
+
   it('drops only keys the live object had before', () => {
     const live = { name: 'Ada' };
     const node = liveGraph([live]).nodes.get(live);
