@@ -48,6 +48,7 @@ import {
 import { samplingProperties } from './sample.js';
 import { answerEnd, normalizeToolErrorType, statusForErrorType } from './errors.js';
 import { appValues, mergeAppMaps, ownCopy, stripBinary } from './normalize.js';
+import { liveGraph, withoutDeleted } from './rule-deletions.js';
 import { creditsOf, priceCall, round8, type CostSource } from './pricing.js';
 import {
   canonicalModel,
@@ -3629,23 +3630,20 @@ export class Interaction {
       if (rule?.properties) {
         try {
           const extra = rule.properties(args, result);
-          if (extra && typeof extra === 'object' && !Array.isArray(extra))
+          if (extra && typeof extra === 'object' && !Array.isArray(extra)) {
+            // The report-time copy, without the keys the rule has deleted since.
+            const live = liveGraph([extra], { arrays: false }).nodes.get(extra);
+            const kept = (value: unknown): unknown => withoutDeleted(stripBinary(value), live);
+            const guard = (captured: unknown) =>
+              guardEventProperties(
+                captured as Record<string, unknown> | undefined,
+                this.capture,
+                TOOL_EVENT_RESERVED,
+              );
             outcome.properties = resolve
-              ? guardEventProperties(
-                  stripBinary(resolve(extra)) as Record<string, unknown> | undefined,
-                  this.capture,
-                  TOOL_EVENT_RESERVED,
-                )
-              : captureValue(
-                  extra,
-                  (resolved) =>
-                    guardEventProperties(
-                      resolved as Record<string, unknown> | undefined,
-                      this.capture,
-                      TOOL_EVENT_RESERVED,
-                    ),
-                  tool.capturedValues,
-                );
+              ? guard(kept(resolve(extra)))
+              : captureValue(extra, guard, tool.capturedValues, undefined, kept);
+          }
         } catch (err) {
           reportError('user_callback', 'eventRules.properties', err);
         }

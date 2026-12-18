@@ -285,7 +285,7 @@ A high-level `McpServer` tool that already has a `request_context` argument keep
 
 `when()` returning false or throwing sends nothing; `properties()` throwing sends the event without its output. The event's properties have a 30,000-byte budget (serialized JSON, UTF-8), as every event does: when `properties()` output takes it over, the event is sent without that output and a warning is logged once.
 
-A value `properties` returns from a reported argument or result may be sent as its report-time copy, so fields the rule deletes can still be sent. Build a fresh object with only the fields you intend to send.
+A value `properties` returns from a reported argument or result is sent as the SDK captured it, without the keys the rule deleted from objects outside lists. A rule that changes a scalar, replaces a child object, or refills a reported list in place sends the captured value: return a new object or a copy instead. Deletions inside app serializer output aren't seen. A removed list item or a key deleted from a list item is still sent. On an observed MCP write, handler objects and lists pair with what the client received, item by item in list order. A handler object or list with no delivered counterpart or one the SDK can't place is left out. A scalar taken out of a handler object is sent as the handler holds it, without delivery masking. Unobserved or custom MCP transports send the handler's value.
 
 ## Server feedback: submit_feedback
 

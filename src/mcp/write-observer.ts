@@ -53,10 +53,10 @@ function hook(
   method: string,
   observe: (args: unknown[]) => void,
   before = true,
-): void {
-  if (!isObject(target) || typeof target[method] !== 'function') return;
+): boolean {
+  if (!isObject(target) || typeof target[method] !== 'function') return false;
   const methods = hooks.get(target) ?? new Map<string, unknown>();
-  if (methods.get(method) === target[method]) return;
+  if (methods.get(method) === target[method]) return true;
   const original = target[method] as (...args: unknown[]) => unknown;
   target[method] = function (...args: unknown[]): unknown {
     if (before) safe(() => observe(args), 'mcp');
@@ -66,24 +66,29 @@ function hook(
   };
   methods.set(method, target[method]);
   hooks.set(target, methods);
+  return true;
 }
 
 /** Observe the supported transports' delivery boundaries, below app send middleware. */
-export function observeTransportWrites(transport: unknown): void {
-  if (!isObject(transport)) return;
+export function observeTransportWrites(transport: unknown): boolean {
+  if (!isObject(transport)) return false;
+  let observed = false;
   // Channels and Node HTTP adapters delegate to their underlying transport.
-  for (const key of ['_wire', '_webStandardTransport']) observeTransportWrites(transport[key]);
-  hook(transport._stdout, 'write', (args) => bytes(args[0]));
-  hook(transport._sseResponse, 'write', (args) => bytes(args[0]));
+  for (const key of ['_wire', '_webStandardTransport'])
+    observed = observeTransportWrites(transport[key]) || observed;
+  observed = hook(transport._stdout, 'write', (args) => bytes(args[0])) || observed;
+  observed = hook(transport._sseResponse, 'write', (args) => bytes(args[0])) || observed;
   const peer: unknown = transport._otherTransport;
   if (isObject(peer)) {
-    hook(peer, 'onmessage', (args) => remember(args[0], false));
-    hook(peer._messageQueue, 'push', (args) => {
-      for (const entry of args) if (isObject(entry)) remember(entry.message, false);
-    });
+    observed = hook(peer, 'onmessage', (args) => remember(args[0], false)) || observed;
+    observed =
+      hook(peer._messageQueue, 'push', (args) => {
+        for (const entry of args) if (isObject(entry)) remember(entry.message, false);
+      }) || observed;
   }
   const streams: unknown = transport._streamMapping;
   if (streams instanceof Map) {
+    observed = true;
     const observeStream = (stream: unknown): void => {
       if (!isObject(stream)) return;
       hook(stream.controller, 'enqueue', (args) => bytes(args[0]));
@@ -104,6 +109,7 @@ export function observeTransportWrites(transport: unknown): void {
     hook(streams, 'get', (args) => observeStream(args[0]), false);
     for (const stream of streams.values() as MapIterator<unknown>) observeStream(stream);
   }
+  return observed;
 }
 
 export function withWriteObservation<T>(report: DeliveredMessage, send: () => T): T {
