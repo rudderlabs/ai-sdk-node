@@ -2286,8 +2286,9 @@ class Connection {
       let hasWithheld = false;
       let deliveredValue: unknown;
       const wire = delivery?.result;
-      const scalar = delivery && isObject(wire) && !isObject(value);
-      const parsed = before && structured === undefined && value !== content && isObject(value);
+      const container = isObject(value) || Array.isArray(value);
+      const parsed = before && structured === undefined && value !== content && container;
+      const scalar = delivery && isObject(wire) && !isObject(value) && !parsed;
       if (delivery && isObject(wire) && (scalar || parsed)) {
         const { raw } = delivery.top;
         try {

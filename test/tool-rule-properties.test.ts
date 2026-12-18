@@ -31,6 +31,60 @@ const everyObserved = sdks.flatMap((sdk) =>
 const text = (value: unknown) => [{ type: 'text', text: JSON.stringify(value) }];
 
 describe('delivered-copy regressions', () => {
+  it.each(
+    [true, false].flatMap((capture) =>
+      [true, false].map((wrappedFirst) => ({ capture, wrappedFirst })),
+    ),
+  )(
+    'dispatches a replacement serializer once (capture=$capture, wrapped first=$wrappedFirst)',
+    async ({ capture, wrappedFirst }) => {
+      const toJSON = vi.fn(() => ({ label: 'public' }));
+      const { properties } = await mcpToolCall({
+        v2: false,
+        transport: 'memory',
+        capture,
+        handler: () => ({ content: [], structuredContent: { customer: { label: 'original' } } }),
+        deliver: (result) => ({
+          ...result,
+          structuredContent: { customer: { label: 'PRIVATE', toJSON } },
+        }),
+        properties: (_args, result) => {
+          const wrapped = { toJSON: () => result.customer };
+          const picked = result.customer;
+          return wrappedFirst ? { wrapped, picked } : { picked, wrapped };
+        },
+      });
+      expect(properties?.wrapped).toEqual({ label: 'public' });
+      expect(properties?.picked).toEqual({ label: 'public' });
+      expect(toJSON).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it.each(
+    (['stdio', 'memory'] as const).flatMap((transport) =>
+      [true, false].flatMap((capture) =>
+        [true, false].map((sameLength) => ({ transport, capture, sameLength })),
+      ),
+    ),
+  )(
+    'pairs parsed list results ($transport, capture=$capture, equal lengths=$sameLength)',
+    async ({ transport, capture, sameLength }) => {
+      const delivered = sameLength ? [{ id: 2 }] : [{ id: 2 }, { id: 3 }];
+      const { received, properties } = await mcpToolCall({
+        v2: false,
+        transport,
+        capture,
+        handler: () => ({ content: text([{ id: 1 }]) }),
+        deliver: () => ({ content: text(delivered) }),
+        properties: (_args, result) => ({ whole: result, picked: result[0] }),
+      });
+      expect(received.content).toEqual(text(delivered));
+      expect(properties?.whole).toEqual(delivered);
+      if (sameLength) expect(properties?.picked).toEqual(delivered[0]);
+      else expect(properties).not.toHaveProperty('picked');
+    },
+  );
+
   it('replaces the stdio scalar before reading a bag serializer', async () => {
     const toJSON = vi.fn(function (this: { value: unknown }) {
       return { value: this.value };

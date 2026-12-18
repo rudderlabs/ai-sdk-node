@@ -361,7 +361,7 @@ export function captureValue<T = unknown>(
     if (!resolvingAlias && aliases?.has(value)) {
       resolvingAlias = true;
       try {
-        return walk(aliases.get(value), key, depth, strict, dispatch);
+        return walk(aliases.get(value), key, depth, strict);
       } finally {
         resolvingAlias = false;
       }
