@@ -231,7 +231,6 @@
     "test:examples:live": "node scripts/run-tier.mjs live",
     "check:package": "npm run build && publint --strict && attw --pack . --profile node16 && node scripts/check-pack.mjs",
     "check:types": "node scripts/check-types.mjs",
-    "prepare": "husky",
     "peers:lowest": "node scripts/install-peers.mjs lowest",
     "peers:latest": "node scripts/install-peers.mjs latest",
     "check:security": "node scripts/check-security.mjs"
