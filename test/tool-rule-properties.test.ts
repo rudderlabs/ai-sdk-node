@@ -106,6 +106,45 @@ describe('delivered-copy regressions', () => {
     expect(properties?.value).toBe('MASKED');
   });
 
+  it.each(sdks)(
+    'keeps accounting when reading an in-memory reply throws ($sdk)',
+    async ({ v2 }) => {
+      const value = { label: CANARY };
+      const { a, received, properties } = await mcpToolCall({
+        v2,
+        transport: 'memory',
+        capture: true,
+        handler: () => ({ content: text(value) }),
+        deliver: () => ({
+          get content() {
+            throw new Error('unreadable reply content');
+          },
+        }),
+        properties: (_args, result) => ({ value: result, category: 'lookup' }),
+      });
+      expect(received).toBeDefined();
+      expect(a.named('mcp_tool_called')).toHaveLength(1);
+      expect(a.named('looked_up')).toHaveLength(1);
+      expect(properties?.category).toBe('lookup');
+      expect(properties).not.toHaveProperty('value');
+    },
+  );
+
+  it('keeps captured list items when the rule edits a list shortened by capture', async () => {
+    const kept = { ssn: 'kept' };
+    const other = { ssn: 'other' };
+    const { properties } = await directToolReport({
+      capture: true,
+      args: [Buffer.from('bytes'), kept, other],
+      properties: (list) => {
+        list.pop();
+        delete list[1].ssn;
+        return { list };
+      },
+    });
+    expect(properties?.list).toEqual([{ ssn: 'kept' }, { ssn: 'other' }]);
+  });
+
   it('does not enumerate named array properties during direct deletion', async () => {
     const list = [{ kept: 'yes' }];
     for (let index = 0; index < 5_000; index++)
@@ -190,11 +229,11 @@ const reports = [
 
 describe('direct reports', () => {
   it.each(reports)(
-    'A1: a deleted key is not sent ($style, capture=$capture)',
+    'A1: a deleted key is not sent outside lists ($style, capture=$capture)',
     async ({ result, separateResult, capture }) => {
       const { a, properties } = await directToolReport({
         capture,
-        args: { user: { name: 'Ada', ssn: CANARY }, list: [{ id: 1, ssn: CANARY }] },
+        args: { user: { name: 'Ada', ssn: CANARY }, list: [{ id: 1, ssn: 'captured' }] },
         result,
         separateResult,
         properties: (args) => {
@@ -205,7 +244,7 @@ describe('direct reports', () => {
       });
       expect(properties).toMatchObject({
         person: { name: 'Ada' },
-        input: { user: { name: 'Ada' }, list: [{ id: 1 }] },
+        input: { user: { name: 'Ada' }, list: [{ id: 1, ssn: 'captured' }] },
       });
       expect(JSON.stringify(a.events)).not.toContain(CANARY);
     },

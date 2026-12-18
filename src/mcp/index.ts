@@ -2269,7 +2269,7 @@ class Connection {
     let live: LiveNode | undefined;
     const data = new Map<string, unknown>();
     if (rule.properties) {
-      if (result && mayObserve?.()) before = liveGraph([result, value], { namedArrays: true });
+      if (result && mayObserve?.()) before = liveGraph([result, value], { arrays: 'named' });
       try {
         const output = rule.properties(pending.args, value);
         if (isObject(output)) extra = output;
@@ -2290,18 +2290,22 @@ class Connection {
       const parsed = before && structured === undefined && value !== content && isObject(value);
       if (delivery && isObject(wire) && (scalar || parsed)) {
         const { raw } = delivery.top;
-        deliveredValue =
-          raw(wire, 'structuredContent') ?? toolResultValue(raw(wire, 'content'), raw);
+        try {
+          deliveredValue =
+            raw(wire, 'structuredContent') ?? toolResultValue(raw(wire, 'content'), raw);
+        } catch {
+          complete = false;
+        }
       }
       if (delivery && result && before) {
         const { alias, serialized } = delivery;
-        const handler = liveGraph(parsed ? [result, value] : [result], { namedArrays: true });
-        complete = handler.complete && before.complete;
+        const handler = liveGraph(parsed ? [result, value] : [result], { arrays: 'named' });
         cut = Boolean(handler.cut ?? before.cut);
         placed = place(handler, before, [
           [result, wire],
-          ...(parsed ? [[value, deliveredValue] as const] : []),
+          ...(parsed && complete ? [[value, deliveredValue] as const] : []),
         ]);
+        complete &&= handler.complete && before.complete;
         const roots =
           wire === result
             ? []

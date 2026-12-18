@@ -34,11 +34,11 @@ export function serializes(value: object): boolean {
 export function liveGraph(
   roots: readonly unknown[],
   {
-    namedArrays,
+    arrays,
     data,
     budget = new Budget(),
   }: {
-    namedArrays?: boolean;
+    arrays?: false | 'named';
     data?: Map<string, unknown> | undefined;
     budget?: Budget;
   } = {},
@@ -86,10 +86,11 @@ export function liveGraph(
       return true;
     };
     if (array) {
+      if (arrays === false) continue;
       for (let i = 0; i < live.length; i++) if (!read(i)) return graph;
       next.length = live.length;
       next.edges = edges;
-      if (namedArrays)
+      if (arrays === 'named')
         for (const key of Reflect.ownKeys(live)) {
           const index = typeof key === 'string' ? Number(key) : NaN;
           if (
@@ -113,15 +114,10 @@ export function withoutDeleted(
   live: LiveNode | undefined,
   had?: (live: object) => ReadonlyMap<PropertyKey, unknown> | null | undefined,
 ): unknown {
-  if (!live || live.opaque || copy === null || typeof copy !== 'object') return copy;
+  if (!live?.edges || live.opaque || live.length !== undefined) return copy;
+  if (copy === null || typeof copy !== 'object' || Array.isArray(copy)) return copy;
   const before = had?.(live.live);
   if (before === null) return copy;
-  if (Array.isArray(copy)) {
-    if (live.length === copy.length)
-      for (let i = 0; i < copy.length; i++) withoutDeleted(copy[i], live.edges?.get(i), had);
-    return copy;
-  }
-  if (!live.edges || live.length !== undefined) return copy;
   const bag = copy as Record<string, unknown>;
   for (const key of Object.keys(bag)) {
     if (live.edges.has(key)) withoutDeleted(bag[key], live.edges.get(key), had);

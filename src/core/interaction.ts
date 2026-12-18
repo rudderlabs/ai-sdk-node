@@ -3632,7 +3632,7 @@ export class Interaction {
           const extra = rule.properties(args, result);
           if (extra && typeof extra === 'object' && !Array.isArray(extra)) {
             // The report-time copy, without the keys the rule has deleted since.
-            const live = liveGraph([extra]).nodes.get(extra);
+            const live = liveGraph([extra], { arrays: false }).nodes.get(extra);
             const kept = (value: unknown): unknown => withoutDeleted(stripBinary(value), live);
             const guard = (captured: unknown) =>
               guardEventProperties(
