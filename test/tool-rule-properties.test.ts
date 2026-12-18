@@ -85,6 +85,35 @@ describe('delivered-copy regressions', () => {
     },
   );
 
+  it.each(
+    (['stdio', 'memory'] as const).flatMap((transport) =>
+      [true, false].flatMap((capture) =>
+        (['list', 'object'] as const).map((shape) => ({ transport, capture, shape })),
+      ),
+    ),
+  )(
+    'substitutes delivered parsed $shape before the properties serializer ($transport, capture=$capture)',
+    async ({ transport, capture, shape }) => {
+      const original = shape === 'list' ? [{ label: 'PRIVATE' }] : { label: 'PRIVATE' };
+      const delivered = shape === 'list' ? [{ label: 'PUBLIC' }] : { label: 'PUBLIC' };
+      const toJSON = vi.fn(function (this: { rows: unknown }) {
+        return { rows: structuredClone(this.rows) };
+      });
+      const { a, received, properties } = await mcpToolCall({
+        v2: false,
+        transport,
+        capture,
+        handler: () => ({ content: text(original) }),
+        deliver: () => ({ content: text(delivered) }),
+        properties: (_args, result) => ({ rows: result, toJSON }),
+      });
+      expect(received.content).toEqual(text(delivered));
+      expect(properties?.rows).toEqual(delivered);
+      expect(JSON.stringify(a.events)).not.toContain('PRIVATE');
+      expect(toJSON).toHaveBeenCalledTimes(1);
+    },
+  );
+
   it('replaces the stdio scalar before reading a bag serializer', async () => {
     const toJSON = vi.fn(function (this: { value: unknown }) {
       return { value: this.value };

@@ -2328,6 +2328,19 @@ class Connection {
       }
       const pair = placed?.get(extra);
       const opaque = live?.opaque;
+      if (parsed && placed && opaque && pair === undefined) {
+        const replacement = placed.get(value)?.delivered;
+        const descriptors = Object.getOwnPropertyDescriptors(extra);
+        let substituted = false;
+        for (const descriptor of Object.values(descriptors)) {
+          if ('value' in descriptor && descriptor.value === value) {
+            descriptor.value = replacement;
+            substituted = true;
+          }
+        }
+        if (substituted)
+          extra = Object.create(Object.getPrototypeOf(extra) as object | null, descriptors) as Json;
+      }
       if (pair === null) extra = {};
       else if (placed && !complete && !pair) {
         const placements = placed;
