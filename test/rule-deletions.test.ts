@@ -16,10 +16,10 @@ describe('liveGraph', () => {
     const tail = { secret: true };
     const root = { filler: Array(10).fill(0), tail };
     // Enough for the root's two keys and three of the ten items.
-    const graph = liveGraph([root], new Budget(6));
+    const graph = liveGraph([root], { budget: new Budget(6) });
     expect(graph.complete).toBe(false);
-    expect(graph.nodes.get(root)?.keys?.has('tail')).toBe(true);
-    expect(graph.nodes.get(tail)?.keys).toBeUndefined();
+    expect(graph.nodes.get(root)?.edges?.has('tail')).toBe(true);
+    expect(graph.nodes.get(tail)?.edges).toBeUndefined();
     // Unknown keys never count as deleted.
     expect(withoutDeleted({ secret: true }, graph.nodes.get(tail))).toEqual({ secret: true });
   });

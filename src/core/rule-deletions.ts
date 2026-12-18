@@ -1,24 +1,18 @@
 import { types } from 'node:util';
 import { Budget } from './normalize.js';
 
-/** One live array or object: the keys it has and the containers they hold. */
 export interface LiveNode {
   readonly live: object;
-  /** It has a serializer (`toJSON`), so its captured copy is not its own keys. */
   opaque?: true;
-  /** An object's own enumerable keys that are set, each with its container if it holds one. */
-  keys?: Map<string, LiveNode | undefined>;
-  /** An array's containers by index. */
-  items?: Array<LiveNode | undefined>;
-  /** Containers held by non-index array properties, which are not written. */
-  unwritten?: LiveNode[];
+  edges?: Map<PropertyKey, LiveNode | undefined>;
+  length?: number;
 }
 
 export interface LiveGraph {
-  /** Each array and object reached, by identity. One the budget did not reach has no keys or items. */
   nodes: Map<object, LiveNode>;
   /** False when a getter, Proxy, Map or Set hid part of the graph, or the budget ran out. */
   complete: boolean;
+  cut?: true;
 }
 
 /** Whether capture would call a serializer of `value`. A Proxy in its prototype chain is not asked. */
@@ -36,12 +30,19 @@ export function serializes(value: object): boolean {
   return false;
 }
 
-/**
- * The arrays and objects `roots` reach through own data properties, with the keys each has now.
- * Runs no app code: an accessor counts as a key that is set and is not read, and a Proxy, Map or
- * Set is not entered. Each key and index counts against `budget`.
- */
-export function liveGraph(roots: readonly unknown[], budget = new Budget()): LiveGraph {
+/** Snapshots own data edges without running accessors or Proxy traps. */
+export function liveGraph(
+  roots: readonly unknown[],
+  {
+    namedArrays,
+    data,
+    budget = new Budget(),
+  }: {
+    namedArrays?: boolean;
+    data?: Map<string, unknown> | undefined;
+    budget?: Budget;
+  } = {},
+): LiveGraph {
   const graph: LiveGraph = { nodes: new Map(), complete: true };
   const queue: LiveNode[] = [];
   const node = (value: unknown): LiveNode | undefined => {
@@ -60,81 +61,70 @@ export function liveGraph(roots: readonly unknown[], budget = new Budget()): Liv
     queue.push(added);
     return added;
   };
-  const held = (owner: object, key: PropertyKey): LiveNode | undefined | null => {
-    const descriptor = Object.getOwnPropertyDescriptor(owner, key);
-    // A hole or a key set to undefined is not there, as in JSON.
-    if (!descriptor || ('value' in descriptor && descriptor.value === undefined)) return null;
-    if ('value' in descriptor) return node(descriptor.value);
-    graph.complete = false;
-    return undefined;
-  };
-  const spend = (): boolean => {
-    if (budget.take()) return true;
-    graph.complete = false;
-    return false;
-  };
   for (const root of roots) node(root);
   // Breadth first, so a deep graph costs no stack. The queue grows as it is read.
   for (const next of queue) {
     const { live } = next;
+    const array = Array.isArray(live);
     if (serializes(live)) next.opaque = true;
-    if (Array.isArray(live)) {
-      const items: Array<LiveNode | undefined> = [];
-      for (let i = 0; i < live.length; i++) {
-        if (!spend()) return graph;
-        items.push(held(live, i) ?? undefined);
+    const edges = new Map<PropertyKey, LiveNode | undefined>();
+    const read = (key: PropertyKey): boolean => {
+      if (!budget.take()) {
+        graph.cut = true;
+        return (graph.complete = false);
       }
-      next.items = items;
-      for (const key of Reflect.ownKeys(live)) {
-        const index = typeof key === 'string' ? Number(key) : NaN;
-        if (
-          key === 'length' ||
-          (Number.isInteger(index) && index >= 0 && index < items.length && String(index) === key)
-        )
-          continue;
-        if (!spend()) return graph;
-        const child = held(live, key);
-        if (child) (next.unwritten ??= []).push(child);
+      const descriptor = Object.getOwnPropertyDescriptor(live, key);
+      if (descriptor && 'value' in descriptor) {
+        const value: unknown = descriptor.value;
+        const child = node(value);
+        if (child || (value !== undefined && !array)) edges.set(key, child);
+        if (data && live === roots[0] && typeof key === 'string') data.set(key, value);
+      } else if (descriptor) {
+        graph.complete = false;
+        edges.set(key, undefined);
       }
+      return true;
+    };
+    if (array) {
+      for (let i = 0; i < live.length; i++) if (!read(i)) return graph;
+      next.length = live.length;
+      next.edges = edges;
+      if (namedArrays)
+        for (const key of Reflect.ownKeys(live)) {
+          const index = typeof key === 'string' ? Number(key) : NaN;
+          if (
+            key === 'length' ||
+            (String(index) === key && Number.isInteger(index) && index >= 0 && index < live.length)
+          )
+            continue;
+          if (!read(key)) return graph;
+        }
     } else {
-      const keys = new Map<string, LiveNode | undefined>();
-      for (const key of Object.keys(live)) {
-        if (!spend()) return graph;
-        const child = held(live, key);
-        if (child !== null) keys.set(key, child);
-      }
-      next.keys = keys;
+      for (const key of Object.keys(live)) if (!read(key)) return graph;
+      next.edges = edges;
     }
   }
   return graph;
 }
 
-/**
- * Removes from `copy` the object keys the rule deleted: those `live` no longer has. Only removes,
- * so the result never holds more than `copy`. Stops, leaving the copy as it is, at a serializer's
- * output, a scalar, a type mismatch and an array of another length. `had` names the keys a live
- * object had before the rule ran, when its copy may hold keys it never had. `null` stops the walk
- * at a delivered serializer's output.
- *
- * Changes `copy` in place: pass a tree nothing else holds (`stripBinary` returns one).
- */
+/** Removes only missing keys from a detached copy. `had` limits deletion of delivered keys; null stops it. */
 export function withoutDeleted(
   copy: unknown,
   live: LiveNode | undefined,
-  had?: (live: object) => ReadonlyMap<string, unknown> | null | undefined,
+  had?: (live: object) => ReadonlyMap<PropertyKey, unknown> | null | undefined,
 ): unknown {
   if (!live || live.opaque || copy === null || typeof copy !== 'object') return copy;
   const before = had?.(live.live);
   if (before === null) return copy;
   if (Array.isArray(copy)) {
-    if (live.items?.length === copy.length)
-      for (let i = 0; i < copy.length; i++) withoutDeleted(copy[i], live.items[i], had);
+    if (live.length === copy.length)
+      for (let i = 0; i < copy.length; i++) withoutDeleted(copy[i], live.edges?.get(i), had);
     return copy;
   }
-  if (!live.keys) return copy;
+  if (!live.edges || live.length !== undefined) return copy;
   const bag = copy as Record<string, unknown>;
   for (const key of Object.keys(bag)) {
-    if (live.keys.has(key)) withoutDeleted(bag[key], live.keys.get(key), had);
+    if (live.edges.has(key)) withoutDeleted(bag[key], live.edges.get(key), had);
     else if (!before || before.has(key)) Reflect.deleteProperty(bag, key);
   }
   return copy;

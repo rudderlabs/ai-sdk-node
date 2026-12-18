@@ -89,6 +89,7 @@ export interface TopLevel {
   /** `key` is the property name (the index for an array item, '' for the root), as JSON.stringify passes it. */
   view(value: unknown, key: string): unknown;
   read(owner: object, key: string | number): unknown;
+  raw(this: void, owner: object, key: string | number): unknown;
 }
 
 interface SizeHooks {
@@ -589,12 +590,16 @@ export function captureValue<T = unknown>(
         return null;
       }
     },
+    raw(owner, key) {
+      const target = Object(owner) as object;
+      return readOnce(target, key, () => Reflect.get(target, key) as unknown);
+    },
     read(owner, key) {
       try {
         // Only own, enumerable, string-keyed properties exist in the copy; the descriptor is read
         // without running a getter.
         if (!Object.getOwnPropertyDescriptor(owner, String(key))?.enumerable) return undefined;
-        return readOnce(owner, key, () => (owner as Record<string | number, unknown>)[key]);
+        return top.raw(owner, key);
       } catch {
         return undefined;
       }

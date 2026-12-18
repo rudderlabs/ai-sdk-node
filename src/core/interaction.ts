@@ -3633,25 +3633,16 @@ export class Interaction {
           if (extra && typeof extra === 'object' && !Array.isArray(extra)) {
             // The report-time copy, without the keys the rule has deleted since.
             const live = liveGraph([extra]).nodes.get(extra);
-            const kept = (stripped: unknown): unknown => withoutDeleted(stripped, live);
+            const kept = (value: unknown): unknown => withoutDeleted(stripBinary(value), live);
+            const guard = (captured: unknown) =>
+              guardEventProperties(
+                captured as Record<string, unknown> | undefined,
+                this.capture,
+                TOOL_EVENT_RESERVED,
+              );
             outcome.properties = resolve
-              ? guardEventProperties(
-                  kept(stripBinary(resolve(extra))) as Record<string, unknown> | undefined,
-                  this.capture,
-                  TOOL_EVENT_RESERVED,
-                )
-              : captureValue(
-                  extra,
-                  (resolved) =>
-                    guardEventProperties(
-                      resolved as Record<string, unknown> | undefined,
-                      this.capture,
-                      TOOL_EVENT_RESERVED,
-                    ),
-                  tool.capturedValues,
-                  undefined,
-                  (built) => kept(stripBinary(built)),
-                );
+              ? guard(kept(resolve(extra)))
+              : captureValue(extra, guard, tool.capturedValues, undefined, kept);
           }
         } catch (err) {
           reportError('user_callback', 'eventRules.properties', err);

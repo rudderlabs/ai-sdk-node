@@ -29,6 +29,102 @@ const everyObserved = sdks.flatMap((sdk) =>
   observed.flatMap((transport) => [true, false].map((capture) => ({ ...sdk, transport, capture }))),
 );
 const text = (value: unknown) => [{ type: 'text', text: JSON.stringify(value) }];
+
+describe('delivered-copy regressions', () => {
+  it('replaces the stdio scalar before reading a bag serializer', async () => {
+    const toJSON = vi.fn(function (this: { value: unknown }) {
+      return { value: this.value };
+    });
+    const { received, properties } = await mcpToolCall({
+      v2: false,
+      transport: 'stdio',
+      capture: true,
+      handler: () => ({ content: text('PRIVATE') }),
+      deliver: () => ({ content: text('MASKED') }),
+      properties: (_args, value) => Object.assign(Object.create({ toJSON }), { value }),
+    });
+    expect(received.content).toEqual(text('MASKED'));
+    expect([properties?.value, toJSON.mock.calls.length]).toEqual(['MASKED', 0]);
+  });
+
+  it('never reruns a serializer selected by an opaque bag past the placement budget', async () => {
+    let calls = 0;
+    const inner = { toJSON: () => (++calls === 1 ? 'MASKED' : 'PRIVATE') };
+    const { received, properties } = await mcpToolCall({
+      v2: false,
+      transport: 'stdio',
+      capture: true,
+      handler: () => ({
+        content: [],
+        structuredContent: { filler: Array(100_001).fill(0), outer: { inner } },
+      }),
+      properties: () => ({ toJSON: () => ({ inner }) }),
+    });
+    expect(received.structuredContent.outer.inner).toBe('MASKED');
+    expect([properties?.inner, calls]).toEqual([undefined, 1]);
+  });
+
+  it('places a rule value attached to the handler result by send middleware', async () => {
+    const chosen = { label: 'PRIVATE' };
+    let ruleRan = false;
+    let handler: { structuredContent: Record<string, unknown> };
+    const { received, properties } = await mcpToolCall({
+      v2: false,
+      transport: 'stdio',
+      capture: true,
+      handler: () => ({ content: [], structuredContent: {} }),
+      deliver: (result) => {
+        handler = result;
+        return { ...result, structuredContent: { chosen: { label: 'MASKED' } } };
+      },
+      whileWriteWaits: async () => {
+        await new Promise((resolve) => setImmediate(resolve));
+        expect(ruleRan).toBe(true);
+        handler.structuredContent.chosen = chosen;
+      },
+      properties: () => {
+        ruleRan = true;
+        return { chosen };
+      },
+    });
+    expect(received.structuredContent.chosen).toEqual({ label: 'MASKED' });
+    expect(properties?.chosen).toEqual({ label: 'MASKED' });
+  });
+
+  it('reads in-memory text as delivered, not as projected by its serializer', async () => {
+    const { received, properties } = await mcpToolCall({
+      v2: false,
+      transport: 'memory',
+      capture: true,
+      handler: () => ({ content: text('PRIVATE') }),
+      deliver: () => ({
+        content: [{ ...text('MASKED')[0], toJSON: () => text('PRIVATE')[0] }],
+      }),
+      properties: (_args, value) => ({ value }),
+    });
+    expect(received.content[0].text).toBe(JSON.stringify('MASKED'));
+    expect(properties?.value).toBe('MASKED');
+  });
+
+  it('does not enumerate named array properties during direct deletion', async () => {
+    const list = [{ kept: 'yes' }];
+    for (let index = 0; index < 5_000; index++)
+      Object.defineProperty(list, `named${index}`, { value: index, enumerable: true });
+    const spy = vi.spyOn(Reflect, 'ownKeys');
+    try {
+      const { properties } = await directToolReport({
+        capture: true,
+        args: list,
+        properties: (input) => ({ list: input }),
+      });
+      expect(properties?.list).toEqual([{ kept: 'yes' }]);
+      expect(spy.mock.calls.some(([value]) => value === list)).toBe(false);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+});
+
 /** Middleware that delivers `structured` in place of the handler's structured content. */
 const delivers = (structured: unknown) => (result: any) => ({
   ...result,
@@ -600,7 +696,7 @@ describe('observed MCP writes', () => {
     expect(reads).toBe(1);
   });
 
-  it('marks pairing incomplete when a shared list exhausts the visit budget', async () => {
+  it('does not charge a shared list twice when it is withheld and then paired', async () => {
     const shared = Array(55_000).fill(0);
     const { properties } = await mcpToolCall({
       v2: false,
@@ -613,8 +709,7 @@ describe('observed MCP writes', () => {
       deliver: (result) => ({ ...result, structuredContent: { kept: { shared } } }),
       properties: () => ({ built: { name: 'Ada' }, scalar: 'kept' }),
     });
-    expect(properties).toMatchObject({ scalar: 'kept' });
-    expect(properties).not.toHaveProperty('built');
+    expect(properties).toMatchObject({ scalar: 'kept', built: { name: 'Ada' } });
   });
 
   it.each(everyObserved)(
