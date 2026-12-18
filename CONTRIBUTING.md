@@ -7,7 +7,6 @@ Thanks for helping improve the SDK. By contributing you agree to the [RudderStac
 ```sh
 nvm use            # Node.js 24 (.nvmrc)
 npm ci
-npm run prepare    # installs the git hooks; .npmrc disables lifecycle scripts, so this is not automatic
 ```
 
 ## Layout
