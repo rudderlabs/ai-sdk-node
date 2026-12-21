@@ -16,6 +16,19 @@
 - SDK-5992: per-event sampling with stable interaction draws and `sample_rate` on kept events; answers remain unsampled by default.
 - SDK-5991: repeated pause/resume segments, JSON snapshot restoration and optional `ai_task_started` for new background runs.
 
+## [0.22.0](https://github.com/rudderlabs/ai-sdk-node/compare/v0.21.1...v0.22.0) (2026-12-21)
+
+
+### Features
+
+* **mcp:** send the tool a run tool dispatched to [SDK-7787] ([#249](https://github.com/rudderlabs/ai-sdk-node/issues/249)) ([22d23d6](https://github.com/rudderlabs/ai-sdk-node/commit/22d23d6488ae4cceb49dfa7f94f863bee7fca254))
+
+
+### Miscellaneous
+
+* pass latest peers on adk 2.7 and openai 7.80 [SDK-7768, SDK-7791] ([#250](https://github.com/rudderlabs/ai-sdk-node/issues/250)) ([b35da4f](https://github.com/rudderlabs/ai-sdk-node/commit/b35da4ff4ed76fb439ecbae6e588bad51c44f12e))
+* stop installing husky hooks on install ([#247](https://github.com/rudderlabs/ai-sdk-node/issues/247)) ([743ce5f](https://github.com/rudderlabs/ai-sdk-node/commit/743ce5f47f9d09e83cdd831cc0827eb68fdf7a36))
+
 ## [0.21.1](https://github.com/rudderlabs/ai-sdk-node/compare/v0.21.0...v0.21.1) (2026-12-17)
 
 
