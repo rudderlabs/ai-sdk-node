@@ -80,11 +80,6 @@ interface Turn {
   /** Requests already recorded, so a later model error still fails the answer. */
   recorded: WeakSet<object>;
   tools: BoundedMap<Context, ToolCall>;
-  /**
-   * Each model request's `artifactDelta`. ADK copies a request's actions into its events but keeps
-   * this object, so an error event without one is an error ADK raised, not a model response.
-   */
-  requests: WeakSet<object>;
   errorType?: string | undefined;
   answer?: string | undefined;
   /** For an AgentTool child run: the AgentTool call in the caller's turn. */
@@ -231,7 +226,6 @@ export class RudderStackAdkPlugin extends BasePlugin {
         owned: !borrowed,
         calls: new BoundedMap('google-adk.calls'),
         recorded: new WeakSet(),
-        requests: new WeakSet(),
         tools: new BoundedMap('google-adk.tools'),
       });
     }, 'google-adk.beforeRun');
@@ -244,7 +238,6 @@ export class RudderStackAdkPlugin extends BasePlugin {
       owned: false,
       calls: new BoundedMap('google-adk.calls'),
       recorded: new WeakSet(),
-      requests: new WeakSet(),
       tools: new BoundedMap('google-adk.tools'),
       parent: caller,
     });
@@ -288,7 +281,6 @@ export class RudderStackAdkPlugin extends BasePlugin {
             )
           : undefined,
       });
-      if (ctx.eventActions.artifactDelta) turn.requests.add(ctx.eventActions.artifactDelta);
     }, 'google-adk.beforeModel');
     return Promise.resolve(undefined);
   }
@@ -513,12 +505,6 @@ export class RudderStackAdkPlugin extends BasePlugin {
     safe(() => {
       const { invocationContext, event } = params;
       const turn = this.#turns.get(invocationContext.invocationId);
-      // From ADK 2.7 a throw in the agent's own afterModelCallback ends the step with an error
-      // event and no onModelErrorCallback, so the answer fails here. A model response's errorCode
-      // (a finish or block reason) comes on its request's event and is left to #record.
-      const request = event.actions?.artifactDelta;
-      if (turn && event.errorCode && !event.partial && request && !turn.requests.has(request))
-        turn.errorType ??= classifyError({ code: event.errorCode, message: event.errorMessage });
       // A child run's text is the AgentTool result, not the answer.
       if (
         !turn ||
