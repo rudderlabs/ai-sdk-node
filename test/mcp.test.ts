@@ -8,6 +8,7 @@ import { SSEServerTransport } from '@modelcontextprotocol/sdk/server/sse.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import {
   CallToolRequestSchema,
+  CallToolResultSchema,
   ElicitRequestSchema,
   ErrorCode,
   ListToolsRequestSchema,
@@ -757,6 +758,28 @@ describe('wrapMcpServer: resolveToolName', () => {
     expect(resolveToolName).not.toHaveBeenCalled();
     expect(props(analytics, 'mcp_tool_called').tool_name).toBe('unknown');
     expect(props(analytics, 'mcp_tool_called')).not.toHaveProperty('resolved_tool_name');
+  });
+
+  it('is not called for a call without a name, even when a tool is named unknown', async () => {
+    const server = new McpServer({ name: 'gateway', version: '1.0.0' });
+    server.registerTool('unknown', { inputSchema: { target: z.string() } }, () => ({
+      content: [],
+    }));
+    const resolveToolName = vi.fn(() => 'calibrate_start');
+    const analytics = wrap(server, { resolveToolName });
+    const client = await connect(server);
+    await client
+      .request(
+        { method: 'tools/call', params: { arguments: { target: 'x' } } },
+        CallToolResultSchema,
+      )
+      .catch(() => undefined);
+    await client.callTool({ name: 'unknown', arguments: { target: 'x' } });
+    expect(resolveToolName).toHaveBeenCalledOnce();
+    expect(analytics.named('mcp_tool_called').map((e) => e.properties.resolved_tool_name)).toEqual([
+      undefined,
+      'calibrate_start',
+    ]);
   });
 
   it.each([

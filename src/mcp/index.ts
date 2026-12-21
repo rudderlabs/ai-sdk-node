@@ -1316,7 +1316,11 @@ class Connection {
       }
     };
     // Copied now: a low-level server's tool may run, and change its arguments, before listing resolves.
-    const resolveArgs = options.resolveToolName ? structuredClone(args ?? {}) : undefined;
+    // A call without a name can match a tool registered as `unknown`; it names nothing to resolve.
+    const resolveArgs =
+      options.resolveToolName && typeof params.name === 'string'
+        ? structuredClone(args ?? {})
+        : undefined;
     const resolve = () => {
       if (!options.resolveToolName || !resolveArgs) return;
       try {
