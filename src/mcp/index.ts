@@ -19,8 +19,8 @@ import { stripBinary } from '../core/normalize.js';
  *
  * Events: `mcp_client_seen`, `mcp_tool_called`, `mcp_elicitation_completed`, `mcp_resource_read`,
  * `mcp_prompt_used`, declared tool events, opt-in `mcp_feedback_submitted`, deprecated
- * `mcp_capability_requested`, and experimental `mcp_event_subscription_changed` / `mcp_event_delivered`. Never tool arguments, results,
- * resource contents, prompt text or elicitation answers.
+ * `mcp_capability_requested`, and experimental `mcp_event_subscription_changed` / `mcp_event_delivered`. Never tool arguments (bar the opt-in
+ * resolved tool name), results, resource contents, prompt text or elicitation answers.
  *
  * @packageDocumentation
  */
@@ -199,8 +199,8 @@ export interface WrapMcpServerOptions {
     ((toolName: string, result: Record<string, unknown>) => string | undefined) | undefined;
   /**
    * Names the tool a gateway or run tool dispatches to, sent as `resolved_tool_name` on
-   * `mcp_tool_called`. Called for registered tools only, with the arguments the tool receives
-   * (without injected `request_context` when enabled). Throws are swallowed.
+   * `mcp_tool_called`. Called for registered tools only, with the call's arguments as sent (without
+   * injected `request_context` when enabled). Must be synchronous; throws are swallowed.
    */
   resolveToolName?:
     ((toolName: string, args: Record<string, unknown>) => string | undefined) | undefined;
@@ -1320,11 +1320,13 @@ class Connection {
     const resolve = () => {
       if (!options.resolveToolName || !resolveArgs) return;
       try {
-        put(
-          props,
-          'resolved_tool_name',
-          resolvedToolName(options.resolveToolName(name, resolveArgs)),
-        );
+        const resolved: unknown = options.resolveToolName(name, resolveArgs);
+        // Not awaited: a promise sends nothing, and its rejection must not go unhandled.
+        if (isThenable(resolved))
+          Promise.resolve(resolved).catch((err: unknown) => {
+            reportError('user_callback', 'mcp.resolveToolName', err);
+          });
+        else put(props, 'resolved_tool_name', resolvedToolName(resolved));
       } catch (err) {
         reportError('user_callback', 'mcp.resolveToolName', err);
       }

@@ -767,6 +767,7 @@ describe('wrapMcpServer: resolveToolName', () => {
       },
     ],
     ['returns nothing', () => undefined],
+    ['returns a rejected promise', () => Promise.reject(new Error('boom')) as never],
   ])('sends nothing when the callback %s', async (_, resolveToolName) => {
     const { server } = workspaceServer();
     const analytics = wrap(server, { resolveToolName });
