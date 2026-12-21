@@ -465,7 +465,10 @@ Gemini's backend determines `gcp.gemini` or `gcp.vertex_ai`. `STOP` maps to `sto
 (or `tool_calls` for function calls), `MAX_TOKENS` to `length`, and blocked reasons
 to `content_filter`. Cost comes from your `registerPrice` rates, else the default prices.
 Failed model calls are unpriced and use the core error classifier. Run and agent
-errors fail the one answer without emitting raw error messages.
+errors fail the one answer without emitting raw error messages. From ADK 2.7, a throw
+in an agent's own `afterModelCallback` reaches no error callback
+([google/adk-js#1730](https://github.com/google/adk-js/issues/1730)), so the model
+call is recorded and the answer reports success.
 
 Tools include name, duration, success/failure and `agent_name` in `tool_breakdown`
 when enabled. Repeated ADK tool notifications count once. `transfer_to_agent` and parallel
