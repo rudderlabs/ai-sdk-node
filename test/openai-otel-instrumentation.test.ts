@@ -75,7 +75,7 @@ describe.each([false, true])('wrapOpenAI on an instrumented client, emitSpans %s
     expect(analytics.response()).toMatchObject({ llm_call_count: 1 });
   });
 
-  it('a stream reaches the app and the instrumentation through one parse', async () => {
+  it('a stream reaches the app, and the instrumentation as it would unwrapped', async () => {
     const analytics = setup({ emitSpans });
     const model = `gpt-4o-mini-stream-${emitSpans}`;
     const chunks = await aiInteraction({ userId: 'u1' }, async () => {
