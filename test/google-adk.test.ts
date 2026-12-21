@@ -38,7 +38,8 @@ const adkVersion = (
 // ADK 2.6 starts every AgentTool run in a fresh child session, so it never resumes at a sub-agent.
 const adkResumesAgentToolSessions = Number(adkVersion.split('.')[1]) < 6;
 // ADK 2.7 no longer passes a throw from an agent's afterModelCallback to onModelErrorCallback; the
-// error event it yields instead can't be told apart from a model, cached or processor event.
+// error event it yields instead can't be told apart from a model, cached or processor event
+// (google/adk-js#1730).
 const adkReportsAfterModelErrors = Number(adkVersion.split('.')[1]) < 7;
 
 let llm: MockLlmServer;
