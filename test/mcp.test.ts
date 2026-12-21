@@ -729,6 +729,75 @@ describe('wrapMcpServer: request_context', () => {
   );
 });
 
+describe('wrapMcpServer: resolveToolName', () => {
+  it('sends the resolved name beside the registered tool, from arguments without request_context', async () => {
+    const { server } = workspaceServer();
+    const resolveToolName = vi.fn(() => 'calibrate_start');
+    const analytics = wrap(server, { requestContext: true, resolveToolName });
+    const client = await connect(server);
+    await client.callTool({
+      name: 'list_destinations',
+      arguments: { workspace_id: 'w', request_context: { intent: 'debug_delivery' } },
+    });
+    expect(resolveToolName).toHaveBeenCalledExactlyOnceWith('list_destinations', {
+      workspace_id: 'w',
+    });
+    expect(props(analytics, 'mcp_tool_called')).toMatchObject({
+      tool_name: 'list_destinations',
+      resolved_tool_name: 'calibrate_start',
+    });
+  });
+
+  it('is never called for an unregistered tool', async () => {
+    const { server } = workspaceServer();
+    const resolveToolName = vi.fn(() => 'calibrate_start');
+    const analytics = wrap(server, { resolveToolName });
+    const client = await connect(server);
+    await client.callTool({ name: 'nope', arguments: {} }).catch(() => undefined);
+    expect(resolveToolName).not.toHaveBeenCalled();
+    expect(props(analytics, 'mcp_tool_called').tool_name).toBe('unknown');
+    expect(props(analytics, 'mcp_tool_called')).not.toHaveProperty('resolved_tool_name');
+  });
+
+  it.each([
+    [
+      'throws',
+      () => {
+        throw new Error('boom');
+      },
+    ],
+    ['returns nothing', () => undefined],
+  ])('sends nothing when the callback %s', async (_, resolveToolName) => {
+    const { server } = workspaceServer();
+    const analytics = wrap(server, { resolveToolName });
+    const client = await connect(server);
+    await client.callTool({ name: 'list_destinations', arguments: { workspace_id: 'w' } });
+    expect(props(analytics, 'mcp_tool_called')).toMatchObject({ tool_status: 'success' });
+    expect(props(analytics, 'mcp_tool_called')).not.toHaveProperty('resolved_tool_name');
+  });
+
+  it('resolves on a low-level server once its tools/list finds the tool', async () => {
+    const server = new Server(
+      { name: 'low-mcp', version: '1.0.0' },
+      { capabilities: { tools: {} } },
+    );
+    server.setRequestHandler(ListToolsRequestSchema, () => ({
+      tools: [{ name: 'run_tool', inputSchema: { type: 'object' as const } }],
+    }));
+    server.setRequestHandler(CallToolRequestSchema, () => ({ content: [] }));
+    const resolveToolName = vi.fn((_: string, args: Record<string, unknown>) =>
+      String(args.tool_name),
+    );
+    const analytics = wrap(server, { resolveToolName });
+    const client = await connect(server);
+    await client.callTool({ name: 'run_tool', arguments: { tool_name: 'jira.issues/search' } });
+    expect(props(analytics, 'mcp_tool_called')).toMatchObject({
+      tool_name: 'run_tool',
+      resolved_tool_name: 'jira.issues/search',
+    });
+  });
+});
+
 describe('wrapMcpServer: declared tool events and capability requests', () => {
   it('sends a declared tool event from the same rules as chat', async () => {
     const { server } = workspaceServer();
