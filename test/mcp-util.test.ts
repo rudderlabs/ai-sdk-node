@@ -20,6 +20,8 @@ import {
   MAX_LABEL_LENGTH,
   MAX_TEXT_LENGTH,
   requestedFields,
+  RESOLVED_TOOL_NAME,
+  resolvedToolName,
   resultStats,
   sessionFrom,
   templateMatcher,
@@ -28,6 +30,15 @@ import {
   USER_AGENT_VERSION,
 } from '../src/mcp/util.ts';
 
+const resolvedToolNameFixture = JSON.parse(
+  readFileSync(
+    new URL('../spec/fixtures/mcp-resolved-tool-name-v0.1.json', import.meta.url),
+    'utf8',
+  ),
+) as {
+  pattern: string;
+  cases: Array<{ name: string; returned: unknown; expected: string | null }>;
+};
 const clientInfoFixture = JSON.parse(
   readFileSync(new URL('../spec/fixtures/mcp-client-info-v0.1.json', import.meta.url), 'utf8'),
 ) as {
@@ -183,6 +194,17 @@ describe('mcp util', () => {
     ({ field, value, expected }) => {
       const read = field === 'client_version' ? clientVersion : clientText;
       expect(read(value) ?? null).toBe(expected);
+    },
+  );
+
+  it('resolved tool name fixture: pattern matches', () => {
+    expect(RESOLVED_TOOL_NAME.source).toBe(resolvedToolNameFixture.pattern);
+  });
+
+  it.each(resolvedToolNameFixture.cases)(
+    'resolved tool name fixture: $name',
+    ({ returned, expected }) => {
+      expect(resolvedToolName(returned) ?? null).toBe(expected);
     },
   );
 

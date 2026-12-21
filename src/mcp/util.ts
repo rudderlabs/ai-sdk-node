@@ -98,6 +98,14 @@ export function clientVersion(value: unknown): string | undefined {
     : undefined;
 }
 
+export const RESOLVED_TOOL_NAME = /^[A-Za-z0-9_./-]{1,128}$/;
+
+/** `resolved_tool_name` (spec/fixtures/mcp-resolved-tool-name-v0.1.json): absent unless a non-empty string. */
+export function resolvedToolName(value: unknown): string | undefined {
+  if (typeof value !== 'string' || !value) return undefined;
+  return RESOLVED_TOOL_NAME.test(value) && !hasSensitive(value) ? value : 'unknown';
+}
+
 /** `_meta` objects whose `model` names the calling model, in precedence order: SEP-2817, then Codex CLI. */
 export const CALLER_MODEL_META = ['io.modelcontextprotocol/aiInvocation', 'x-codex-turn-metadata'];
 export const CALLER_MODEL_PATTERN =

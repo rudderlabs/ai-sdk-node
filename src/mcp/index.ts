@@ -19,8 +19,8 @@ import { stripBinary } from '../core/normalize.js';
  *
  * Events: `mcp_client_seen`, `mcp_tool_called`, `mcp_elicitation_completed`, `mcp_resource_read`,
  * `mcp_prompt_used`, declared tool events, opt-in `mcp_feedback_submitted`, deprecated
- * `mcp_capability_requested`, and experimental `mcp_event_subscription_changed` / `mcp_event_delivered`. Never tool arguments, results,
- * resource contents, prompt text or elicitation answers.
+ * `mcp_capability_requested`, and experimental `mcp_event_subscription_changed` / `mcp_event_delivered`. Never tool arguments (bar the opt-in
+ * resolved tool name), results, resource contents, prompt text or elicitation answers.
  *
  * @packageDocumentation
  */
@@ -68,6 +68,7 @@ import {
   inactivitySession,
   registeredNames,
   requestedFields,
+  resolvedToolName,
   closedList,
   dropOlderThan,
   errorMessage,
@@ -197,6 +198,13 @@ export interface WrapMcpServerOptions {
   classifyToolError?:
     ((toolName: string, result: Record<string, unknown>) => string | undefined) | undefined;
   /**
+   * Names the tool a gateway or run tool dispatches to, sent as `resolved_tool_name` on
+   * `mcp_tool_called`. Called for registered tools only, with the call's arguments as sent (without
+   * injected `request_context` when enabled). Must be synchronous; throws are swallowed.
+   */
+  resolveToolName?:
+    ((toolName: string, args: Record<string, unknown>) => string | undefined) | undefined;
+  /**
    * Declared tool events: `{ tools: { create_audience: 'audience_created' } }`. Rules see the
    * tool's arguments (without injected `request_context` when enabled) and its result
    * (`structuredContent`, else the parsed text). Native context and client-sent context when off
@@ -323,6 +331,7 @@ interface Options {
   resolveClient: WrapMcpServerOptions['resolveClient'];
   clientInfoFallback: WrapMcpServerOptions['clientInfoFallback'];
   classifyToolError: WrapMcpServerOptions['classifyToolError'];
+  resolveToolName: WrapMcpServerOptions['resolveToolName'];
   rules: Map<string, ToolEventRule>;
   intents: string[] | undefined;
   userSentiment: boolean;
@@ -1306,9 +1315,31 @@ class Connection {
         this.wrapped.state.scopes.set(key, entry);
       }
     };
+    // Copied now: a low-level server's tool may run, and change its arguments, before listing resolves.
+    // A call without a name can match a tool registered as `unknown`; it names nothing to resolve.
+    const resolveArgs =
+      options.resolveToolName && typeof params.name === 'string'
+        ? structuredClone(args ?? {})
+        : undefined;
+    const resolve = () => {
+      if (!options.resolveToolName || !resolveArgs) return;
+      try {
+        const resolved: unknown = options.resolveToolName(name, resolveArgs);
+        // Not awaited: a promise sends nothing, and its rejection must not go unhandled.
+        if (isThenable(resolved))
+          Promise.resolve(resolved).catch((err: unknown) => {
+            reportError('user_callback', 'mcp.resolveToolName', err);
+          });
+        else put(props, 'resolved_tool_name', resolvedToolName(resolved));
+      } catch (err) {
+        reportError('user_callback', 'mcp.resolveToolName', err);
+      }
+    };
     const waits: Array<Promise<unknown>> = [];
-    if (isObject(registry)) argumentKeys();
-    else {
+    if (isObject(registry)) {
+      argumentKeys();
+      if (registered) resolve();
+    } else {
       // A low-level server has no registry: ask its own tools/list handler, now, never a past listing.
       waits.push(
         this.listed('tools', name, extra, params._meta).then((found) => {
@@ -1317,6 +1348,7 @@ class Connection {
             pending.toolName = name;
             ctx.toolName = name;
             pending.inputSchema = isObject(found.inputSchema) ? found.inputSchema : {};
+            resolve();
           }
           argumentKeys();
         }),
@@ -2683,6 +2715,7 @@ function normalizeOptions(options: WrapMcpServerOptions): Options {
     resolveClient: options.resolveClient,
     clientInfoFallback: options.clientInfoFallback,
     classifyToolError: options.classifyToolError,
+    resolveToolName: options.resolveToolName,
     rules,
     intents: rcOptions.intents?.length ? closedList(rcOptions.intents) : undefined,
     userSentiment: rcOptions.userSentiment ?? true,
