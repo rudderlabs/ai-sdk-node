@@ -1223,7 +1223,11 @@ describe('review fixes', () => {
     script('answer');
     await run(r).catch(() => undefined);
     expect(after).toHaveBeenCalled();
-    expect(analytics.response()).toMatchObject({ response_status: 'error', llm_call_count: 1 });
+    expect(analytics.response()).toMatchObject({
+      response_status: 'error',
+      error_type: 'app_error',
+      llm_call_count: 1,
+    });
     expect(analytics.one('ai_llm_response_received').properties.error_type).toBeUndefined();
   });
 

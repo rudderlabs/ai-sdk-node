@@ -80,6 +80,8 @@ interface Turn {
   /** Requests already recorded, so a later model error still fails the answer. */
   recorded: WeakSet<object>;
   tools: BoundedMap<Context, ToolCall>;
+  /** The latest model response's errorCode: an error event with another one is an ADK error. */
+  responseErrorCode?: string | undefined;
   errorType?: string | undefined;
   answer?: string | undefined;
   /** For an AgentTool child run: the AgentTool call in the caller's turn. */
@@ -289,6 +291,7 @@ export class RudderStackAdkPlugin extends BasePlugin {
     safe(() => {
       const { callbackContext: ctx, llmResponse } = params;
       const turn = this.#turns.get(ctx.invocationId);
+      if (turn && !llmResponse.partial) turn.responseErrorCode = llmResponse.errorCode;
       const call = turn?.calls.get(ctx.eventActions);
       if (!turn || !call) return;
       if (
@@ -505,6 +508,10 @@ export class RudderStackAdkPlugin extends BasePlugin {
     safe(() => {
       const { invocationContext, event } = params;
       const turn = this.#turns.get(invocationContext.invocationId);
+      // From ADK 2.7 a throw in the agent's own afterModelCallback ends the step with an error
+      // event and no onModelErrorCallback, so the answer fails here.
+      if (turn && event.errorCode && !event.partial && event.errorCode !== turn.responseErrorCode)
+        turn.errorType ??= classifyError({ code: event.errorCode, message: event.errorMessage });
       // A child run's text is the AgentTool result, not the answer.
       if (
         !turn ||
