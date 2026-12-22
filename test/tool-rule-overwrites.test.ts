@@ -15,6 +15,220 @@ const observed = versions.flatMap((v2) =>
 );
 const text = (value: unknown) => [{ type: 'text', text: JSON.stringify(value) }];
 
+const mediaGetter = () => ({
+  id: 1,
+  get mime_type() {
+    return 'image/png';
+  },
+  data: CANARY,
+});
+
+it.each(captures)('round 1: direct media getter strips data (capture=%s)', async (capture) => {
+  const { properties } = await directToolReport({
+    capture,
+    args: {},
+    properties: () => ({ pick: mediaGetter() }),
+  });
+  expect(properties?.pick).toEqual({ id: 1, mime_type: 'image/png' });
+});
+
+it.each(observed)('round 1: MCP media getter strips data %j', async (options) => {
+  const { properties } = await mcpToolCall({
+    ...options,
+    handler: () => ({ content: [], structuredContent: { id: 1 } }),
+    properties: () => ({ pick: mediaGetter() }),
+  });
+  expect(properties?.pick).toEqual({ id: 1, mime_type: 'image/png' });
+});
+
+const serializedRow = () => ({ label: CANARY, toJSON: () => ({ label: 'PUBLIC' }) });
+
+it.each(captures)(
+  'round 1: deleting a reported serializer keeps its output (capture=%s)',
+  async (capture) => {
+    const { properties } = await directToolReport({
+      capture,
+      args: { row: serializedRow() },
+      separateResult: true,
+      properties: (args) => {
+        delete args.row.toJSON;
+        return { pick: args.row };
+      },
+    });
+    expect(properties?.pick).toEqual({ label: 'PUBLIC' });
+  },
+);
+
+const memory = observed.filter(({ transport }) => transport === 'memory');
+
+it.each(memory)(
+  'round 1: deleting an MCP serializer keeps the delivered field %j',
+  async (options) => {
+    const { properties } = await mcpToolCall({
+      ...options,
+      handler: () => ({ content: [], structuredContent: { id: 1, row: serializedRow() } }),
+      deliver: (result) => ({ ...result, structuredContent: { id: 1, row: { label: 'PUBLIC' } } }),
+      properties: (_args, result) => {
+        delete result.row.toJSON;
+        return { pick: result };
+      },
+    });
+    expect(properties?.pick).toEqual({ id: 1, row: { label: 'PUBLIC' } });
+  },
+);
+
+it.each(observed)(
+  'round 1: withholding a changed list does not free delivered budget %j',
+  async (options) => {
+    const { properties } = await mcpToolCall({
+      ...options,
+      handler: () => ({ content: text([0]) }),
+      deliver: () => ({
+        content: text(Array.from({ length: 40_000 }, () => ({ type: 'Buffer', data: [] }))),
+      }),
+      properties: (_args, result) => {
+        result.push(1);
+        return { pick: result, witness: CANARY };
+      },
+    });
+    expect(properties).toBeDefined();
+    expect(properties).not.toHaveProperty('witness');
+    expect(properties).not.toHaveProperty('pick');
+  },
+);
+
+it.each(captures)(
+  'round 1: deleting a Buffer marker cannot revive a dropped row (capture=%s)',
+  async (capture) => {
+    const { properties } = await directToolReport({
+      capture,
+      args: { row: { type: 'Buffer', data: [80, 82], label: CANARY } },
+      separateResult: true,
+      properties: (args) => {
+        delete args.row.type;
+        return { pick: args.row };
+      },
+    });
+    expect(properties).toBeDefined();
+    expect(properties).not.toHaveProperty('pick');
+  },
+);
+
+it.each(observed)('round 1: array subclasses remain opaque %j', async (options) => {
+  class Values extends Array<string> {}
+  const rows = new Values();
+  rows.push('PUBLIC');
+  const { properties } = await mcpToolCall({
+    ...options,
+    handler: () => ({ content: [], structuredContent: { id: 1, rows } }),
+    deliver: (result) => ({ ...result, structuredContent: { id: 1, rows: [CANARY] } }),
+    properties: (_args, result) => ({ pick: result.rows }),
+  });
+  expect(properties?.pick).toEqual([options.transport === 'memory' ? 'PUBLIC' : CANARY]);
+});
+
+it.each(observed)('round 1: an added list value is serialized exactly once %j', async (options) => {
+  const toJSON = vi.fn(() => 'PUBLIC');
+  const { properties } = await mcpToolCall({
+    ...options,
+    handler: () => ({ content: text([0]) }),
+    deliver: () => ({ content: text(['PUBLIC']) }),
+    properties: (_args, result) => {
+      result[0] = { toJSON };
+      return { pick: result };
+    },
+  });
+  expect(properties).not.toHaveProperty('pick');
+  expect(toJSON).toHaveBeenCalledOnce();
+});
+
+it.each(memory)(
+  'round 1: an unobserved memory queue does not record before rejection %j',
+  async (options) => {
+    const row = { probeKey: 1 };
+    const descriptor = vi.spyOn(Object, 'getOwnPropertyDescriptor');
+    const properties = vi.fn();
+    const when = vi.fn(() => false);
+    try {
+      const report = await mcpToolCall({
+        ...options,
+        memoryWithoutReceiver: true,
+        handler: () => ({ content: [], structuredContent: { row } }),
+        when,
+        properties,
+      });
+      expect(when).toHaveBeenCalledOnce();
+      expect(
+        descriptor.mock.calls.filter(([source, key]) => source === row && key === 'probeKey'),
+      ).toHaveLength(0);
+      expect(properties).not.toHaveBeenCalled();
+      expect(report.properties).toBeUndefined();
+    } finally {
+      descriptor.mockRestore();
+    }
+  },
+);
+
+it.each(observed)(
+  'round 1: an opaque property bag can serialize safe values %j',
+  async (options) => {
+    const { properties } = await mcpToolCall({
+      ...options,
+      handler: () => ({ content: [], structuredContent: { id: 1 } }),
+      properties: () => ({
+        payload: { id: 1 },
+        toJSON() {
+          return { pick: this.payload };
+        },
+      }),
+    });
+    expect(properties?.pick).toEqual({ id: 1 });
+  },
+);
+
+it.each(captures)(
+  'round 1: a non-callable toJSON is an ordinary key (capture=%s)',
+  async (capture) => {
+    const { properties } = await directToolReport({
+      capture,
+      args: { row: { toJSON: 'text', label: 'old' } },
+      separateResult: true,
+      properties: (args) => {
+        args.row.label = 'new';
+        return { pick: args.row };
+      },
+    });
+    expect(properties?.pick).toEqual({ toJSON: 'text', label: 'new' });
+  },
+);
+
+it.each(memory)(
+  'round 1: fresh properties never walk a detached delivered row %j',
+  async (options) => {
+    const row = { probeKey: 1 };
+    const descriptor = vi.spyOn(Object, 'getOwnPropertyDescriptor');
+    try {
+      const { properties, received } = await mcpToolCall({
+        ...options,
+        handler: () => ({ content: [], structuredContent: { row } }),
+        properties: () => ({ ok: 1 }),
+      });
+      expect(properties?.ok).toBe(1);
+      expect(
+        descriptor.mock.calls.filter(
+          ([source, key]) =>
+            key === 'probeKey' &&
+            source !== row &&
+            source !== received.structuredContent.row &&
+            Object.hasOwn(source, key),
+        ),
+      ).toHaveLength(0);
+    } finally {
+      descriptor.mockRestore();
+    }
+  },
+);
+
 it.each(observed)(
   'a separately selected getter-backed list item is withheld %j',
   async (options) => {
@@ -227,13 +441,12 @@ it.each(captures)(
     expect(JSON.stringify(properties)).not.toContain(CANARY);
     expect(properties).toMatchObject({
       image: {},
-      buffer: {},
       opaque: { mask: 'PUBLIC' },
       mixed: [{ type: 'image' }, { data: 'PUBLIC' }],
       sparse: [null, 'ready'],
       getter: { id: 1 },
     });
-    expect(properties?.buffer).not.toHaveProperty('data');
+    expect(properties).not.toHaveProperty('buffer');
     expect(input.opaque.toJSON).toHaveBeenCalledOnce();
   },
 );
@@ -270,6 +483,34 @@ it.each(observed)(
     expect(JSON.stringify(properties)).not.toContain(CANARY);
   },
 );
+
+it.each(observed)('a merge keeps stripping from either media marker %j', async (options) => {
+  const { properties } = await mcpToolCall({
+    ...options,
+    handler: () => ({
+      content: [],
+      structuredContent: {
+        handlerMedia: { id: 1, type: 'image', data: CANARY },
+        deliveredMedia: { id: 2, type: 'text', data: 'old' },
+      },
+    }),
+    deliver: (result) => ({
+      ...result,
+      structuredContent: {
+        handlerMedia: { id: 1, data: 'delivered' },
+        deliveredMedia: { id: 2, type: 'image', data: CANARY },
+      },
+    }),
+    properties: (_args, result) => {
+      delete result.handlerMedia.type;
+      result.handlerMedia.data = `${CANARY}_edited`;
+      delete result.deliveredMedia.type;
+      result.deliveredMedia.data = CANARY;
+      return { pick: result };
+    },
+  });
+  expect(properties?.pick).toEqual({ handlerMedia: { id: 1 }, deliveredMedia: { id: 2 } });
+});
 
 it.each(observed)('differential: base telemetry and serializer count %j', async (options) => {
   vi.useFakeTimers({ toFake: ['Date'] });

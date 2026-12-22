@@ -37,8 +37,12 @@ export function canObserveTransportWrites(transport: object, seen = new Set<obje
   if (types.isProxy(transport) || seen.has(transport)) return false;
   seen.add(transport);
   const own = (key: string): unknown => Object.getOwnPropertyDescriptor(transport, key)?.value;
+  const peer = own('_otherTransport');
   return (
-    ['_stdout', '_sseResponse', '_otherTransport', '_streamMapping'].some((key) => !!own(key)) ||
+    ['_stdout', '_sseResponse', '_streamMapping'].some((key) => !!own(key)) ||
+    (isObject(peer) &&
+      !types.isProxy(peer) &&
+      typeof Object.getOwnPropertyDescriptor(peer, 'onmessage')?.value === 'function') ||
     ['_wire', '_webStandardTransport'].some((key) => {
       const wrapped = own(key);
       return isObject(wrapped) && canObserveTransportWrites(wrapped, seen);

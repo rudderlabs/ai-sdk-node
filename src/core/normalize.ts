@@ -64,17 +64,34 @@ function stripNormal(
 
 /** An object whose keys mark it as media, as {@link stripNormal} reads them. */
 const isMedia = (value: Record<string, unknown>, kind: unknown = value.type): boolean =>
-  Object.keys(value).some((k) => MEDIA_KEYS.has(k)) ||
-  (typeof kind === 'string' && MEDIA_TYPES.has(kind));
+  hasMediaMarker(Object.keys(value), kind);
+
+function hasMediaMarker(keys: Iterable<string>, kind: unknown): boolean {
+  if (typeof kind === 'string' && MEDIA_TYPES.has(kind)) return true;
+  for (const key of keys) if (MEDIA_KEYS.has(key)) return true;
+  return false;
+}
+
+export const stripMarkedPayload = (
+  keys: Iterable<string>,
+  kind: unknown,
+  kept: Array<[string, unknown]>,
+): Array<[string, unknown]> =>
+  kind === 'Buffer' || hasMediaMarker(keys, kind)
+    ? kept.filter(([key]) => !PAYLOAD_KEYS.has(key))
+    : kept;
 
 export function stripReportedPayload(
   seed: unknown,
   entries: Array<[string, unknown]>,
 ): Array<[string, unknown]> {
-  return seed === undefined || (isObject(seed) && (isMedia(seed) || isBytes(seed)))
+  return isObject(seed) && (isMedia(seed) || isBytes(seed))
     ? entries.filter(([key]) => !PAYLOAD_KEYS.has(key))
     : entries;
 }
+
+export const droppedReportedPayload = (value: unknown): boolean =>
+  value === undefined || isBytes(value);
 
 /** A media or `Buffer`-typed object the budget cut: its marker may be among the values left out, so its payload goes too. */
 export const cutMedia = (
@@ -89,9 +106,7 @@ export const cutMedia = (
   } catch {
     kind = undefined;
   }
-  return isMedia(original as Record<string, unknown>, kind) || kind === 'Buffer'
-    ? kept.filter(([k]) => !PAYLOAD_KEYS.has(k))
-    : kept;
+  return stripMarkedPayload(Object.keys(original), kind, kept);
 };
 
 export const MAX_DEPTH = 64;

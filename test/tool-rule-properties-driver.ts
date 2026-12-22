@@ -131,10 +131,15 @@ export interface McpCall {
    * runs before the write, as it does once the tool's name is known.
    */
   ruleAfterWrite?: boolean;
+  memoryWithoutReceiver?: boolean;
 }
 
 /** A server-side transport plus the JSON-RPC messages its client received. */
-function connection(kind: Transport, v2: boolean): { transport: any; received: () => any[] } {
+function connection(
+  kind: Transport,
+  v2: boolean,
+  memoryWithoutReceiver = false,
+): { transport: any; received: () => any[] } {
   const messages: any[] = [];
   let wire = '';
   const parsed = (): any[] =>
@@ -154,7 +159,7 @@ function connection(kind: Transport, v2: boolean): { transport: any; received: (
     };
   if (kind === 'memory') {
     const [client, server]: any[] = v2 ? Memory2.createLinkedPair() : Memory1.createLinkedPair();
-    client.onmessage = (message: any) => messages.push(message);
+    if (!memoryWithoutReceiver) client.onmessage = (message: any) => messages.push(message);
     return { transport: server, received: () => messages };
   }
   if (kind === 'stdio') {
@@ -204,7 +209,7 @@ export async function mcpToolCall(call: McpCall): Promise<{
       tools: { lookup: { event: 'looked_up', when: call.when, properties: call.properties } },
     },
   });
-  const { transport, received } = connection(call.transport, call.v2);
+  const { transport, received } = connection(call.transport, call.v2, call.memoryWithoutReceiver);
   // App send middleware, installed before connect so the SDK's hook sits above it.
   const send = transport.send.bind(transport);
   transport.send = async (message: any, options: any) => {

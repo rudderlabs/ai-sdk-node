@@ -2,19 +2,22 @@ import { types } from 'node:util';
 import {
   Budget,
   cutMedia,
+  droppedReportedPayload,
   MAX_DEPTH,
   MAX_NODES,
   stripBinary,
   stripReportedPayload,
   stripShared,
 } from './normalize.js';
-import { ownRuleEntry, plainRuleValue } from './rule-value.js';
+import { plainRuleValue, ruleAccessor } from './rule-value.js';
 
 export interface RuleWalk {
   seeds?: WeakMap<object, unknown> | undefined;
   sources?: WeakMap<object, object>;
+  cuts?: WeakSet<object>;
   entries?: (source: object) => ReadonlyMap<string, unknown> | undefined;
   useLive?: (source: object) => boolean;
+  budgetBaseline?: (source: object) => unknown;
   replacement?: (
     source: object,
     parent: object | undefined,
@@ -23,6 +26,8 @@ export interface RuleWalk {
 }
 
 export type ResolveRule = (value: unknown, options?: RuleWalk) => unknown;
+
+const serializedMemoEntries = new WeakMap<WeakMap<object, unknown>, WeakSet<object>>();
 
 /** Values the provider responses a root's projections read may hold together (a test seam). */
 export const sourceLimit = { nodes: MAX_NODES * MAX_DEPTH, visits: MAX_NODES * 64 };
@@ -37,6 +42,7 @@ interface Resolved {
   value: unknown;
   json: unknown;
   invalid?: boolean;
+  serialized?: true;
 }
 
 const CAPPED = Symbol('too much work to measure exactly');
@@ -82,10 +88,10 @@ class Threw {
  * again (as on base); `recall` serves the exact measure from that record without growing it, and
  * reads only what the walk never reached.
  */
-function propertyReads(): { once: ReadOnce; recall: ReadOnce } {
+function propertyReads(liveRule = false): { once: ReadOnce; recall: ReadOnce } {
   const reads = new WeakMap<object, Map<string | number, unknown>>();
   const settle = (value: unknown): unknown => {
-    if (value instanceof Threw) throw value.error;
+    if (!(liveRule && types.isProxy(value)) && value instanceof Threw) throw value.error;
     return value;
   };
   return {
@@ -302,6 +308,7 @@ export function captureValue<T = unknown>(
   );
   const path = new Set<object>();
   let rule: RuleWalk | undefined;
+  let readLive: ReadOnce | undefined;
   const live = new Map<object, Resolved>();
   const priorCosts = new WeakMap<object, number>();
   const priorCost = (value: unknown, depth = 0): number => {
@@ -322,9 +329,9 @@ export function captureValue<T = unknown>(
   // Each root has its own budget; walks nested in one (a recipe's resolves) share it.
   let budget = new Budget();
   let nesting = 0;
-  const chargePrior = (prior: Resolved, before: number): void => {
+  const chargePrior = (prior: unknown, before: number): void => {
     if (budget.left > 0)
-      budget.left = Math.max(0, Math.min(budget.left, before - priorCost(prior.value)));
+      budget.left = Math.max(0, Math.min(budget.left, before - priorCost(prior)));
   };
   // Values this root's budget cut short are never memoised: a later root of the report captures
   // them whole. Their serializer output is kept so the app serializer still runs once per report.
@@ -357,7 +364,10 @@ export function captureValue<T = unknown>(
   };
   const spent = (): boolean => {
     if (budget.take()) return false;
-    for (const open of path) cut.add(open);
+    for (const open of path) {
+      cut.add(open);
+      rule?.cuts?.add(open);
+    }
     return true;
   };
   const root = <R>(run: () => R): R => {
@@ -409,25 +419,55 @@ export function captureValue<T = unknown>(
       return { value, json: value };
     }
     if (running.has(value)) return { value: null, json: null };
-    if (path.has(value) || depth >= 64) return { value: undefined, json: undefined, invalid: true };
-    const replacement = rule?.replacement?.(value, parent, key);
-    if (replacement) return { value: replacement.value, json: replacement.value };
+    if (path.has(value) || depth >= 64) {
+      if (rule?.cuts) for (const open of path) rule.cuts.add(open);
+      return { value: undefined, json: undefined, invalid: true };
+    }
+    const before = budget.left;
+    const baseline = rule?.budgetBaseline?.(value);
     const prior =
       memo.get(value) ??
       (captured instanceof WeakMap && captured.has(value)
         ? { value: captured.get(value), json: captured.get(value) }
         : undefined);
-    const plain = rule !== undefined && rule.useLive?.(value) !== false && plainRuleValue(value);
+    const replacement = rule?.replacement?.(value, parent, key);
+    if (replacement) {
+      if (prior) chargePrior(prior.value, before);
+      if (baseline !== undefined) chargePrior(baseline, before);
+      return { value: replacement.value, json: replacement.value };
+    }
+    const plain =
+      rule !== undefined &&
+      rule.useLive?.(value) !== false &&
+      !prior?.serialized &&
+      !(captured instanceof WeakMap && serializedMemoEntries.get(captured)?.has(value)) &&
+      !(rule.seeds && serializedMemoEntries.get(rule.seeds)?.has(value)) &&
+      plainRuleValue(value);
     const previous = plain ? live.get(value) : prior;
-    const before = budget.left;
     if (previous) {
-      if (plain && prior) chargePrior(prior, before);
+      if (plain && prior) chargePrior(prior.value, before);
+      if (baseline !== undefined) chargePrior(baseline, before);
       return previous;
     }
     if (seeded && !plain) return { value: undefined, json: undefined, invalid: true };
+    const seed = plain && rule?.seeds?.has(value) ? rule.seeds : undefined;
+    const reported = seed ? seed.get(value) : prior?.value;
+    if (plain && (seed || (prior && !rule?.useLive)) && droppedReportedPayload(reported)) {
+      if (prior) chargePrior(prior.value, before);
+      if (baseline !== undefined) chargePrior(baseline, before);
+      return { value: undefined, json: undefined, invalid: true };
+    }
     const entries = plain ? rule?.entries?.(value) : undefined;
-    const readPlain = (key: string | number): unknown =>
-      entries ? entries.get(String(key)) : ownRuleEntry(value, key);
+    const read = (key: string | number): unknown => {
+      const entry = entries?.get(String(key));
+      return entries && entry !== ruleAccessor
+        ? entry
+        : (plain ? (readLive ??= propertyReads(true).once) : readOnce)(
+            value,
+            key,
+            () => (value as Record<string | number, unknown>)[key],
+          );
+    };
     path.add(value);
     try {
       if (!plain && recipe in value) {
@@ -445,7 +485,7 @@ export function captureValue<T = unknown>(
       try {
         if (!plain && dispatch) serializer = findSerializer(value);
       } catch {
-        const failed = { value: null, json: null };
+        const failed = { value: null, json: null, serialized: true } as const;
         memo.set(value, failed);
         return failed;
       }
@@ -461,8 +501,9 @@ export function captureValue<T = unknown>(
         } finally {
           running.delete(value);
         }
-        remember(value, output);
-        return output;
+        const serialized = { ...output, serialized: true } as const;
+        remember(value, serialized);
+        return serialized;
       }
       // JSON unboxes these after toJSON, including nested wrappers.
       if (value instanceof Number || value instanceof String || value instanceof Boolean) {
@@ -506,7 +547,7 @@ export function captureValue<T = unknown>(
           const length = entries ? (entries.get('length') as number) : value.length;
           for (let i = 0; i < length; i++) {
             if (spent()) break;
-            add(plain ? readPlain(i) : readOnce(value, i, () => value[i]), i);
+            add(read(i), i);
           }
         } else {
           let index = 0;
@@ -556,31 +597,13 @@ export function captureValue<T = unknown>(
           for (const key of entries?.keys() ?? Object.keys(value)) {
             if (spent()) {
               // A cut media object may have lost its marker: its payload goes too.
-              normal.splice(
-                0,
-                normal.length,
-                ...cutMedia(value, normal, () =>
-                  plain
-                    ? readPlain('type')
-                    : readOnce(value, 'type', () => (value as { type?: unknown }).type),
-                ),
-              );
+              normal.splice(0, normal.length, ...cutMedia(value, normal, () => read('type')));
               break;
             }
-            visit(key, () =>
-              plain
-                ? readPlain(key)
-                : readOnce(value, key, () => (value as Record<string, unknown>)[key]),
-            );
+            visit(key, () => read(key));
           }
         }
-        const kept =
-          plain && (prior || rule?.seeds?.has(value))
-            ? stripReportedPayload(
-                rule?.seeds?.has(value) ? rule.seeds.get(value) : prior?.value,
-                normal,
-              )
-            : normal;
+        const kept = plain ? stripReportedPayload(reported, normal) : normal;
         output = {
           value: Object.fromEntries(kept),
           json: value instanceof Map ? {} : Object.fromEntries(json),
@@ -592,7 +615,8 @@ export function captureValue<T = unknown>(
       remember(value, output, plain);
       return output;
     } finally {
-      if (plain && prior) chargePrior(prior, before);
+      if (plain && prior) chargePrior(prior.value, before);
+      if (baseline !== undefined) chargePrior(baseline, before);
       path.delete(value);
     }
   };
@@ -606,12 +630,15 @@ export function captureValue<T = unknown>(
   };
   const resolveRule: ResolveRule = (value, options = {}) => {
     const previous = rule;
+    const previousReads = readLive;
     rule = options;
+    readLive = undefined;
     try {
       return resolve(value);
     } finally {
       live.clear();
       rule = previous;
+      readLive = previousReads;
     }
   };
   // UTF-8 bytes of the memoised json as compact JSON. It shares sub-trees, so each place counts
@@ -700,7 +727,14 @@ export function captureValue<T = unknown>(
       // One pass: each distinct container is stripped once and reused where it appears; consumers
       // re-walk it with their own budget and depth cap.
       const shared = new Map<object, unknown>();
-      for (const [key, output] of memo) remembered.set(key, stripShared(output.value, shared));
+      let serialized = serializedMemoEntries.get(remembered);
+      for (const [key, output] of memo) {
+        remembered.set(key, stripShared(output.value, shared));
+        if (output.serialized) {
+          if (!serialized) serializedMemoEntries.set(remembered, (serialized = new WeakSet()));
+          serialized.add(key);
+        }
+      }
     }
     memo.clear();
     path.clear();

@@ -2302,18 +2302,13 @@ class Connection {
     }
     const placable = handler?.freeze();
     const build: DeclaredBuilder = (resolve, delivered, observed) => {
-      const live = handler && observed;
+      const live = observed && handler;
       const opaque =
         live &&
         value !== null &&
         typeof value === 'object' &&
         (types.isProxy(extra) ||
-          (hasSerializer(extra) &&
-            Object.keys(extra).some((key) => {
-              const descriptor = Object.getOwnPropertyDescriptor(extra, key);
-              if (!descriptor || !('value' in descriptor)) return true;
-              return descriptor.value !== null && typeof descriptor.value === 'object';
-            })));
+          (!plainRuleValue(extra) && hasSerializer(extra) && live.cannotPlaceOpaqueBag(extra)));
       if (
         delivered &&
         (live && !opaque ? value === null || typeof value !== 'object' : !isObject(value))
@@ -2332,21 +2327,30 @@ class Connection {
       let resolved: unknown;
       if (handler && observed) {
         if (placable && !opaque) {
-          const captured = stripBinary(
-            observed.resolve(observed.snapshot, {
-              replacement: (source) =>
-                copiedBytes.has(source) ? { value: bytePlaceholder } : undefined,
-            }),
-          );
-          const projected =
-            projection && isObject(captured)
-              ? stripBinary(toolResultValue(captured.content))
-              : undefined;
+          let paths: { result: unknown; projection: unknown } | undefined;
+          let projected: { value: unknown } | undefined;
+          const deliveredProjection = (): unknown =>
+            (projected ??= {
+              value:
+                observed.snapshot?.structuredContent ?? toolResultValue(observed.snapshot?.content),
+            }).value;
           resolved = handler.capture(
             extra,
-            { result: captured, projection: projected },
+            () =>
+              (paths ??= {
+                result: captureValue(
+                  undefined,
+                  (_unused, _resolve, _size, _failed, _top, resolveRule) =>
+                    resolveRule(observed.snapshot, {
+                      replacement: (source) =>
+                        copiedBytes.has(source) ? { value: bytePlaceholder } : undefined,
+                    }),
+                ),
+                projection: projection ? stripBinary(deliveredProjection()) : undefined,
+              }),
             observed.resolve,
             new WeakSet(observed.aliases.map(([source]) => source)),
+            deliveredProjection,
           );
         } else if (opaque && placable) {
           // Main still dispatches the serializer, but its output cannot prove handler provenance.

@@ -1,7 +1,13 @@
 import { types } from 'node:util';
 import type { ResolveRule } from '../core/capture-value.js';
-import { Budget, MAX_DEPTH, stripBinary } from '../core/normalize.js';
-import { ownRuleEntry, plainRuleValue } from '../core/rule-value.js';
+import {
+  Budget,
+  MAX_DEPTH,
+  stripBinary,
+  stripMarkedPayload,
+  stripReportedPayload,
+} from '../core/normalize.js';
+import { ownRuleEntry, plainRuleValue, ruleAccessor } from '../core/rule-value.js';
 import { isObject, type Json } from './util.js';
 
 type Path = readonly string[];
@@ -22,18 +28,28 @@ function at(value: unknown, path: Path): unknown {
   return value;
 }
 
-function entries(value: object, budget: Budget, accessor?: () => void): Map<string, unknown> {
+function entries(
+  value: object,
+  budget: Budget,
+  envelope: boolean,
+  accessor?: () => void,
+): Map<string, unknown> {
   const data = new Map<string, unknown>();
   const read = (key: string): void => {
     const descriptor = Object.getOwnPropertyDescriptor(value, key);
-    if (descriptor && !('value' in descriptor)) accessor?.();
-    data.set(key, descriptor?.value);
+    if (descriptor && 'value' in descriptor) data.set(key, descriptor.value);
+    else {
+      if (descriptor) accessor?.();
+      data.set(key, ruleAccessor);
+    }
   };
   if (Array.isArray(value)) {
     data.set('length', value.length);
     for (let index = 0; index < value.length && budget.take(); index++) read(String(index));
   } else {
-    for (const key of Object.keys(value)) {
+    for (const key of envelope
+      ? ['content', 'structuredContent'].filter((key) => Object.hasOwn(value, key))
+      : Object.keys(value)) {
       if (!budget.take()) break;
       read(key);
     }
@@ -48,11 +64,15 @@ export function recordHandler(
   original: unknown,
 ) {
   const records = new WeakMap<object, RecordEntry>();
+  const opaque = new WeakSet<object>();
   const aliases: object[] = [];
   const budget = new Budget();
   let incomplete = false;
   const visit = (source: unknown, path: Path, underList: boolean): void => {
-    if (!plainRuleValue(source)) return;
+    if (!plainRuleValue(source)) {
+      if (source !== null && typeof source === 'object') opaque.add(source);
+      return;
+    }
     const previous = records.get(source);
     if (previous) {
       aliases.push(source);
@@ -62,7 +82,7 @@ export function recordHandler(
       budget.cut = true;
       return;
     }
-    const before = entries(source, budget, () => {
+    const before = entries(source, budget, path.length === 1 && path[0] === 'result', () => {
       incomplete = true;
     });
     records.set(source, { path, underList, before, ambiguous: false });
@@ -82,8 +102,26 @@ export function recordHandler(
     for (const child of record.before.values()) markAlias(child);
   };
   for (const source of aliases) markAlias(source);
+  aliases.length = 0;
 
   return {
+    cannotPlaceOpaqueBag(bag: object): boolean {
+      const seen = new WeakSet<object>();
+      const remaining = new Budget();
+      const unplaced = (source: unknown, depth: number): boolean => {
+        if (source === null || typeof source !== 'object') return false;
+        if (records.has(source) || depth >= MAX_DEPTH || (depth > 0 && !plainRuleValue(source)))
+          return true;
+        if (seen.has(source)) return false;
+        seen.add(source);
+        return Object.keys(source).some((key) => {
+          if (!remaining.take()) return true;
+          const descriptor = Object.getOwnPropertyDescriptor(source, key);
+          return !descriptor || !('value' in descriptor) || unplaced(descriptor.value, depth + 1);
+        });
+      };
+      return unplaced(bag, 0);
+    },
     freeze(): boolean {
       if (budget.cut) return false;
       const afterBudget = new Budget();
@@ -92,31 +130,37 @@ export function recordHandler(
         const record = records.get(source);
         if (!record || record.after) return;
         record.after = plainRuleValue(source)
-          ? entries(source, afterBudget)
+          ? entries(source, afterBudget, record.path.length === 1 && record.path[0] === 'result')
           : new Map<string, unknown>();
         for (const child of record.before.values()) save(child);
       };
       save(result);
       save(original);
       if (projection) save(value);
+      result = original = value = undefined;
       return !afterBudget.cut;
     },
     capture(
       extra: Json,
-      delivered: unknown,
+      delivered: () => unknown,
       resolve: ResolveRule,
       wireAliases: WeakSet<object>,
+      deliveredProjection: () => unknown,
     ): unknown {
       const sources = new WeakMap<object, object>();
+      const cuts = new WeakSet<object>();
+      const lookup = (path: Path): unknown => at(delivered(), path);
       const unchangedTree = (source: unknown): boolean => {
         if (source === null || typeof source !== 'object') return true;
         const record = records.get(source);
         if (!record) return true;
         return (
           !record.ambiguous &&
+          !cuts.has(source) &&
           record.before.size === record.after?.size &&
           [...record.before].every(
             ([key, value]) =>
+              value !== ruleAccessor &&
               record.after?.has(key) &&
               Object.is(value, record.after.get(key)) &&
               unchangedTree(value),
@@ -127,23 +171,29 @@ export function recordHandler(
       const live = stripBinary(
         resolve(extra, {
           sources,
+          cuts,
           entries: (source) => records.get(source)?.after,
           useLive: (source) => records.has(source) || !wireAliases.has(source),
+          budgetBaseline: (source) => {
+            const path = records.get(source)?.path;
+            return path?.length === 1 && path[0] === 'projection' && Array.isArray(source)
+              ? deliveredProjection()
+              : undefined;
+          },
           replacement: (source, parent, key) => {
             const record = records.get(source);
             if (record && !plainRuleValue(source))
               return {
-                value:
-                  record.ambiguous || record.underList ? undefined : at(delivered, record.path),
+                value: record.ambiguous || record.underList ? undefined : lookup(record.path),
               };
             const owner = parent && records.get(parent);
             if (
               owner?.before.get(key) === source &&
               !ArrayBuffer.isView(source) &&
               !types.isArrayBuffer(source) &&
-              !plainRuleValue(source)
+              opaque.has(source)
             )
-              return { value: at(delivered, [...owner.path, key]) };
+              return { value: lookup([...owner.path, key]) };
             return undefined;
           },
         }),
@@ -176,9 +226,9 @@ export function recordHandler(
         if (node === null || typeof node !== 'object') return node;
         const source = sources.get(origins.get(node) ?? node);
         const record = source && records.get(source);
-        const target = record && at(delivered, record.path);
         if (source && !record && incomplete) return withheld;
         if (record?.ambiguous || record?.underList) return withheld;
+        const target = record && lookup(record.path);
         if (Array.isArray(node)) {
           if (record)
             return Array.isArray(target) && unchangedTree(source) && preservesDrops(node, target)
@@ -195,6 +245,7 @@ export function recordHandler(
         )
           return withheld;
         for (const [key, entry] of Object.entries(node)) {
+          if (record?.after?.get(key) === ruleAccessor) continue;
           let child = merge(entry);
           if (
             isObject(target) &&
@@ -208,9 +259,16 @@ export function recordHandler(
           output.push([key, child]);
         }
         if (record && isObject(target)) {
-          for (const [key, entry] of Object.entries(target)) {
-            if (!record.before.has(key) && !record.after?.has(key)) output.push([key, entry]);
-          }
+          if (!source || !cuts.has(source))
+            for (const [key, entry] of Object.entries(target)) {
+              if (!record.before.has(key) && !record.after?.has(key)) output.push([key, entry]);
+            }
+          return Object.fromEntries(
+            stripReportedPayload(
+              target,
+              stripMarkedPayload(record.before.keys(), record.before.get('type'), output),
+            ),
+          );
         }
         return Object.fromEntries(output);
       };
