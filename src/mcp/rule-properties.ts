@@ -1,12 +1,6 @@
 import { types } from 'node:util';
 import type { ResolveRule } from '../core/capture-value.js';
-import {
-  Budget,
-  MAX_DEPTH,
-  stripBinary,
-  stripMarkedPayload,
-  stripReportedPayload,
-} from '../core/normalize.js';
+import { Budget, MAX_DEPTH, stripBinary, stripReportedPayload } from '../core/normalize.js';
 import { ownRuleEntry, plainRuleValue, ruleAccessor } from '../core/rule-value.js';
 import { isObject, type Json } from './util.js';
 
@@ -94,6 +88,8 @@ export function recordHandler(
   visit(result, ['result'], false);
   if (original !== result && !budget.cut) visit(original, ['result'], false);
   if (projection && !budget.cut) visit(value, ['projection'], false);
+  const callbackListPath =
+    plainRuleValue(value) && Array.isArray(value) ? records.get(value)?.path : undefined;
   const markAlias = (source: unknown): void => {
     if (source === null || typeof source !== 'object') return;
     const record = records.get(source);
@@ -110,7 +106,14 @@ export function recordHandler(
       const remaining = new Budget();
       const unplaced = (source: unknown, depth: number): boolean => {
         if (source === null || typeof source !== 'object') return false;
-        if (records.has(source) || depth >= MAX_DEPTH || (depth > 0 && !plainRuleValue(source)))
+        if (
+          records.has(source) ||
+          opaque.has(source) ||
+          depth >= MAX_DEPTH ||
+          (depth > 0 &&
+            !plainRuleValue(source) &&
+            !(types.isDate(source) && Object.getPrototypeOf(source) === Date.prototype))
+        )
           return true;
         if (seen.has(source)) return false;
         seen.add(source);
@@ -145,6 +148,7 @@ export function recordHandler(
       delivered: () => unknown,
       resolve: ResolveRule,
       wireAliases: WeakSet<object>,
+      snapshot: unknown,
       deliveredProjection: () => unknown,
     ): unknown {
       const sources = new WeakMap<object, object>();
@@ -168,17 +172,28 @@ export function recordHandler(
         );
       };
       const origins = new WeakMap<object, object>();
+      let readSerialized: (source: object) => { value: unknown } | undefined = () => undefined;
       const live = stripBinary(
         resolve(extra, {
           sources,
           cuts,
           entries: (source) => records.get(source)?.after,
           useLive: (source) => records.has(source) || !wireAliases.has(source),
+          changedEntry: (parent, key) => {
+            const record = records.get(parent);
+            return (
+              !!record?.after?.has(key) &&
+              (!record.before.has(key) || !Object.is(record.before.get(key), record.after.get(key)))
+            );
+          },
           budgetBaseline: (source) => {
             const path = records.get(source)?.path;
-            return path?.length === 1 && path[0] === 'projection' && Array.isArray(source)
-              ? deliveredProjection()
-              : undefined;
+            if (!path || (path.length !== 1 && !Array.isArray(source))) return undefined;
+            if (path === callbackListPath) return deliveredProjection();
+            return at(path[0] === 'projection' ? deliveredProjection() : snapshot, path.slice(1));
+          },
+          readSerialized: (read) => {
+            readSerialized = read;
           },
           replacement: (source, parent, key) => {
             const record = records.get(source);
@@ -263,11 +278,24 @@ export function recordHandler(
             for (const [key, entry] of Object.entries(target)) {
               if (!record.before.has(key) && !record.after?.has(key)) output.push([key, entry]);
             }
+          const original = Object.fromEntries(record.before);
+          const marker = original.type;
+          if (marker === ruleAccessor) original.type = 'image';
+          else if (marker !== null && typeof marker === 'object') {
+            // A replaced wire marker may have no captured output; fail closed without dispatching it.
+            const serialized = readSerialized(marker);
+            original.type = serialized
+              ? serialized.value
+              : opaque.has(marker)
+                ? 'image'
+                : undefined;
+          }
+          if (original.type === 'Buffer' && Array.isArray(original.data)) {
+            const data = records.get(original.data)?.before;
+            original.data = data ? [...data.values()].slice(1) : [];
+          }
           return Object.fromEntries(
-            stripReportedPayload(
-              target,
-              stripMarkedPayload(record.before.keys(), record.before.get('type'), output),
-            ),
+            stripReportedPayload(target, stripReportedPayload(original, output)),
           );
         }
         return Object.fromEntries(output);

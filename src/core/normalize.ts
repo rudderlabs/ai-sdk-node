@@ -72,7 +72,7 @@ function hasMediaMarker(keys: Iterable<string>, kind: unknown): boolean {
   return false;
 }
 
-export const stripMarkedPayload = (
+const stripMarkedPayload = (
   keys: Iterable<string>,
   kind: unknown,
   kept: Array<[string, unknown]>,

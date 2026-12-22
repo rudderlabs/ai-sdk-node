@@ -17,6 +17,8 @@ export interface RuleWalk {
   cuts?: WeakSet<object>;
   entries?: (source: object) => ReadonlyMap<string, unknown> | undefined;
   useLive?: (source: object) => boolean;
+  changedEntry?: (parent: object, key: string) => boolean;
+  readSerialized?: (read: (source: object) => { value: unknown } | undefined) => void;
   budgetBaseline?: (source: object) => unknown;
   replacement?: (
     source: object,
@@ -301,11 +303,11 @@ export function captureValue<T = unknown>(
   // Detaches the built value; a builder whose fields are separate captured values detaches each on its own.
   detach: (built: unknown) => unknown = stripBinary,
 ): T {
-  const memo = new Map<object, Resolved>(
-    captured instanceof WeakMap
-      ? []
-      : captured.map(([key, value]) => [key, { value, json: value }]),
-  );
+  const aliases =
+    !(captured instanceof WeakMap) && captured.length
+      ? new Map<object, Resolved>(captured.map(([key, value]) => [key, { value, json: value }]))
+      : undefined;
+  const memo = new Map<object, Resolved>();
   const path = new Set<object>();
   let rule: RuleWalk | undefined;
   let readLive: ReadOnce | undefined;
@@ -403,6 +405,7 @@ export function captureValue<T = unknown>(
     dispatch = true,
     parent?: object,
     seeded = false,
+    ignoreAlias = false,
   ): Resolved => {
     if (typeof value === 'bigint') return { value: String(value), json: undefined, invalid: true };
     if (['undefined', 'function', 'symbol'].includes(typeof value))
@@ -425,8 +428,11 @@ export function captureValue<T = unknown>(
     }
     const before = budget.left;
     const baseline = rule?.budgetBaseline?.(value);
+    ignoreAlias ||= !!(parent && rule?.changedEntry?.(parent, key));
+    const alias = aliases?.get(value);
     const prior =
       memo.get(value) ??
+      (ignoreAlias ? undefined : alias) ??
       (captured instanceof WeakMap && captured.has(value)
         ? { value: captured.get(value), json: captured.get(value) }
         : undefined);
@@ -438,7 +444,7 @@ export function captureValue<T = unknown>(
     }
     const plain =
       rule !== undefined &&
-      rule.useLive?.(value) !== false &&
+      (ignoreAlias || rule.useLive?.(value) !== false) &&
       !prior?.serialized &&
       !(captured instanceof WeakMap && serializedMemoEntries.get(captured)?.has(value)) &&
       !(rule.seeds && serializedMemoEntries.get(rule.seeds)?.has(value)) &&
@@ -449,7 +455,7 @@ export function captureValue<T = unknown>(
       if (baseline !== undefined) chargePrior(baseline, before);
       return previous;
     }
-    if (seeded && !plain) return { value: undefined, json: undefined, invalid: true };
+    if (seeded && types.isProxy(value)) return { value: undefined, json: undefined, invalid: true };
     const seed = plain && rule?.seeds?.has(value) ? rule.seeds : undefined;
     const reported = seed ? seed.get(value) : prior?.value;
     if (plain && (seed || (prior && !rule?.useLive)) && droppedReportedPayload(reported)) {
@@ -495,7 +501,7 @@ export function captureValue<T = unknown>(
         try {
           // Traversal of the return is inside the serializer's failure boundary.
           const returned = outputOf(value, serializer as (key: string) => unknown, key);
-          output = walk(returned, key, depth + 1, true, false);
+          output = walk(returned, key, depth + 1, true, false, undefined, false, ignoreAlias);
         } catch {
           output = { value: null, json: null };
         } finally {
@@ -535,6 +541,7 @@ export function captureValue<T = unknown>(
             true,
             value,
             seeded || (plain && !!prior),
+            ignoreAlias,
           );
           invalid ||= resolved.invalid === true;
           json.push(resolved.json ?? null);
@@ -582,6 +589,7 @@ export function captureValue<T = unknown>(
             true,
             value,
             seeded || (plain && !!prior),
+            ignoreAlias,
           );
           invalid ||= resolved.invalid === true;
           if (resolved.json !== undefined) json.push([key, resolved.json]);
@@ -616,6 +624,7 @@ export function captureValue<T = unknown>(
       return output;
     } finally {
       if (plain && prior) chargePrior(prior.value, before);
+      if (ignoreAlias && alias) chargePrior(alias.value, before);
       if (baseline !== undefined) chargePrior(baseline, before);
       path.delete(value);
     }
@@ -634,7 +643,14 @@ export function captureValue<T = unknown>(
     rule = options;
     readLive = undefined;
     try {
-      return resolve(value);
+      const output = resolve(value);
+      options.readSerialized?.((source) => {
+        const captured = memo.get(source);
+        if (captured?.serialized) return captured;
+        const returned = dumped.get(source);
+        return typeof returned === 'string' ? { value: returned } : undefined;
+      });
+      return output;
     } finally {
       live.clear();
       rule = previous;
@@ -728,13 +744,15 @@ export function captureValue<T = unknown>(
       // re-walk it with their own budget and depth cap.
       const shared = new Map<object, unknown>();
       let serialized = serializedMemoEntries.get(remembered);
-      for (const [key, output] of memo) {
+      const save = (output: Resolved, key: object): void => {
         remembered.set(key, stripShared(output.value, shared));
         if (output.serialized) {
           if (!serialized) serializedMemoEntries.set(remembered, (serialized = new WeakSet()));
           serialized.add(key);
         }
-      }
+      };
+      aliases?.forEach(save);
+      memo.forEach(save);
     }
     memo.clear();
     path.clear();

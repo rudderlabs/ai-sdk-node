@@ -2350,6 +2350,7 @@ class Connection {
               }),
             observed.resolve,
             new WeakSet(observed.aliases.map(([source]) => source)),
+            observed.snapshot,
             deliveredProjection,
           );
         } else if (opaque && placable) {

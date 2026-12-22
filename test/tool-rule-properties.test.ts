@@ -252,6 +252,25 @@ const reports = [
 ].flatMap((report) => [true, false].map((capture) => ({ ...report, capture })));
 
 describe('direct reports', () => {
+  it.each(captures())(
+    'round 2: new opaque argument values capture live (capture=%s)',
+    async (capture) => {
+      const toJSON = vi.fn(() => 'PUBLIC');
+      const { properties } = await directToolReport({
+        capture,
+        args: { id: 1 },
+        result: { ok: 1 },
+        properties: (args) => {
+          args.date = new Date(0);
+          args.add = { toJSON };
+          return { pick: args };
+        },
+      });
+      expect(properties?.pick).toEqual({ id: 1, date: new Date(0).toISOString(), add: 'PUBLIC' });
+      expect(toJSON).toHaveBeenCalledTimes(1);
+    },
+  );
+
   it.each(reports)(
     'A1: a deleted key is not sent, including in lists ($style, capture=$capture)',
     async ({ result, separateResult, capture }) => {
@@ -475,6 +494,111 @@ describe('direct reports', () => {
 });
 
 describe('observed MCP writes', () => {
+  const roundTwoWrites = everyObserved.flatMap((run) =>
+    [false, true].map((ruleAfterWrite) => ({ ...run, ruleAfterWrite })),
+  );
+  const write = '$sdk $transport capture=$capture after=$ruleAfterWrite';
+
+  it.each(roundTwoWrites)(`round 2: serialized media stays stripped (${write})`, async (run) => {
+    const toJSON = vi.fn(() => 'image');
+    const { properties } = await mcpToolCall({
+      ...run,
+      handler: () => ({
+        content: [],
+        structuredContent: { id: 1, type: { toJSON }, data: 'PRIVATE' },
+      }),
+      deliver: delivers({ id: 1 }),
+      properties: (_args, result) => {
+        delete result.type;
+        result.data = 'PRIVATE!';
+        return { pick: result };
+      },
+    });
+    expect(properties?.pick).toEqual({ id: 1 });
+    expect(toJSON).not.toHaveBeenCalled();
+  });
+
+  it.each(roundTwoWrites)(
+    `round 2: a withheld raw list still costs budget (${write})`,
+    async (run) => {
+      const { properties } = await mcpToolCall({
+        ...run,
+        handler: () => ({
+          content: [
+            { type: 'text', text: 'one' },
+            { type: 'text', text: 'two' },
+          ],
+        }),
+        deliver: () => ({
+          content: text(Array.from({ length: 40_000 }, () => ({ type: 'Buffer', data: [] }))),
+        }),
+        properties: (_args, result) => {
+          result.pop();
+          return { pick: result, witness: 'PRIVATE' };
+        },
+      });
+      expect(properties).toBeDefined();
+      expect(properties).not.toHaveProperty('pick');
+      expect(properties).not.toHaveProperty('witness');
+    },
+  );
+
+  it.each(roundTwoWrites.flatMap((run) => [false, true].map((list) => ({ ...run, list }))))(
+    `round 2: a wire alias cannot undo a rule mask (${write} list=$list)`,
+    async (run) => {
+      const row = (label: string) => (run.list ? [label] : { label });
+      const { properties } = await mcpToolCall({
+        ...run,
+        handler: () => ({ content: [], structuredContent: { id: 1, row: row('PRIVATE') } }),
+        deliver: delivers({ id: 1, row: row('PRIVATE') }),
+        properties: (_args, result) => {
+          result.row = row('PUBLIC');
+          return { pick: result };
+        },
+      });
+      expect(properties?.pick).toEqual({ id: 1, row: row('PUBLIC') });
+    },
+  );
+
+  it.each(roundTwoWrites.filter(({ transport }) => transport === 'memory'))(
+    `round 2: no delivered merge when middleware prevents detaching (${write})`,
+    async (run) => {
+      const added = { toJSON: () => 'PUBLIC' };
+      const { properties, received } = await mcpToolCall({
+        ...run,
+        handler: () => ({ content: [], structuredContent: { id: 1 } }),
+        deliver: (result) => ({ ...result, structuredContent: { id: 1, added } }),
+        properties: (_args, result) => ({ pick: result }),
+      });
+      expect(received?.structuredContent).toEqual({ id: 1, added });
+      expect(properties).toBeDefined();
+      expect(properties).not.toHaveProperty('pick');
+    },
+  );
+
+  it.each(roundTwoWrites)(
+    `round 2: a rule-built opaque bag is captured (${write})`,
+    async (run) => {
+      const { properties } = await mcpToolCall({
+        ...run,
+        handler: () => ({ content: [], structuredContent: { id: 1 } }),
+        properties: () => ({ nested: new Date(0), toJSON: () => ({ flag: 1 }) }),
+      });
+      expect(properties?.flag).toBe(1);
+    },
+  );
+
+  it.each(roundTwoWrites)(`round 2: Buffer with text data is not bytes (${write})`, async (run) => {
+    const structuredContent = { id: 1, type: 'Buffer', data: 'valid text' };
+    const { properties } = await mcpToolCall({
+      ...run,
+      handler: () => ({ content: [], structuredContent }),
+      deliver: delivers({ ...structuredContent }),
+      properties: (_args, result) => ({ pick: result }),
+    });
+    expect(properties?.pick).toEqual(structuredContent);
+  });
+
   it('withholds containers held by named array properties', async () => {
     const list = Object.assign([{ id: 1 }], { hidden: { secret: CANARY } });
     const { properties } = await mcpToolCall({
