@@ -37,6 +37,10 @@ const adkVersion = (
 ).version;
 // ADK 2.6 starts every AgentTool run in a fresh child session, so it never resumes at a sub-agent.
 const adkResumesAgentToolSessions = Number(adkVersion.split('.')[1]) < 6;
+// ADK 2.7 no longer passes a throw from an agent's afterModelCallback to onModelErrorCallback; the
+// error event it yields instead can't be told apart from a model, cached or processor event
+// (google/adk-js#1730).
+const adkReportsAfterModelErrors = Number(adkVersion.split('.')[1]) < 7;
 
 let llm: MockLlmServer;
 beforeAll(async () => {
@@ -1208,7 +1212,7 @@ describe('review fixes', () => {
     });
   });
 
-  it("fails the answer when the agent's afterModelCallback throws after a recorded response", async () => {
+  it("keeps the recorded call when the agent's afterModelCallback throws", async () => {
     const analytics = setup({ emitLlmCalls: true });
     const r = runtime();
     const after = vi.fn(async () => {
@@ -1223,7 +1227,10 @@ describe('review fixes', () => {
     script('answer');
     await run(r).catch(() => undefined);
     expect(after).toHaveBeenCalled();
-    expect(analytics.response()).toMatchObject({ response_status: 'error', llm_call_count: 1 });
+    expect(analytics.response()).toMatchObject({
+      response_status: adkReportsAfterModelErrors ? 'error' : 'success',
+      llm_call_count: 1,
+    });
     expect(analytics.one('ai_llm_response_received').properties.error_type).toBeUndefined();
   });
 

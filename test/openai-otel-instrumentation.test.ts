@@ -75,7 +75,7 @@ describe.each([false, true])('wrapOpenAI on an instrumented client, emitSpans %s
     expect(analytics.response()).toMatchObject({ llm_call_count: 1 });
   });
 
-  it('a stream reaches the app and the instrumentation through one parse', async () => {
+  it('a stream reaches the app, and the instrumentation as it would unwrapped', async () => {
     const analytics = setup({ emitSpans });
     const model = `gpt-4o-mini-stream-${emitSpans}`;
     const chunks = await aiInteraction({ userId: 'u1' }, async () => {
@@ -90,8 +90,18 @@ describe.each([false, true])('wrapOpenAI on an instrumented client, emitSpans %s
     });
     expect(chunks.length).toBeGreaterThan(0);
     expect(analytics.response()).toMatchObject({ llm_call_count: 1, response_status: 'success' });
-    // The instrumentation ends its span when the stream it saw is read: the app's stream.
-    expect(instrumentationUsage(model)).toEqual([expect.any(Number)]);
+    // The instrumentation ends its span when the stream it saw is read: the app's stream. From
+    // openai 7.80 a chat stream skips the `iterator` it wraps, so it records no span even without
+    // wrapOpenAI, and then the wrapper has nothing to keep.
+    const unwrapped = `${model}-unwrapped`;
+    const stream = await instrumented().chat.completions.create({
+      model: unwrapped,
+      messages,
+      stream: true,
+    });
+    for await (const _ of stream);
+    const sees = instrumentationUsage(unwrapped).length > 0;
+    expect(instrumentationUsage(model)).toEqual(sees ? [expect.any(Number)] : []);
   });
 
   it('responses.create returns the parsed result', async () => {
