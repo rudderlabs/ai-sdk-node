@@ -36,7 +36,11 @@ function isBytes(v: unknown): boolean {
  * `mime_type`, `mimeType`, `media_type`, `mediaType` or `source_type` key, or a media
  * `type`) loses its `data`, `bytes`, `base64` and `b64_json` keys.
  */
-function stripNormal(value: unknown, shared?: Map<object, unknown>): unknown {
+function stripNormal(
+  value: unknown,
+  shared?: Map<object, unknown>,
+  origins?: WeakMap<object, object>,
+): unknown {
   if (typeof value === 'string') {
     const uri = DATA_URI.exec(value);
     return uri ? `data:${uri[1] ?? ''}` : value;
@@ -47,13 +51,14 @@ function stripNormal(value: unknown, shared?: Map<object, unknown>): unknown {
   if (known !== undefined) return known;
   const media = !Array.isArray(value) && isMedia(value);
   const out = Array.isArray(value)
-    ? value.filter((v) => !isBytes(v)).map((v) => stripNormal(v, shared))
+    ? value.filter((v) => !isBytes(v)).map((v) => stripNormal(v, shared, origins))
     : Object.fromEntries(
         Object.entries(value)
           .filter(([k, v]) => !isBytes(v) && !(media && PAYLOAD_KEYS.has(k)))
-          .map(([k, v]) => [k, stripNormal(v, shared)]),
+          .map(([k, v]) => [k, stripNormal(v, shared, origins)]),
       );
   shared?.set(value, out);
+  if (origins) origins.set(out, origins.get(value) ?? value);
   return out;
 }
 
@@ -61,6 +66,15 @@ function stripNormal(value: unknown, shared?: Map<object, unknown>): unknown {
 const isMedia = (value: Record<string, unknown>, kind: unknown = value.type): boolean =>
   Object.keys(value).some((k) => MEDIA_KEYS.has(k)) ||
   (typeof kind === 'string' && MEDIA_TYPES.has(kind));
+
+export function stripReportedPayload(
+  seed: unknown,
+  entries: Array<[string, unknown]>,
+): Array<[string, unknown]> {
+  return seed === undefined || (isObject(seed) && (isMedia(seed) || isBytes(seed)))
+    ? entries.filter(([key]) => !PAYLOAD_KEYS.has(key))
+    : entries;
+}
 
 /** A media or `Buffer`-typed object the budget cut: its marker may be among the values left out, so its payload goes too. */
 export const cutMedia = (
@@ -399,6 +413,7 @@ export function plain(
   path: object[] = [],
   preserveBigint = false,
   budget = new Budget(),
+  origins?: WeakMap<object, object>,
 ): unknown {
   switch (typeof value) {
     case 'bigint':
@@ -420,7 +435,7 @@ export function plain(
     if (Array.isArray(value) || value instanceof Set) {
       const out: unknown[] = [];
       const add = (v: unknown): void => {
-        const p = plain(v, path, preserveBigint, budget);
+        const p = plain(v, path, preserveBigint, budget, origins);
         if (p !== undefined) out.push(p);
         // JSON array positions survive unsupported leaves; only cycles/depth edges disappear.
         else if (['undefined', 'function', 'symbol'].includes(typeof v)) out.push(null);
@@ -437,35 +452,47 @@ export function plain(
           if (!budget.take()) break;
           add(v);
         }
+      origins?.set(out, value);
       return out;
     }
     const out: Array<[string, unknown]> = [];
     const visit = (k: string, read: () => unknown): void => {
-      const p = plain(read(), path, preserveBigint, budget);
+      const p = plain(read(), path, preserveBigint, budget, origins);
       if (p !== undefined) out.push([k, p]);
     };
+    let kept = out;
     if (value instanceof Map) {
       for (const [k, v] of value) {
         if (!budget.take()) break;
         if (!['string', 'number', 'boolean', 'bigint'].includes(typeof k)) continue;
         visit(String(k), () => v);
       }
-      return Object.fromEntries(out);
+    } else {
+      for (const k of Object.keys(value)) {
+        if (!budget.take()) {
+          kept = cutMedia(value, out);
+          break;
+        }
+        visit(k, () => (value as Record<string, unknown>)[k]);
+      }
     }
-    for (const k of Object.keys(value)) {
-      if (!budget.take()) return Object.fromEntries(cutMedia(value, out));
-      visit(k, () => (value as Record<string, unknown>)[k]);
-    }
-    return Object.fromEntries(out);
+    const normalized = Object.fromEntries(kept);
+    origins?.set(normalized, value);
+    return normalized;
   } finally {
     path.pop();
   }
 }
 
 /** Safe shared container policy; byte leaves and cyclic edges are omitted. */
-export function stripBinary(value: unknown, budget = new Budget(), path: object[] = []): unknown {
-  const normal = plain(value, path, true, budget);
-  return isBytes(normal) ? undefined : stripNormal(normal);
+export function stripBinary(
+  value: unknown,
+  budget = new Budget(),
+  path: object[] = [],
+  origins?: WeakMap<object, object>,
+): unknown {
+  const normal = plain(value, path, true, budget, origins);
+  return isBytes(normal) ? undefined : stripNormal(normal, undefined, origins);
 }
 
 /**

@@ -57,21 +57,15 @@ export function toolRules(rules: EventRules | null | undefined): Map<string, Too
  * like an OpenAI tool output (JSON text becomes its value); other content (several blocks,
  * images) stays as sent.
  */
-export function toolResultValue(content: unknown, read?: ResultReader): unknown {
-  return parseToolValue(toolResultContent(content, read));
+export function toolResultValue(content: unknown): unknown {
+  return parseToolValue(toolResultContent(content));
 }
 
-type ResultReader = (owner: object, key: string | number) => unknown;
-
 /** Unwraps a single text block without parsing the original tool output. */
-export function toolResultContent(
-  content: unknown,
-  read: ResultReader = (owner, key) => (owner as Record<string | number, unknown>)[key],
-): unknown {
-  if (Array.isArray(content) && read(content, 'length') === 1) {
-    const block = read(content, 0) as object | null | undefined;
-    if (block != null && read(block, 'type') === 'text' && typeof read(block, 'text') === 'string')
-      return read(block, 'text');
+export function toolResultContent(content: unknown): unknown {
+  if (Array.isArray(content) && content.length === 1) {
+    const block = content[0] as { type?: unknown; text?: unknown } | null;
+    if (block?.type === 'text' && typeof block.text === 'string') return block.text;
   }
   return content;
 }

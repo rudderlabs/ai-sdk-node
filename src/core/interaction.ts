@@ -1,4 +1,4 @@
-import { captureValue, serializerRunning } from './capture-value.js';
+import { captureValue, serializerRunning, type ResolveRule } from './capture-value.js';
 import { BoundedMap, BoundedSet } from './bounded.js';
 import { skippedSpanCalls, validSpanSource, type SpanSource } from './span-call-rules.js';
 import { finishWrapperSpan, newTraceId, type WrapperSpan } from './span.js';
@@ -48,7 +48,6 @@ import {
 import { samplingProperties } from './sample.js';
 import { answerEnd, normalizeToolErrorType, statusForErrorType } from './errors.js';
 import { appValues, mergeAppMaps, ownCopy, stripBinary } from './normalize.js';
-import { liveGraph, withoutDeleted } from './rule-deletions.js';
 import { creditsOf, priceCall, round8, type CostSource } from './pricing.js';
 import {
   canonicalModel,
@@ -2445,7 +2444,7 @@ export class Interaction {
     const capturedValues = new WeakMap<object, unknown>();
     captureValue(
       undefined,
-      (_unused, resolve, size) => {
+      (_unused, resolve, size, _failed, _top, resolveRule) => {
         for (const item of toolCalls) {
           const call: ToolCall = item !== null && typeof item === 'object' ? item : { id: item };
           const id = nonEmpty(call.id);
@@ -2534,7 +2533,7 @@ export class Interaction {
           }
           if (ruled || spans) currentCallDetails()?.captureResolved?.(resolve);
           mergeToolResult(tool, call);
-          this.#toolEvent(tool, false, resolve);
+          this.#toolEvent(tool, false, resolveRule);
         }
       },
       [],
@@ -3610,7 +3609,7 @@ export class Interaction {
     }
   }
 
-  #toolRuleOutcome(tool: RecordedTool, resolve?: (value: unknown) => unknown): RuleOutcome {
+  #toolRuleOutcome(tool: RecordedTool, resolve?: ResolveRule): RuleOutcome {
     return this.#callback(() => {
       const rule = state.config.toolRules.get(tool.rawName ?? tool.name ?? '');
       const outcome: RuleOutcome = { suppressed: false, properties: {} };
@@ -3630,20 +3629,24 @@ export class Interaction {
       if (rule?.properties) {
         try {
           const extra = rule.properties(args, result);
-          if (extra && typeof extra === 'object' && !Array.isArray(extra)) {
-            // The report-time copy, without the keys the rule has deleted since.
-            const live = liveGraph([extra], { arrays: false }).nodes.get(extra);
-            const kept = (value: unknown): unknown => withoutDeleted(stripBinary(value), live);
-            const guard = (captured: unknown) =>
-              guardEventProperties(
-                captured as Record<string, unknown> | undefined,
-                this.capture,
-                TOOL_EVENT_RESERVED,
-              );
+          if (extra && typeof extra === 'object' && !Array.isArray(extra))
             outcome.properties = resolve
-              ? guard(kept(resolve(extra)))
-              : captureValue(extra, guard, tool.capturedValues, undefined, kept);
-          }
+              ? guardEventProperties(
+                  stripBinary(resolve(extra, { seeds: tool.capturedValues })) as
+                    Record<string, unknown> | undefined,
+                  this.capture,
+                  TOOL_EVENT_RESERVED,
+                )
+              : captureValue(
+                  undefined,
+                  (_unused, _resolve, _size, _failed, _top, resolveRule) =>
+                    guardEventProperties(
+                      resolveRule(extra) as Record<string, unknown> | undefined,
+                      this.capture,
+                      TOOL_EVENT_RESERVED,
+                    ),
+                  tool.capturedValues,
+                );
         } catch (err) {
           reportError('user_callback', 'eventRules.properties', err);
         }
@@ -3680,7 +3683,7 @@ export class Interaction {
   }
 
   /** Sends the declared tool event of a settled call (any call when `final`), once. */
-  #toolEvent(tool: RecordedTool, final = false, resolve?: (value: unknown) => unknown): void {
+  #toolEvent(tool: RecordedTool, final = false, resolve?: ResolveRule): void {
     return this.#callback(() => {
       if (
         this.ended ||

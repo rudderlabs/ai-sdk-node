@@ -1,4 +1,28 @@
-import { Budget, cutMedia, MAX_DEPTH, MAX_NODES, stripBinary, stripShared } from './normalize.js';
+import { types } from 'node:util';
+import {
+  Budget,
+  cutMedia,
+  MAX_DEPTH,
+  MAX_NODES,
+  stripBinary,
+  stripReportedPayload,
+  stripShared,
+} from './normalize.js';
+import { ownRuleEntry, plainRuleValue } from './rule-value.js';
+
+export interface RuleWalk {
+  seeds?: WeakMap<object, unknown> | undefined;
+  sources?: WeakMap<object, object>;
+  entries?: (source: object) => ReadonlyMap<string, unknown> | undefined;
+  useLive?: (source: object) => boolean;
+  replacement?: (
+    source: object,
+    parent: object | undefined,
+    key: string,
+  ) => { value: unknown } | undefined;
+}
+
+export type ResolveRule = (value: unknown, options?: RuleWalk) => unknown;
 
 /** Values the provider responses a root's projections read may hold together (a test seam). */
 export const sourceLimit = { nodes: MAX_NODES * MAX_DEPTH, visits: MAX_NODES * 64 };
@@ -89,7 +113,6 @@ export interface TopLevel {
   /** `key` is the property name (the index for an array item, '' for the root), as JSON.stringify passes it. */
   view(value: unknown, key: string): unknown;
   read(owner: object, key: string | number): unknown;
-  raw(this: void, owner: object, key: string | number): unknown;
 }
 
 interface SizeHooks {
@@ -265,7 +288,7 @@ export function captureValue<T = unknown>(
     walkFailed: boolean,
     /** Reads the top-level fields of the whole value as the copy has them, without copying it. */
     top: TopLevel,
-    alias: (value: object, delivered: unknown, isCaptured?: boolean) => void,
+    resolveRule: ResolveRule,
   ) => T,
   captured: ReadonlyArray<readonly [object, unknown]> | WeakMap<object, unknown> = [],
   remembered?: WeakMap<object, unknown>,
@@ -278,19 +301,31 @@ export function captureValue<T = unknown>(
       : captured.map(([key, value]) => [key, { value, json: value }]),
   );
   const path = new Set<object>();
-  let aliases: Map<object, unknown> | undefined;
-  let resolvingAlias = false;
-  const alias = (value: object, delivered: unknown, isCaptured = false): void => {
-    if (isCaptured) {
-      aliases?.delete(value);
-      memo.set(value, { value: delivered, json: delivered });
-    } else (aliases ??= new Map()).set(value, delivered);
+  let rule: RuleWalk | undefined;
+  const live = new Map<object, Resolved>();
+  const priorCosts = new WeakMap<object, number>();
+  const priorCost = (value: unknown, depth = 0): number => {
+    if (value === null || typeof value !== 'object' || isBytes(value)) return 0;
+    if (depth >= MAX_DEPTH) return MAX_NODES;
+    const cost = priorCosts.get(value);
+    if (cost !== undefined) return cost;
+    let count = 0;
+    for (const item of Array.isArray(value) ? value : Object.values(value)) {
+      count += 1 + priorCost(item, depth + 1);
+      if (count >= MAX_NODES) break;
+    }
+    priorCosts.set(value, count);
+    return count;
   };
   const { once: readOnce, recall } = propertyReads();
   let walkFailed = false;
   // Each root has its own budget; walks nested in one (a recipe's resolves) share it.
   let budget = new Budget();
   let nesting = 0;
+  const chargePrior = (prior: Resolved, before: number): void => {
+    if (budget.left > 0)
+      budget.left = Math.max(0, Math.min(budget.left, before - priorCost(prior.value)));
+  };
   // Values this root's budget cut short are never memoised: a later root of the report captures
   // them whole. Their serializer output is kept so the app serializer still runs once per report.
   const cut = new Set<object>();
@@ -317,8 +352,8 @@ export function captureValue<T = unknown>(
     if (out instanceof Threw) throw out.error;
     return out;
   };
-  const remember = (value: object, output: Resolved): void => {
-    if (!cut.has(value)) memo.set(value, output);
+  const remember = (value: object, output: Resolved, plain = false): void => {
+    if (!cut.has(value)) (plain ? live : memo).set(value, output);
   };
   const spent = (): boolean => {
     if (budget.take()) return false;
@@ -350,7 +385,15 @@ export function captureValue<T = unknown>(
       budget = outer;
     }
   };
-  const walk = (value: unknown, key = '', depth = 0, strict = false, dispatch = true): Resolved => {
+  const walk = (
+    value: unknown,
+    key = '',
+    depth = 0,
+    strict = false,
+    dispatch = true,
+    parent?: object,
+    seeded = false,
+  ): Resolved => {
     if (typeof value === 'bigint') return { value: String(value), json: undefined, invalid: true };
     if (['undefined', 'function', 'symbol'].includes(typeof value))
       return { value: undefined, json: undefined };
@@ -358,29 +401,36 @@ export function captureValue<T = unknown>(
       const normal = typeof value === 'number' && !Number.isFinite(value) ? null : value;
       return { value: normal, json: normal };
     }
-    if (!resolvingAlias && aliases?.has(value)) {
-      resolvingAlias = true;
-      try {
-        return walk(aliases.get(value), key, depth, strict);
-      } finally {
-        resolvingAlias = false;
-      }
-    }
-    if (ArrayBuffer.isView(value) || value instanceof ArrayBuffer) {
+    if (
+      ArrayBuffer.isView(value) ||
+      (rule ? types.isArrayBuffer(value) : value instanceof ArrayBuffer)
+    ) {
       // Native bytes remain in the pass view only. Sizing converts them without toJSON.
       return { value, json: value };
     }
     if (running.has(value)) return { value: null, json: null };
     if (path.has(value) || depth >= 64) return { value: undefined, json: undefined, invalid: true };
+    const replacement = rule?.replacement?.(value, parent, key);
+    if (replacement) return { value: replacement.value, json: replacement.value };
     const prior =
       memo.get(value) ??
       (captured instanceof WeakMap && captured.has(value)
         ? { value: captured.get(value), json: captured.get(value) }
         : undefined);
-    if (prior) return prior;
+    const plain = rule !== undefined && rule.useLive?.(value) !== false && plainRuleValue(value);
+    const previous = plain ? live.get(value) : prior;
+    const before = budget.left;
+    if (previous) {
+      if (plain && prior) chargePrior(prior, before);
+      return previous;
+    }
+    if (seeded && !plain) return { value: undefined, json: undefined, invalid: true };
+    const entries = plain ? rule?.entries?.(value) : undefined;
+    const readPlain = (key: string | number): unknown =>
+      entries ? entries.get(String(key)) : ownRuleEntry(value, key);
     path.add(value);
     try {
-      if (recipe in value) {
+      if (!plain && recipe in value) {
         let output: Resolved;
         try {
           output = walk((value as Recipe)[recipe](ownBudget), key, depth + 1);
@@ -393,7 +443,7 @@ export function captureValue<T = unknown>(
       }
       let serializer: unknown;
       try {
-        if (dispatch) serializer = findSerializer(value);
+        if (!plain && dispatch) serializer = findSerializer(value);
       } catch {
         const failed = { value: null, json: null };
         memo.set(value, failed);
@@ -436,7 +486,15 @@ export function captureValue<T = unknown>(
         const json: unknown[] = [];
         const normal: unknown[] = [];
         const add = (item: unknown, index: number): void => {
-          const resolved = walk(item, String(index), depth + 1, strict);
+          const resolved = walk(
+            item,
+            String(index),
+            depth + 1,
+            strict,
+            true,
+            value,
+            seeded || (plain && !!prior),
+          );
           invalid ||= resolved.invalid === true;
           json.push(resolved.json ?? null);
           if (resolved.value !== undefined) normal.push(resolved.value);
@@ -445,13 +503,10 @@ export function captureValue<T = unknown>(
         };
         // Read lazily: the budget is checked before each value is requested.
         if (Array.isArray(value)) {
-          const length = value.length;
+          const length = entries ? (entries.get('length') as number) : value.length;
           for (let i = 0; i < length; i++) {
             if (spent()) break;
-            add(
-              readOnce(value, i, () => value[i]),
-              i,
-            );
+            add(plain ? readPlain(i) : readOnce(value, i, () => value[i]), i);
           }
         } else {
           let index = 0;
@@ -478,7 +533,15 @@ export function captureValue<T = unknown>(
             invalid = true;
             return;
           }
-          const resolved = walk(item, key, depth + 1, strict);
+          const resolved = walk(
+            item,
+            key,
+            depth + 1,
+            strict,
+            true,
+            value,
+            seeded || (plain && !!prior),
+          );
           invalid ||= resolved.invalid === true;
           if (resolved.json !== undefined) json.push([key, resolved.json]);
           if (resolved.value !== undefined) normal.push([key, resolved.value]);
@@ -490,30 +553,46 @@ export function captureValue<T = unknown>(
             visit(String(key), () => item);
           }
         } else {
-          for (const key of Object.keys(value)) {
+          for (const key of entries?.keys() ?? Object.keys(value)) {
             if (spent()) {
               // A cut media object may have lost its marker: its payload goes too.
               normal.splice(
                 0,
                 normal.length,
                 ...cutMedia(value, normal, () =>
-                  readOnce(value, 'type', () => (value as { type?: unknown }).type),
+                  plain
+                    ? readPlain('type')
+                    : readOnce(value, 'type', () => (value as { type?: unknown }).type),
                 ),
               );
               break;
             }
-            visit(key, () => readOnce(value, key, () => (value as Record<string, unknown>)[key]));
+            visit(key, () =>
+              plain
+                ? readPlain(key)
+                : readOnce(value, key, () => (value as Record<string, unknown>)[key]),
+            );
           }
         }
+        const kept =
+          plain && (prior || rule?.seeds?.has(value))
+            ? stripReportedPayload(
+                rule?.seeds?.has(value) ? rule.seeds.get(value) : prior?.value,
+                normal,
+              )
+            : normal;
         output = {
-          value: Object.fromEntries(normal),
+          value: Object.fromEntries(kept),
           json: value instanceof Map ? {} : Object.fromEntries(json),
           invalid: value instanceof Map ? false : invalid,
         };
       }
-      remember(value, output);
+      if (plain && output.value && typeof output.value === 'object')
+        rule?.sources?.set(output.value, value);
+      remember(value, output, plain);
       return output;
     } finally {
+      if (plain && prior) chargePrior(prior, before);
       path.delete(value);
     }
   };
@@ -523,6 +602,16 @@ export function captureValue<T = unknown>(
     } catch {
       walkFailed = true;
       return undefined;
+    }
+  };
+  const resolveRule: ResolveRule = (value, options = {}) => {
+    const previous = rule;
+    rule = options;
+    try {
+      return resolve(value);
+    } finally {
+      live.clear();
+      rule = previous;
     }
   };
   // UTF-8 bytes of the memoised json as compact JSON. It shares sub-trees, so each place counts
@@ -590,16 +679,12 @@ export function captureValue<T = unknown>(
         return null;
       }
     },
-    raw(owner, key) {
-      const target = Object(owner) as object;
-      return readOnce(target, key, () => Reflect.get(target, key) as unknown);
-    },
     read(owner, key) {
       try {
         // Only own, enumerable, string-keyed properties exist in the copy; the descriptor is read
         // without running a getter.
         if (!Object.getOwnPropertyDescriptor(owner, String(key))?.enumerable) return undefined;
-        return top.raw(owner, key);
+        return readOnce(owner, key, () => (owner as Record<string | number, unknown>)[key]);
       } catch {
         return undefined;
       }
@@ -607,7 +692,9 @@ export function captureValue<T = unknown>(
   };
   try {
     const resolved = resolve(value);
-    return detach(build ? build(resolved, resolve, size, walkFailed, top, alias) : resolved) as T;
+    return detach(
+      build ? build(resolved, resolve, size, walkFailed, top, resolveRule) : resolved,
+    ) as T;
   } finally {
     if (remembered) {
       // One pass: each distinct container is stripped once and reused where it appears; consumers

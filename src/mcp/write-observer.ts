@@ -25,10 +25,25 @@ function remember(value: unknown, serialized: boolean, report = writing.getStore
   } else if (isObject(value) && !types.isProxy(value)) {
     const target = value.id === report.id ? report : report.others?.get(value.id);
     if (!target) return;
-    target.message = serialized ? value : (target.snapshot?.(value) ?? value);
-    target.serialized = serialized;
+    const snapshot = serialized ? undefined : target.snapshot?.(value);
+    target.message = snapshot ?? value;
+    if (serialized || snapshot !== undefined) target.serialized = serialized;
+    else delete target.serialized;
     target.delivered?.();
   }
+}
+
+export function canObserveTransportWrites(transport: object, seen = new Set<object>()): boolean {
+  if (types.isProxy(transport) || seen.has(transport)) return false;
+  seen.add(transport);
+  const own = (key: string): unknown => Object.getOwnPropertyDescriptor(transport, key)?.value;
+  return (
+    ['_stdout', '_sseResponse', '_otherTransport', '_streamMapping'].some((key) => !!own(key)) ||
+    ['_wire', '_webStandardTransport'].some((key) => {
+      const wrapped = own(key);
+      return isObject(wrapped) && canObserveTransportWrites(wrapped, seen);
+    })
+  );
 }
 
 function bytes(value: unknown, report = writing.getStore()): void {
@@ -53,10 +68,10 @@ function hook(
   method: string,
   observe: (args: unknown[]) => void,
   before = true,
-): boolean {
-  if (!isObject(target) || typeof target[method] !== 'function') return false;
+): void {
+  if (!isObject(target) || typeof target[method] !== 'function') return;
   const methods = hooks.get(target) ?? new Map<string, unknown>();
-  if (methods.get(method) === target[method]) return true;
+  if (methods.get(method) === target[method]) return;
   const original = target[method] as (...args: unknown[]) => unknown;
   target[method] = function (...args: unknown[]): unknown {
     if (before) safe(() => observe(args), 'mcp');
@@ -66,29 +81,24 @@ function hook(
   };
   methods.set(method, target[method]);
   hooks.set(target, methods);
-  return true;
 }
 
 /** Observe the supported transports' delivery boundaries, below app send middleware. */
-export function observeTransportWrites(transport: unknown): boolean {
-  if (!isObject(transport)) return false;
-  let observed = false;
+export function observeTransportWrites(transport: unknown): void {
+  if (!isObject(transport)) return;
   // Channels and Node HTTP adapters delegate to their underlying transport.
-  for (const key of ['_wire', '_webStandardTransport'])
-    observed = observeTransportWrites(transport[key]) || observed;
-  observed = hook(transport._stdout, 'write', (args) => bytes(args[0])) || observed;
-  observed = hook(transport._sseResponse, 'write', (args) => bytes(args[0])) || observed;
+  for (const key of ['_wire', '_webStandardTransport']) observeTransportWrites(transport[key]);
+  hook(transport._stdout, 'write', (args) => bytes(args[0]));
+  hook(transport._sseResponse, 'write', (args) => bytes(args[0]));
   const peer: unknown = transport._otherTransport;
   if (isObject(peer)) {
-    observed = hook(peer, 'onmessage', (args) => remember(args[0], false)) || observed;
-    observed =
-      hook(peer._messageQueue, 'push', (args) => {
-        for (const entry of args) if (isObject(entry)) remember(entry.message, false);
-      }) || observed;
+    hook(peer, 'onmessage', (args) => remember(args[0], false));
+    hook(peer._messageQueue, 'push', (args) => {
+      for (const entry of args) if (isObject(entry)) remember(entry.message, false);
+    });
   }
   const streams: unknown = transport._streamMapping;
   if (streams instanceof Map) {
-    observed = true;
     const observeStream = (stream: unknown): void => {
       if (!isObject(stream)) return;
       hook(stream.controller, 'enqueue', (args) => bytes(args[0]));
@@ -109,7 +119,6 @@ export function observeTransportWrites(transport: unknown): boolean {
     hook(streams, 'get', (args) => observeStream(args[0]), false);
     for (const stream of streams.values() as MapIterator<unknown>) observeStream(stream);
   }
-  return observed;
 }
 
 export function withWriteObservation<T>(report: DeliveredMessage, send: () => T): T {

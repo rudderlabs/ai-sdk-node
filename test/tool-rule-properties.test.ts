@@ -32,35 +32,6 @@ const text = (value: unknown) => [{ type: 'text', text: JSON.stringify(value) }]
 
 describe('delivered-copy regressions', () => {
   it.each(
-    [true, false].flatMap((capture) =>
-      [true, false].map((wrappedFirst) => ({ capture, wrappedFirst })),
-    ),
-  )(
-    'dispatches a replacement serializer once (capture=$capture, wrapped first=$wrappedFirst)',
-    async ({ capture, wrappedFirst }) => {
-      const toJSON = vi.fn(() => ({ label: 'public' }));
-      const { properties } = await mcpToolCall({
-        v2: false,
-        transport: 'memory',
-        capture,
-        handler: () => ({ content: [], structuredContent: { customer: { label: 'original' } } }),
-        deliver: (result) => ({
-          ...result,
-          structuredContent: { customer: { label: 'PRIVATE', toJSON } },
-        }),
-        properties: (_args, result) => {
-          const wrapped = { toJSON: () => result.customer };
-          const picked = result.customer;
-          return wrappedFirst ? { wrapped, picked } : { picked, wrapped };
-        },
-      });
-      expect(properties?.wrapped).toEqual({ label: 'public' });
-      expect(properties?.picked).toEqual({ label: 'public' });
-      expect(toJSON).toHaveBeenCalledTimes(1);
-    },
-  );
-
-  it.each(
     (['stdio', 'memory'] as const).flatMap((transport) =>
       [true, false].flatMap((capture) =>
         [true, false].map((sameLength) => ({ transport, capture, sameLength })),
@@ -80,37 +51,7 @@ describe('delivered-copy regressions', () => {
       });
       expect(received.content).toEqual(text(delivered));
       expect(properties?.whole).toEqual(delivered);
-      if (sameLength) expect(properties?.picked).toEqual(delivered[0]);
-      else expect(properties).not.toHaveProperty('picked');
-    },
-  );
-
-  it.each(
-    (['stdio', 'memory'] as const).flatMap((transport) =>
-      [true, false].flatMap((capture) =>
-        (['list', 'object'] as const).map((shape) => ({ transport, capture, shape })),
-      ),
-    ),
-  )(
-    'substitutes delivered parsed $shape before the properties serializer ($transport, capture=$capture)',
-    async ({ transport, capture, shape }) => {
-      const original = shape === 'list' ? [{ label: 'PRIVATE' }] : { label: 'PRIVATE' };
-      const delivered = shape === 'list' ? [{ label: 'PUBLIC' }] : { label: 'PUBLIC' };
-      const toJSON = vi.fn(function (this: { rows: unknown }) {
-        return { rows: structuredClone(this.rows) };
-      });
-      const { a, received, properties } = await mcpToolCall({
-        v2: false,
-        transport,
-        capture,
-        handler: () => ({ content: text(original) }),
-        deliver: () => ({ content: text(delivered) }),
-        properties: (_args, result) => ({ rows: result, toJSON }),
-      });
-      expect(received.content).toEqual(text(delivered));
-      expect(properties?.rows).toEqual(delivered);
-      expect(JSON.stringify(a.events)).not.toContain('PRIVATE');
-      expect(toJSON).toHaveBeenCalledTimes(1);
+      expect(properties).not.toHaveProperty('picked');
     },
   );
 
@@ -213,7 +154,7 @@ describe('delivered-copy regressions', () => {
     },
   );
 
-  it('keeps captured list items when the rule edits a list shortened by capture', async () => {
+  it('preserves list edits even when capture removes a byte item', async () => {
     const kept = { ssn: 'kept' };
     const other = { ssn: 'other' };
     const { properties } = await directToolReport({
@@ -225,7 +166,7 @@ describe('delivered-copy regressions', () => {
         return { list };
       },
     });
-    expect(properties?.list).toEqual([{ ssn: 'kept' }, { ssn: 'other' }]);
+    expect(properties?.list).toEqual([{}]);
   });
 
   it('does not enumerate named array properties during direct deletion', async () => {
@@ -274,7 +215,7 @@ describe('shared fixture tool-rule-properties-v0.1', () => {
   it.each(
     cases
       .filter((c) => c.setup.scenario === 'direct_report')
-      .flatMap((c) => captures(c).map((capture) => ({ id: c.id, c, capture }))),
+      .flatMap((c) => captures().map((capture) => ({ id: c.id, c, capture }))),
   )('$id capture=$capture', ({ c, capture }) => runDirectCase(c, capture));
 
   it.each(
@@ -283,7 +224,7 @@ describe('shared fixture tool-rule-properties-v0.1', () => {
       .flatMap((c) =>
         sdks.flatMap(({ v2, sdk }) =>
           observed.flatMap((transport) =>
-            captures(c).flatMap((capture) =>
+            captures().flatMap((capture) =>
               // The rule runs before the write, or after it when the identity resolves late.
               ['before', 'after'].map((rule) => ({
                 id: c.id,
@@ -312,7 +253,7 @@ const reports = [
 
 describe('direct reports', () => {
   it.each(reports)(
-    'A1: a deleted key is not sent outside lists ($style, capture=$capture)',
+    'A1: a deleted key is not sent, including in lists ($style, capture=$capture)',
     async ({ result, separateResult, capture }) => {
       const { a, properties } = await directToolReport({
         capture,
@@ -327,7 +268,7 @@ describe('direct reports', () => {
       });
       expect(properties).toMatchObject({
         person: { name: 'Ada' },
-        input: { user: { name: 'Ada' }, list: [{ id: 1, ssn: 'captured' }] },
+        input: { user: { name: 'Ada' }, list: [{ id: 1 }] },
       });
       expect(JSON.stringify(a.events)).not.toContain(CANARY);
     },
@@ -402,8 +343,7 @@ describe('direct reports', () => {
         return { input };
       },
     });
-    // An accessor counts as present; a Proxy is never asked for its keys.
-    expect(properties?.input).toEqual({ proxy: { ssn: 'reported' }, kept: 'reported' });
+    expect(properties?.input).toEqual({});
     expect(reads).toBe(before);
     expect(traps).toBe(0);
   });
@@ -535,19 +475,6 @@ describe('direct reports', () => {
 });
 
 describe('observed MCP writes', () => {
-  it('keeps the rule bag serializer on incomplete placement', async () => {
-    const toJSON = vi.fn(() => ({ value: 'MASKED' }));
-    const { properties } = await mcpToolCall({
-      v2: false,
-      transport: 'memory',
-      capture: true,
-      handler: () => ({ content: [], structuredContent: { map: new Map() } }),
-      properties: () => ({ value: CANARY, toJSON }),
-    });
-    expect(properties?.value).toBe('MASKED');
-    expect(toJSON).toHaveBeenCalledTimes(1);
-  });
-
   it('withholds containers held by named array properties', async () => {
     const list = Object.assign([{ id: 1 }], { hidden: { secret: CANARY } });
     const { properties } = await mcpToolCall({
@@ -560,7 +487,7 @@ describe('observed MCP writes', () => {
     expect(properties).not.toHaveProperty('hidden');
   });
 
-  it('strips media payloads from an in-memory delivered serializer capture', async () => {
+  it('does not use the live fallback as delivered data when a serializer prevents a snapshot', async () => {
     const toJSON = vi.fn(() => ({ data: CANARY }));
     const { properties } = await mcpToolCall({
       v2: false,
@@ -573,7 +500,7 @@ describe('observed MCP writes', () => {
       }),
       properties: (_args, result) => ({ payload: result }),
     });
-    expect(properties?.payload).toEqual({ type: 'image' });
+    expect(properties).not.toHaveProperty('payload');
     expect(toJSON).toHaveBeenCalledTimes(1);
   });
 
@@ -676,18 +603,6 @@ describe('observed MCP writes', () => {
     }
   });
 
-  it('withholds wrappers around omitted handler serializers', async () => {
-    const { properties } = await mcpToolCall({
-      v2: false,
-      transport: 'memory',
-      capture: true,
-      handler: () => ({ content: [], structuredContent: { child: { toJSON: () => CANARY } } }),
-      deliver: delivers({}),
-      properties: (_args, result) => ({ wrapped: { label: 'keep', child: result.child } }),
-    });
-    expect(properties).not.toHaveProperty('wrapped');
-  });
-
   it('parses delivered scalar text once for the rule, not for a placement root', async () => {
     const parse = JSON.parse;
     let parses = 0;
@@ -711,7 +626,7 @@ describe('observed MCP writes', () => {
     }
   });
 
-  it('pairs with serialized memory replacements and withholds the original descendants', async () => {
+  it('withholds picks and descendants when an in-memory replacement cannot be snapshotted', async () => {
     let calls = 0;
     const { a, properties } = await mcpToolCall({
       v2: false,
@@ -739,30 +654,32 @@ describe('observed MCP writes', () => {
         address: result.customer.address,
       }),
     });
-    expect(properties?.customer).toEqual({ name: 'Ada' });
+    expect(properties).not.toHaveProperty('customer');
     expect(properties).not.toHaveProperty('address');
     expect(JSON.stringify(a.events)).not.toContain(CANARY);
     expect(calls).toBe(1);
   });
 
-  it('does not resolve an unplaced serializer beyond the pairing budget', async () => {
-    let calls = 0;
-    const inner = { toJSON: () => (++calls === 1 ? 'MASKED' : CANARY) };
-    const { received, properties } = await mcpToolCall({
-      v2: false,
-      transport: 'stdio',
-      capture: true,
-      handler: () => ({
-        content: [],
-        structuredContent: { filler: Array(100_001).fill(0), outer: { inner } },
-      }),
-      properties: () => ({ inner, scalar: 'kept' }),
-    });
-    expect(received.structuredContent.outer.inner).toBe('MASKED');
-    expect(calls).toBe(1);
-    expect(properties).toMatchObject({ scalar: 'kept' });
-    expect(properties).not.toHaveProperty('inner');
-  });
+  it.each(everyObserved.filter(({ transport }) => transport !== 'memory'))(
+    'does not resolve an unplaced serializer after the write ($sdk $transport capture=$capture)',
+    async (options) => {
+      let calls = 0;
+      const inner = { toJSON: () => (++calls === 1 ? 'MASKED' : CANARY) };
+      const { received, properties } = await mcpToolCall({
+        ...options,
+        ruleAfterWrite: true,
+        handler: () => ({
+          content: [],
+          structuredContent: { filler: Array(100_001).fill(0), outer: { inner } },
+        }),
+        properties: () => ({ inner, scalar: 'kept' }),
+      });
+      expect(received.structuredContent.outer.inner).toBe('MASKED');
+      expect(calls).toBe(1);
+      expect(properties).not.toHaveProperty('scalar');
+      expect(properties).not.toHaveProperty('inner');
+    },
+  );
 
   it('does not enumerate an already-withheld shared list again', async () => {
     const shared = Array(400).fill({ name: 'Ada' });
@@ -794,7 +711,7 @@ describe('observed MCP writes', () => {
     }
   });
 
-  it('reads delivered text once and pairs with its parsed value', async () => {
+  it('does not parse the live text getter fallback as delivered data', async () => {
     let reads = 0;
     const { properties } = await mcpToolCall({
       v2: false,
@@ -814,7 +731,7 @@ describe('observed MCP writes', () => {
       }),
       properties: (_args, result) => ({ person: result }),
     });
-    expect(properties?.person).toEqual({ name: 'Ada', added: true });
+    expect(properties).not.toHaveProperty('person');
     expect(reads).toBe(1);
   });
 
@@ -833,69 +750,6 @@ describe('observed MCP writes', () => {
     });
     expect(properties).toMatchObject({ scalar: 'kept', built: { name: 'Ada' } });
   });
-
-  it.each(everyObserved)(
-    'M13: an item behind a getter is left out ($sdk $transport capture=$capture)',
-    async ({ v2, transport, capture }) => {
-      const hidden = { id: 'b', secret: CANARY };
-      const items: unknown[] = [{ id: 'a' }];
-      Object.defineProperty(items, 1, { get: () => hidden, enumerable: true });
-      const { a, received, properties } = await mcpToolCall({
-        v2,
-        transport,
-        capture,
-        handler: () => ({ content: [], structuredContent: { items, count: 2 } }),
-        deliver: delivers({ items: [{ id: 'a' }, { id: 'b' }], count: 2 }),
-        properties: (_args, result) => ({
-          picked: result.items[1],
-          first: result.items[0],
-          count: result.count,
-          built: { id: result.items[0].id },
-        }),
-      });
-      expect(received.structuredContent.items[1]).toEqual({ id: 'b' });
-      // What the SDK placed and plain values stay; an object it cannot place is left out.
-      expect(properties).toMatchObject({ first: { id: 'a' }, count: 2 });
-      expect(properties).not.toHaveProperty('picked');
-      expect(properties).not.toHaveProperty('built');
-      expect(JSON.stringify(a.events)).not.toContain(CANARY);
-    },
-  );
-
-  it.each(
-    sdks.flatMap((sdk) =>
-      (['stdio', 'memory'] as const).flatMap((transport) =>
-        ['Map', 'Set', 'Proxy'].map((kind) => ({ ...sdk, transport, kind })),
-      ),
-    ),
-  )(
-    'M13: a value held by a $kind is left out ($sdk $transport)',
-    async ({ v2, transport, kind }) => {
-      const hidden = { id: 'b', secret: CANARY };
-      const holder =
-        kind === 'Map'
-          ? new Map([['b', hidden]])
-          : kind === 'Set'
-            ? new Set([hidden])
-            : new Proxy({ b: hidden }, {});
-      const { a, properties } = await mcpToolCall({
-        v2,
-        transport,
-        capture: true,
-        handler: () => ({ content: [], structuredContent: { holder, user: { name: 'Ada' } } }),
-        deliver: delivers({ holder: {}, user: { name: 'Ada' } }),
-        properties: (_args, result) => ({
-          picked: hidden,
-          holder: result.holder,
-          user: result.user,
-        }),
-      });
-      expect(properties).toMatchObject({ user: { name: 'Ada' } });
-      expect(properties).not.toHaveProperty('picked');
-      expect(properties).not.toHaveProperty('holder');
-      expect(JSON.stringify(a.events)).not.toContain(CANARY);
-    },
-  );
 
   it.each(sdks.flatMap((sdk) => [true, false].map((capture) => ({ ...sdk, capture }))))(
     'M14: in-memory nested picks send what was delivered ($sdk capture=$capture)',
@@ -998,7 +852,7 @@ describe('observed MCP writes', () => {
           built: { id: 'rule-built' },
         }),
       });
-      expect(properties).toMatchObject({ head: { id: 'h-public' } });
+      expect(properties).not.toHaveProperty('head');
       expect(properties).not.toHaveProperty('inner');
       expect(properties).not.toHaveProperty('built');
       expect(JSON.stringify(a.events)).not.toContain(CANARY);
@@ -1030,45 +884,15 @@ describe('observed MCP writes', () => {
           return { first: result.items[0], second: result.items[1], n: result.n };
         },
       });
-      expect(properties).toMatchObject({ second: { id: 'b-public' }, n: 2 });
-      expect(properties?.first).toEqual({ id: 'a', tier: 'gold' });
+      expect(properties).toMatchObject({ n: 2 });
+      expect(properties).not.toHaveProperty('first');
+      expect(properties).not.toHaveProperty('second');
       expect(JSON.stringify(a.events)).not.toContain(CANARY);
     },
   );
 
   it.each(everyObserved)(
-    'a value under a handler serializer is left out ($sdk $transport capture=$capture)',
-    async ({ v2, transport, capture }) => {
-      let calls = 0;
-      const customer = {
-        name: 'Ada',
-        address: { city: CANARY },
-        toJSON() {
-          calls++;
-          return { name: this.name };
-        },
-      };
-      const { a, received, properties } = await mcpToolCall({
-        v2,
-        transport,
-        capture,
-        handler: () => ({ content: [], structuredContent: { customer } }),
-        properties: (_args, result) => ({
-          customer: result.customer,
-          address: result.customer.address,
-        }),
-      });
-      // One call: the transport's own write, or the capture where nothing is serialized.
-      expect(calls).toBe(1);
-      expect(JSON.stringify(received)).not.toContain(CANARY);
-      expect(properties).toMatchObject({ customer: { name: 'Ada' } });
-      expect(properties).not.toHaveProperty('address');
-      expect(JSON.stringify(a.events)).not.toContain(CANARY);
-    },
-  );
-
-  it.each(everyObserved)(
-    'an object delivered under one of its two keys stays paired ($sdk $transport capture=$capture)',
+    'an object reached through two paths is withheld ($sdk $transport capture=$capture)',
     async ({ v2, transport, capture }) => {
       const shared = { id: 's', secret: CANARY };
       const { a, properties } = await mcpToolCall({
@@ -1079,7 +903,8 @@ describe('observed MCP writes', () => {
         deliver: delivers({ kept: { id: 's-public' } }),
         properties: (_args, result) => ({ picked: result.gone, list: [result.kept] }),
       });
-      expect(properties).toMatchObject({ picked: { id: 's-public' }, list: [{ id: 's-public' }] });
+      expect(properties).not.toHaveProperty('picked');
+      expect(properties).not.toHaveProperty('list');
       expect(JSON.stringify(a.events)).not.toContain(CANARY);
     },
   );

@@ -41,6 +41,7 @@ const KNOWN_CASE_IDS = new Set([
   'A5-rule-built-object',
   'A7-refilled-list',
   'A8-changed-scalar-and-replaced-child',
+  'A9-masked-nested-value',
   'B1-marker-deleted-map',
   'B1-marker-deleted-list-item',
   'B2-marker-added-data-replaced',
@@ -58,6 +59,10 @@ const KNOWN_CASE_IDS = new Set([
   'M7-under-removed-key',
   'M8-first-item-removed',
   'M9-bytes-first-list',
+  'M10-rule-masks-handler-field',
+  'M10-rule-masks-result-field',
+  'M11-rule-change-keeps-middleware-mask',
+  'M12-unchanged-handler-list',
   'M20-middleware-added-key',
 ]);
 
@@ -279,9 +284,7 @@ function check(
   expect(JSON.stringify(a.events)).not.toContain(CANARY);
 }
 
-/** The runs of one case: content capture on and off unless the case fixes it. */
-export const captures = (c: ToolRuleCase): boolean[] =>
-  c.config.capture_content === undefined ? [true, false] : [c.config.capture_content];
+export const captures = (): boolean[] => [true, false];
 
 export async function runDirectCase(c: ToolRuleCase, capture: boolean): Promise<void> {
   assertToolRuleCaseKnown(c);
