@@ -740,11 +740,17 @@ function deliveredAliases(
 
 const copiedBytes = new WeakSet<object>();
 const bytePlaceholder = new Uint8Array();
+const dateRuleSnapshots = new WeakMap<DeliveredMessage, Json>();
 
-function completionCopy(message: Json, rpc = false): Json | undefined {
+function completionCopy(
+  message: Json,
+  rpc = false,
+  onDateSnapshot?: (snapshot: Json) => void,
+): Json | undefined {
   return safe(() => {
     const seen = new Map<object, unknown>();
     let exotic = false;
+    let copiedDate = false;
     const copy = (value: unknown, only?: readonly PropertyKey[]): unknown => {
       if (typeof value === 'bigint') exotic = true;
       // Functions are walked too: JSON.stringify calls a function's toJSON.
@@ -753,6 +759,15 @@ function completionCopy(message: Json, rpc = false): Json | undefined {
       if (types.isProxy(value) || types.isBoxedPrimitive(value)) {
         exotic = true;
         return undefined;
+      }
+      if (
+        onDateSnapshot &&
+        types.isDate(value) &&
+        Object.getPrototypeOf(value) === Date.prototype &&
+        Reflect.ownKeys(value).length === 0
+      ) {
+        copiedDate = true;
+        return Date.prototype.toJSON.call(value);
       }
       if (seen.has(value)) return seen.get(value);
       for (
@@ -801,7 +816,10 @@ function completionCopy(message: Json, rpc = false): Json | undefined {
       return typeof value === 'function' ? undefined : out;
     };
     const result = copy(message) as Json;
-    return exotic ? undefined : result;
+    if (exotic) return undefined;
+    if (!copiedDate) return result;
+    onDateSnapshot?.(result);
+    return undefined;
   }, 'mcp');
 }
 
@@ -1890,10 +1908,19 @@ class Connection {
       this.held.set(pending.ctx, earlier ? earlier.then(() => released) : released);
       const observer: WriteObserver = {
         id: responseId,
-        snapshot: (message) =>
-          completionEligible(message, pending.method) === undefined
-            ? undefined
-            : completionCopy(message, true),
+        snapshot: (message) => {
+          dateRuleSnapshots.delete(observer);
+          if (completionEligible(message, pending.method) === undefined) return undefined;
+          return completionCopy(
+            message,
+            true,
+            pending.method === 'tools/call' && this.options.rules.get(pending.name)?.properties
+              ? (snapshot) => {
+                  if (isObject(snapshot.result)) dateRuleSnapshots.set(observer, snapshot.result);
+                }
+              : undefined,
+          );
+        },
         settle: undefined,
         others: this.observations,
       };
@@ -2015,6 +2042,8 @@ class Connection {
         this.finish(pending, props, undefined, status, declared ?? (() => undefined));
       };
       return (written, delivered) => {
+        const dateSnapshot = delivered && dateRuleSnapshots.get(delivered);
+        if (delivered) dateRuleSnapshots.delete(delivered);
         const capture = () => {
           if (!written) {
             // Base emits failed-response accounting after a failed write, but no result is captured.
@@ -2069,13 +2098,15 @@ class Connection {
                   errorMessage(error ? { error: shown } : { result: shown }),
                 );
               const wireResult = wire && isObject(wire.result) ? wire.result : undefined;
+              const ruleSnapshot = delivered?.serialized === undefined ? dateSnapshot : undefined;
+              const ruleResult = ruleSnapshot ?? wireResult;
               finish(
                 (value) => resolve(value === result ? captured : value),
                 wireResult,
-                wireResult && {
+                ruleResult && {
                   resolve: resolveRule,
-                  result: wireResult,
-                  serialized: delivered?.serialized,
+                  result: ruleResult,
+                  serialized: ruleSnapshot ? false : delivered?.serialized,
                   aliases,
                 },
               );
@@ -2329,16 +2360,14 @@ class Connection {
               handler.capture(
                 extra,
                 (value, budget, depth) =>
-                  stripBinary(
-                    resolveRule(
-                      value,
-                      {
-                        replacement: (source) =>
-                          copiedBytes.has(source) ? { value: bytePlaceholder } : undefined,
-                      },
-                      budget,
-                      depth,
-                    ),
+                  resolveRule(
+                    value,
+                    {
+                      replacement: (source) =>
+                        copiedBytes.has(source) ? { value: bytePlaceholder } : undefined,
+                    },
+                    budget,
+                    depth,
                   ),
                 observed.resolve,
                 new WeakSet(observed.aliases.map(([source]) => source)),

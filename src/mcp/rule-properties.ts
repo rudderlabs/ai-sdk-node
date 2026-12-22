@@ -68,7 +68,12 @@ export function recordHandler(
       if (source !== null && typeof source === 'object') {
         opaque.set(source, opaque.has(source) ? null : { path, underList });
         const descriptor = ruleSerializer(source);
-        if (descriptor && (!('value' in descriptor) || typeof descriptor.value === 'function'))
+        if (
+          descriptor &&
+          (!('value' in descriptor) ||
+            (typeof descriptor.value === 'function' &&
+              !(types.isDate(source) && descriptor.value === Date.prototype.toJSON)))
+        )
           serializers.set(source, descriptor);
       }
       return;
@@ -139,6 +144,7 @@ export function recordHandler(
       const scalarSources = new WeakMap<object, Map<string, unknown>>();
       const cuts = new WeakSet<object>();
       const origins = new WeakMap<object, object>();
+      const deliveredRoots = new Map<boolean, { raw: unknown; captured: unknown }>();
       const live = stripBinary(
         resolve(extra, {
           sources,
@@ -172,12 +178,25 @@ export function recordHandler(
                 at(wireResult, path.slice(1)) === source
                 ? { value: undefined, sameCapture: true }
                 : { value: undefined };
-            const target =
-              path === callbackListPath
-                ? deliveredProjection()
-                : at(path[0] === 'projection' ? deliveredProjection() : wireResult, path.slice(1));
-            const value = captureDelivered(target, budget, depth);
-            return { value: budget.cut && Array.isArray(value) ? undefined : value };
+            const projection = path === callbackListPath || path[0] === 'projection';
+            let deliveredRoot = deliveredRoots.get(projection);
+            if (!deliveredRoot) {
+              const raw = captureDelivered(
+                projection ? deliveredProjection() : wireResult,
+                new Budget(),
+                0,
+              );
+              deliveredRoots.set(projection, (deliveredRoot = { raw, captured: stripBinary(raw) }));
+            }
+            const relative = path === callbackListPath ? [] : path.slice(1);
+            const kept = at(deliveredRoot.captured, relative);
+            const value = captureDelivered(at(deliveredRoot.raw, relative), budget, depth);
+            return {
+              value:
+                kept === undefined || (budget.cut && Array.isArray(value))
+                  ? undefined
+                  : stripBinary(value),
+            };
           },
         }),
         undefined,
@@ -277,13 +296,13 @@ export function recordHandler(
             : rewrite(value);
         if (Array.isArray(node)) {
           if (scalars && Array.isArray(raw) && raw.length !== node.length) return withheld;
-          const children = node.map((entry, index) => child(String(index), entry));
-          return children.includes(withheld) ? withheld : children;
+          return node
+            .map((entry, index) => child(String(index), entry))
+            .filter((entry) => entry !== withheld);
         }
         const children = Object.entries(node).map(
           ([key, entry]) => [key, child(key, entry)] as const,
         );
-        if (!root && children.some(([, entry]) => entry === withheld)) return withheld;
         return Object.fromEntries(children.filter(([, entry]) => entry !== withheld));
       };
       const output = rewrite(live, true);

@@ -233,7 +233,7 @@ it.each(memory)(
 );
 
 it.each(captures)(
-  'round 3: a reported serializer sees the rule edit (capture=%s)',
+  'a reported serializer keeps its captured output despite a rule edit (capture=%s)',
   async (capture) => {
     const toJSON = vi.fn(function (this: { label: string }) {
       return { label: this.label };
@@ -247,8 +247,8 @@ it.each(captures)(
         return { pick: args.row };
       },
     });
-    expect(properties?.pick).toEqual({ label: 'PUBLIC' });
-    expect(toJSON).toHaveBeenCalledTimes(2);
+    expect(properties?.pick).toEqual({ label: 'PRIVATE' });
+    expect(toJSON).toHaveBeenCalledOnce();
   },
 );
 
@@ -642,7 +642,7 @@ it.each(captures)(
       getter: { id: 1 },
     });
     expect(properties).not.toHaveProperty('buffer');
-    expect(input.opaque.toJSON).toHaveBeenCalledTimes(2);
+    expect(input.opaque.toJSON).toHaveBeenCalledOnce();
   },
 );
 

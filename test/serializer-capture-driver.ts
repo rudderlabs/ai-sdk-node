@@ -585,51 +585,11 @@ export function assertSerializerCaseKnown(c: SerializerCase): void {
   if (!KNOWN_CASE_IDS.has(c.id)) throw Error(`Unknown applicable case id: ${c.id}`);
 }
 
-function expectLiveRuleSerializer(c: SerializerCase, expected: SerializerCase['expect']): void {
-  const { scenario, report, site } = c.setup;
-  const calls = { ...expected.serializer_calls };
-  const decoded = { ...expected.decoded };
-  let nowEmitted: string | undefined;
-  if (scenario === 'report_sinks' && (report === 'tool_call' || report === 'tool_result')) {
-    const suffix = report === 'tool_call' ? 'input' : 'output';
-    decoded[`tool_event_${suffix}`] = decoded[`rule_properties_${suffix}`] = {
-      public: 'capture-2',
-    };
-    calls.value = 2;
-    nowEmitted = 'capture-2';
-  } else if (scenario === 'tool_result_size') {
-    if (decoded.tool_output) decoded.tool_output = decoded.rule_output = { public: 'capture-2' };
-    calls.value = 2;
-    nowEmitted = 'capture-2';
-  } else if (scenario === 'separate_tool_reports') {
-    decoded.tool_output = { public: 'capture-3' };
-    decoded.call_arguments = { public: 'capture-4' };
-    calls.value = 4;
-    nowEmitted = 'capture-4';
-  } else if (scenario === 'pause_restore') {
-    decoded.after_resume = { public: 'capture-2' };
-    calls.pending_tool_value = 2;
-    nowEmitted = 'capture-2';
-  } else if (
-    (scenario === 'serializer_pause' && site === 'tool_result') ||
-    (scenario === 'capture_site' && site === 'record_tool_result' && c.id.startsWith('P2-'))
-  ) {
-    calls.value = 2;
-  } else return;
-  expected.decoded = decoded;
-  expected.serializer_calls = calls;
-  if (nowEmitted)
-    expected.never_emitted = expected.never_emitted?.filter(
-      (value: string) => value !== nowEmitted,
-    );
-}
-
 export async function runSerializerCase(c: SerializerCase): Promise<void> {
   if (!KNOWN_CASE_IDS.has(c.id)) throw Error(`Unknown applicable case id: ${c.id}`);
   if (c.id.startsWith('S1-')) return nodeSerializerFixture(c);
   const sinks = c.setup.sinks_by_sdk?.node ?? c.setup.sinks;
   const expected = { ...c.expect, ...c.expect_by_sdk?.node };
-  expectLiveRuleSerializer(c, expected);
   if (c.setup.scenario === 'report_sinks') {
     expected.decoded = Object.fromEntries(
       sinks.map((sink: string) => {
@@ -1102,6 +1062,7 @@ export async function runSerializerCase(c: SerializerCase): Promise<void> {
       const resumed = a.events.slice(eventStart).filter((e) => e.event === 'looked_up');
       expect(resumed).toHaveLength(1);
       actual.decoded.after_resume = resumed[0]!.properties.value;
+      expect(actual.decoded.after_resume).toEqual(actual.decoded.before_pause);
       break;
     }
     case 'provider_tool_rules':

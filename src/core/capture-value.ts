@@ -36,7 +36,7 @@ export type ResolveRule = (
   depth?: number,
 ) => unknown;
 
-const serializedMemoEntries = new WeakMap<WeakMap<object, unknown>, WeakMap<object, boolean>>();
+const serializedMemoEntries = new WeakMap<WeakMap<object, unknown>, WeakSet<object>>();
 
 /** Values the provider responses a root's projections read may hold together (a test seam). */
 export const sourceLimit = { nodes: MAX_NODES * MAX_DEPTH, visits: MAX_NODES * 64 };
@@ -52,7 +52,6 @@ interface Resolved {
   json: unknown;
   invalid?: boolean;
   serialized?: true;
-  lookupFailed?: true;
   deliveredScalar?: { value: unknown };
 }
 
@@ -348,7 +347,6 @@ export function captureValue<T = unknown>(
   // them whole. Their serializer output is kept so the app serializer still runs once per report.
   const cut = new Set<object>();
   const dumped = new Map<object, unknown>();
-  const ruleDumped = new Map<object, unknown>();
   // The `toJSON` capture would call on `value`: own or inherited.
   const findSerializer = (value: object, useMemo = false): unknown => {
     for (let owner: object | null = value; owner && owner !== Object.prototype;) {
@@ -367,17 +365,15 @@ export function captureValue<T = unknown>(
     value: object,
     serializer: ((key: string) => unknown) | undefined,
     key: string,
-    useMemo = false,
   ): unknown => {
-    const outputs = rule && !useMemo ? ruleDumped : dumped;
-    if (!outputs.has(value)) {
+    if (!dumped.has(value)) {
       try {
-        outputs.set(value, serializer?.call(value, key));
+        dumped.set(value, serializer?.call(value, key));
       } catch (error) {
-        outputs.set(value, new Threw(error));
+        dumped.set(value, new Threw(error));
       }
     }
-    const out = outputs.get(value);
+    const out = dumped.get(value);
     if (out instanceof Threw) throw out.error;
     return out;
   };
@@ -449,24 +445,27 @@ export function captureValue<T = unknown>(
     const before = budget.left;
     ignoreAlias ||= !!(parent && rule?.changedEntry?.(parent, key));
     const alias = aliases?.get(value);
+    const seed = rule?.seeds?.has(value) ? rule.seeds : undefined;
+    const saved =
+      captured instanceof WeakMap && captured.has(value)
+        ? captured
+        : seed && serializedMemoEntries.get(seed)?.has(value)
+          ? seed
+          : undefined;
     const prior =
       memo.get(value) ??
       (ignoreAlias ? undefined : alias) ??
-      (captured instanceof WeakMap && captured.has(value)
-        ? { value: captured.get(value), json: captured.get(value) }
-        : undefined);
+      (saved && { value: saved.get(value), json: saved.get(value) });
     const replacement = rule?.replacement?.(value);
     if (replacement) return { value: replacement.value, json: replacement.value };
-    const serializedSeed =
-      (captured instanceof WeakMap ? serializedMemoEntries.get(captured)?.get(value) : undefined) ??
-      (rule?.seeds && serializedMemoEntries.get(rule.seeds)?.get(value));
     if (seeded && types.isProxy(value) && !prior)
       return { value: undefined, json: undefined, invalid: true };
     const plainValue = rule && plainRuleValue(value);
     const serializerMemo = dispatch && rule?.serializerMemo?.(value);
-    const memoHit = !!serializerMemo && dumped.has(value);
-    const serializerIsLive =
-      rule && !plainValue && dispatch && !prior?.lookupFailed && serializedSeed !== true;
+    const memoHit = !!rule && dispatch && dumped.has(value);
+    const capturedSerializer =
+      prior?.serialized ?? (saved && serializedMemoEntries.get(saved)?.has(value));
+    const serializerIsLive = rule && !plainValue && dispatch && !capturedSerializer;
     let serializer: unknown;
     if (serializerIsLive && !memoHit && serializerMemo !== 'only') {
       try {
@@ -478,12 +477,10 @@ export function captureValue<T = unknown>(
     const plain =
       rule !== undefined &&
       (ignoreAlias || rule.useLive?.(value) !== false) &&
-      !prior?.serialized &&
-      serializedSeed === undefined &&
+      !capturedSerializer &&
       plainValue;
-    const seed = plain && rule?.seeds?.has(value) ? rule.seeds : undefined;
     const reported = seed ? seed.get(value) : prior?.value;
-    if (plain && (seed || (prior && !rule?.useLive)) && droppedReportedPayload(reported)) {
+    if (rule && (seed || (prior && !rule.useLive)) && droppedReportedPayload(reported)) {
       if (prior) chargePrior(prior.value, before);
       return { value: undefined, json: undefined, invalid: true };
     }
@@ -518,6 +515,12 @@ export function captureValue<T = unknown>(
     const entries = plain ? rule?.entries?.(value) : undefined;
     const read = (key: string | number): unknown => {
       const entry = entries?.get(String(key));
+      if (entry === ruleAccessor && delivered && !delivered.sameCapture) {
+        const target = delivered.value;
+        return target !== null && typeof target === 'object' && Object.hasOwn(target, key)
+          ? (target as Record<string | number, unknown>)[key]
+          : undefined;
+      }
       return entries && entry !== ruleAccessor
         ? entry
         : (plain ? (readLive ??= propertyReads(true).once) : readOnce)(
@@ -544,7 +547,7 @@ export function captureValue<T = unknown>(
       try {
         if (!rule && dispatch) serializer = findSerializer(value);
       } catch {
-        const failed = { value: null, json: null, serialized: true, lookupFailed: true } as const;
+        const failed = { value: null, json: null, serialized: true } as const;
         memo.set(value, failed);
         return failed;
       }
@@ -557,10 +560,9 @@ export function captureValue<T = unknown>(
             value,
             serializer as ((key: string) => unknown) | undefined,
             key,
-            !!serializerMemo,
           );
           const liveRule = rule;
-          if (serializerMemo) rule = undefined;
+          if (memoHit || serializerMemo) rule = undefined;
           try {
             output = walk(returned, key, depth + 1, true, false, undefined, false, ignoreAlias);
           } finally {
@@ -570,6 +572,21 @@ export function captureValue<T = unknown>(
           output = { value: null, json: null };
         } finally {
           running.delete(value);
+        }
+        const normalized = output.value;
+        if (
+          rule &&
+          !rule.useLive &&
+          reported &&
+          normalized &&
+          typeof normalized === 'object' &&
+          !Array.isArray(normalized) &&
+          !isBytes(normalized)
+        ) {
+          const entries = Object.entries(normalized);
+          const kept = stripReportedPayload(reported, entries);
+          if (kept.length !== entries.length)
+            output = { ...output, value: Object.fromEntries(kept) };
         }
         const serialized = place({ ...output, serialized: true });
         remember(value, serialized);
@@ -726,7 +743,6 @@ export function captureValue<T = unknown>(
       return output;
     } finally {
       live.clear();
-      ruleDumped.clear();
       rule = previous;
       readLive = previousReads;
     }
@@ -821,8 +837,8 @@ export function captureValue<T = unknown>(
       const save = (output: Resolved, key: object): void => {
         remembered.set(key, stripShared(output.value, shared));
         if (output.serialized) {
-          if (!serialized) serializedMemoEntries.set(remembered, (serialized = new WeakMap()));
-          serialized.set(key, output.lookupFailed === true);
+          if (!serialized) serializedMemoEntries.set(remembered, (serialized = new WeakSet()));
+          serialized.add(key);
         }
       };
       aliases?.forEach(save);

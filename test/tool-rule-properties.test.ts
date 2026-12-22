@@ -36,6 +36,84 @@ describe.each(
     [false, true].map((ruleAfterWrite) => ({ ...cell, ruleAfterWrite })),
   ),
 )('MCP intersection ($sdk $transport capture=$capture late=$ruleAfterWrite)', (cell) => {
+  it('omits a child stripped by its delivered media parent', async () => {
+    const { properties } = await mcpToolCall({
+      ...cell,
+      handler: () => ({
+        content: [],
+        structuredContent: { image: { id: 1, data: { label: 'PUBLIC' } } },
+      }),
+      deliver: (result) => {
+        result.structuredContent.image.mime_type = 'image/png';
+        result.structuredContent.image.data.label = 'PRIVATE';
+        return result;
+      },
+      properties: (_args, result) => ({ pick: result.image.data }),
+    });
+    expect(properties).not.toHaveProperty('pick');
+  });
+
+  it('compares Dates in their captured form', async () => {
+    const { properties } = await mcpToolCall({
+      ...cell,
+      handler: () => ({ content: [], structuredContent: { id: 1, stamp: new Date(0) } }),
+      properties: (_args, result) => ({ pick: result, stamp: result.stamp }),
+    });
+    const stamp = new Date(0).toISOString();
+    expect(properties).toMatchObject({ pick: { id: 1, stamp }, stamp });
+  });
+
+  it('keeps a matching map when middleware adds an unrelated Date', async () => {
+    const { properties } = await mcpToolCall({
+      ...cell,
+      handler: () => ({ content: [], structuredContent: { row: { id: 1 } } }),
+      deliver: (result) => ({
+        ...result,
+        structuredContent: { ...result.structuredContent, stamp: new Date(0) },
+      }),
+      properties: (_args, result) => ({ pick: result.row }),
+    });
+    expect(properties?.pick).toEqual({ id: 1 });
+  });
+
+  it('only omits the withheld list child, not its wrapper', async () => {
+    const { properties } = await mcpToolCall({
+      ...cell,
+      handler: () => ({
+        content: [],
+        structuredContent: { id: 1, rows: [{ label: 'PUBLIC' }] },
+      }),
+      properties: (_args, result) => ({
+        pick: { id: result.id, row: result.rows[0] },
+        list: [result.id, result.rows[0]],
+      }),
+    });
+    expect(properties?.pick).toEqual({ id: 1 });
+    expect(properties?.list).toEqual([1]);
+  });
+
+  it('uses main’s capture for a value reached through a getter', async () => {
+    const toJSON = vi.fn(() => ({ label: 'PUBLIC' }));
+    const model = { toJSON };
+    const { properties } = await mcpToolCall({
+      ...cell,
+      rawResponse: true,
+      handler: () => ({
+        content: [],
+        structuredContent: {
+          id: 1,
+          get model() {
+            return model;
+          },
+        },
+      }),
+      deliver: delivers({ id: 1, model: { label: 'PUBLIC' } }),
+      properties: (_args, result) => ({ pick: result }),
+    });
+    expect(toJSON).not.toHaveBeenCalled();
+    expect(properties?.pick).toEqual({ id: 1, model: { label: 'PUBLIC' } });
+  });
+
   it.each([false, true])('intersects a moved object (media=%s)', async (media) => {
     const { a, properties } = await mcpToolCall({
       ...cell,
@@ -381,6 +459,28 @@ const reports = [
 ].flatMap((report) => [true, false].map((capture) => ({ ...report, capture })));
 
 describe('direct reports', () => {
+  it.each(
+    [false, true].flatMap((capture) =>
+      [false, true].map((separateResult) => ({ capture, separateResult })),
+    ),
+  )(
+    'strips sticky media after adding toJSON (capture=$capture separate=$separateResult)',
+    async (cell) => {
+      const { properties } = await directToolReport({
+        ...cell,
+        args: { row: { id: 1, mime_type: 'image/png', data: 'PRIVATE' } },
+        result: 'done',
+        properties: (args) => {
+          const row = args.row;
+          delete row.mime_type;
+          row.toJSON = () => ({ id: row.id, data: row.data });
+          return { pick: row };
+        },
+      });
+      expect(properties?.pick).toEqual({ id: 1 });
+    },
+  );
+
   it.each(captures())(
     'round 2: new opaque argument values capture live (capture=%s)',
     async (capture) => {
@@ -497,7 +597,7 @@ describe('direct reports', () => {
   });
 
   it.each([true, false])(
-    'B5: a live serializer keeps stripping on retained media identities (capture=%s)',
+    'B5: a reported serializer keeps its output with media stripped (capture=%s)',
     async (capture) => {
       const media: Record<string, unknown> = { mime_type: 'image/png', data: CANARY };
       const items: unknown[] = ['old', media];
@@ -517,8 +617,8 @@ describe('direct reports', () => {
           return { input };
         },
       });
-      expect(properties?.input).toEqual(['new', {}]);
-      expect(calls).toBe(2);
+      expect(properties?.input).toEqual(['old', { mime_type: 'image/png' }]);
+      expect(calls).toBe(1);
       expect(JSON.stringify(a.events)).not.toContain(CANARY);
     },
   );
@@ -1040,7 +1140,8 @@ describe('observed MCP writes', () => {
       });
       expect(properties).toMatchObject({ kept: { id: 'k' }, replaced: { id: 'r-public' } });
       expect(properties?.kept).toEqual({ id: 'k' });
-      for (const key of ['deep', 'wrapped', 'item']) expect(properties).not.toHaveProperty(key);
+      for (const key of ['deep', 'item']) expect(properties).not.toHaveProperty(key);
+      expect(properties?.wrapped).toEqual({});
       expect(JSON.stringify(a.events)).not.toContain(CANARY);
     },
   );
@@ -1159,13 +1260,13 @@ describe('observed MCP writes', () => {
         properties: (_args, result) => ({ picked: result.gone, list: [result.kept] }),
       });
       expect(properties).not.toHaveProperty('picked');
-      expect(properties).not.toHaveProperty('list');
+      expect(properties?.list).toEqual([]);
       expect(JSON.stringify(a.events)).not.toContain(CANARY);
     },
   );
 
   it.each(everyObserved)(
-    'a property that reaches a withheld object is left out whole ($sdk $transport capture=$capture)',
+    'a property that reaches a withheld object keeps its other keys ($sdk $transport capture=$capture)',
     async ({ v2, transport, capture }) => {
       const { a, properties } = await mcpToolCall({
         v2,
@@ -1183,7 +1284,7 @@ describe('observed MCP writes', () => {
         }),
       });
       expect(properties).toMatchObject({ user: { name: 'Ada' }, built: { name: 'Ada' } });
-      expect(properties).not.toHaveProperty('summary');
+      expect(properties?.summary).toEqual({ user: { name: 'Ada' }, profiles: [] });
       expect(JSON.stringify(a.events)).not.toContain(CANARY);
     },
   );

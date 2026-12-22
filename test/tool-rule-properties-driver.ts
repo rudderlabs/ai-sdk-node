@@ -145,6 +145,7 @@ export interface McpCall {
   capture: boolean;
   /** The tool handler's whole result. */
   handler: () => any;
+  rawResponse?: boolean;
   /** App send middleware: the result the client receives in place of the handler's. */
   deliver?: (result: any) => any;
   /** Runs in the middleware after `deliver`, while the write waits. */
@@ -243,6 +244,10 @@ export async function mcpToolCall(call: McpCall): Promise<{
   server.setRequestHandler(call.v2 ? 'tools/call' : CallToolRequestSchema, async () => {
     // A low-level server's name lookup settles first, so the rule runs as the response is sent.
     await new Promise((resolve) => setImmediate(resolve));
+    if (call.rawResponse) {
+      await server.transport.send({ jsonrpc: '2.0', id: 1, result: call.handler() });
+      return new Promise(() => {});
+    }
     return call.handler();
   });
   let identified!: () => void;
