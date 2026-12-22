@@ -1,7 +1,12 @@
 import { expect, it, vi } from 'vitest';
 import { aiInteraction } from '../src/index.ts';
 import { setup } from './helpers.ts';
-import { CANARY, directToolReport, mcpToolCall } from './tool-rule-properties-driver.ts';
+import {
+  CANARY,
+  directToolReport,
+  mcpToolCall,
+  observedTransports,
+} from './tool-rule-properties-driver.ts';
 
 const versions = [false, true];
 const captures = [false, true];
@@ -445,8 +450,16 @@ it.each(observed)(
   },
 );
 
-it.each(observed.filter(({ capture }) => capture))(
-  'error accounting copies do not hide the actual handler root %j',
+it.each(
+  versions.flatMap((v2) =>
+    observedTransports(v2).flatMap((transport) =>
+      captures.flatMap((capture) =>
+        [false, true].map((ruleAfterWrite) => ({ v2, transport, capture, ruleAfterWrite })),
+      ),
+    ),
+  ),
+)(
+  'error rules check callback picks against delivery and capture unrecorded closure picks normally %j',
   async (options) => {
     const row = { id: 1, label: CANARY };
     const { properties } = await mcpToolCall({
@@ -455,8 +468,8 @@ it.each(observed.filter(({ capture }) => capture))(
       deliver: (result) => ({ ...result, structuredContent: { row: { id: 1, label: 'PUBLIC' } } }),
       properties: (_args, result) => ({ handler: row, callback: result.row }),
     });
-    expect(properties?.handler).toEqual({ id: 1, label: 'PUBLIC' });
-    expect(properties?.callback).toEqual(properties?.handler);
+    expect(properties?.handler).toEqual({ id: 1, label: options.capture ? CANARY : 'PUBLIC' });
+    expect(properties?.callback).toEqual({ id: 1, label: 'PUBLIC' });
   },
 );
 

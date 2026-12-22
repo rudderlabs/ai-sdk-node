@@ -12,7 +12,7 @@ import {
   type TopLevel,
 } from '../core/capture-value.js';
 import { stripBinary } from '../core/normalize.js';
-import { ownRuleEntry, plainRuleValue } from '../core/rule-value.js';
+import { plainRuleValue } from '../core/rule-value.js';
 import { recordHandler } from './rule-properties.js';
 /**
  * MCP server integration: `@rudderstack/ai/mcp`.
@@ -1895,7 +1895,7 @@ class Connection {
       let capture: ((written: boolean, delivered?: DeliveredMessage) => void) | undefined;
       let writeResult: boolean | undefined;
       this.afterGate(pending, () => {
-        capture = this.prepareCompletion(pending, copy ?? message, question, copy && message);
+        capture = this.prepareCompletion(pending, copy ?? message, question);
         if (writeResult !== undefined) {
           capture(writeResult, observer);
           delete observer.message;
@@ -1997,7 +1997,6 @@ class Connection {
     pending: Pending,
     message: Json,
     question: InputQuestion | undefined,
-    original?: Json,
   ): (written: boolean, delivered?: DeliveredMessage) => void {
     const run = (): ((written: boolean, delivered?: DeliveredMessage) => void) => {
       const error = isObject(message.error) ? message.error : undefined;
@@ -2033,7 +2032,6 @@ class Connection {
           (build) => {
             declaredBuilder = build;
           },
-          original,
         );
       const finish = (...args: Parameters<DeclaredBuilder>): void => {
         const build = declaredBuilder;
@@ -2297,7 +2295,6 @@ class Connection {
     prepare = false,
     resolve: (value: unknown) => unknown = (value) => value,
     defer?: (build: DeclaredBuilder) => void,
-    original?: Json,
   ): (() => void) | undefined {
     const rule = pending.registered ? this.options.rules.get(pending.name) : undefined;
     if (!rule) return;
@@ -2310,9 +2307,7 @@ class Connection {
       value = toolResultValue(content);
       projection = !!observe && value !== content && plainRuleValue(value);
     }
-    let handler = observe
-      ? recordHandler(result, value, projection, original && ownRuleEntry(original, 'result'))
-      : undefined;
+    let handler = observe ? recordHandler(result, value, projection) : undefined;
     try {
       if (rule.when && !rule.when(pending.args, value)) return;
     } catch (err) {

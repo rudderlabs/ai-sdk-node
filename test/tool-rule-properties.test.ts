@@ -139,7 +139,7 @@ describe.each(
     expect(JSON.stringify(a.events)).not.toContain(CANARY);
   });
 
-  it('uses only matching keys emitted by an opaque pick’s serializer', async () => {
+  it.each([false, true])('requires a whole opaque serializer match (exact=%s)', async (exact) => {
     const toJSON = vi.fn(() => ({ id: 1 }));
     const { a, properties } = await mcpToolCall({
       ...cell,
@@ -147,17 +147,27 @@ describe.each(
         content: [],
         structuredContent: { user: { id: 1, label: CANARY, toJSON } },
       }),
-      deliver: delivers({ user: { id: 1, label: CANARY } }),
+      deliver: delivers({ user: exact ? { id: 1 } : { id: 1, label: CANARY } }),
       properties: (_args, result) => ({ pick: result.user }),
     });
-    if (cell.transport === 'memory') {
-      expect(toJSON).toHaveBeenCalledOnce();
-      expect(properties?.pick).toEqual({ id: 1 });
-    } else {
-      expect(toJSON).not.toHaveBeenCalled();
-      expect(properties).not.toHaveProperty('pick');
-    }
+    expect(toJSON).toHaveBeenCalledTimes(cell.transport === 'memory' ? 1 : 0);
+    if (cell.transport === 'memory' && exact) expect(properties?.pick).toEqual({ id: 1 });
+    else expect(properties).not.toHaveProperty('pick');
     expect(JSON.stringify(a.events)).not.toContain(CANARY);
+  });
+
+  it('omits a structured list when delivery contains only a text list', async () => {
+    const delivered = text([{ id: 2 }]);
+    const { received, properties } = await mcpToolCall({
+      ...cell,
+      rawResponse: true,
+      handler: () => ({ content: [], structuredContent: [{ id: 1 }] }),
+      deliver: () => ({ content: delivered }),
+      properties: (_args, result) => ({ pick: result, sibling: 'kept' }),
+    });
+    expect(received.content).toEqual(delivered);
+    expect(properties).toHaveProperty('sibling', 'kept');
+    expect(properties).not.toHaveProperty('pick');
   });
 
   it('omits a list when a stripped URI no longer matches delivery', async () => {

@@ -51,12 +51,7 @@ function entries(
   return data;
 }
 
-export function recordHandler(
-  result: unknown,
-  value: unknown,
-  projection: boolean,
-  original: unknown,
-) {
+export function recordHandler(result: unknown, value: unknown, projection: boolean) {
   const records = new WeakMap<object, RecordEntry>();
   const opaque = new WeakMap<object, { path: Path; underList: boolean } | null>();
   const serializers = new WeakMap<object, PropertyDescriptor>();
@@ -97,10 +92,7 @@ export function recordHandler(
     }
   };
   visit(result, ['result'], false);
-  if (original !== result && !budget.cut) visit(original, ['result'], false);
   if (projection && !budget.cut) visit(value, ['projection'], false);
-  const callbackListPath =
-    plainRuleValue(value) && Array.isArray(value) ? records.get(value)?.path : undefined;
   const markAlias = (source: unknown): void => {
     if (source === null || typeof source !== 'object') return;
     if (opaque.has(source)) opaque.set(source, null);
@@ -126,9 +118,8 @@ export function recordHandler(
         for (const child of record.before.values()) save(child);
       };
       save(result);
-      save(original);
       if (projection) save(value);
-      result = original = value = undefined;
+      result = value = undefined;
       return !afterBudget.cut;
     },
     capture(
@@ -180,7 +171,7 @@ export function recordHandler(
                 at(wireResult, path.slice(1)) === source
                 ? { value: undefined, sameCapture: true }
                 : { value: undefined };
-            const projection = path === callbackListPath || path[0] === 'projection';
+            const projection = path[0] === 'projection';
             let deliveredRoot = deliveredRoots.get(projection);
             if (!deliveredRoot) {
               const raw = captureDelivered(
@@ -190,7 +181,7 @@ export function recordHandler(
               );
               deliveredRoots.set(projection, (deliveredRoot = { raw, captured: stripBinary(raw) }));
             }
-            const relative = path === callbackListPath ? [] : path.slice(1);
+            const relative = path.slice(1);
             const kept = at(deliveredRoot.captured, relative);
             const value = captureDelivered(at(deliveredRoot.raw, relative), budget, depth);
             return {
@@ -222,15 +213,8 @@ export function recordHandler(
         if (serialized !== undefined && !record && !inList && opaque.get(source)?.underList)
           return withheld;
         const afterEntries = record?.after;
-        if (!record || !afterEntries) {
-          if (isObject(node) && isObject(target)) {
-            const matching = Object.entries(node).filter(
-              ([key, entry]) => Object.hasOwn(target, key) && isDeepStrictEqual(entry, target[key]),
-            );
-            return matching.length ? Object.fromEntries(matching) : withheld;
-          }
+        if (!record || !afterEntries)
           return target !== undefined && isDeepStrictEqual(node, target) ? node : withheld;
-        }
         const item = (key: string, entry: unknown, delivered: unknown): unknown => {
           const before = record.before.get(key);
           const after = afterEntries.get(key);

@@ -291,6 +291,8 @@ A high-level `McpServer` tool that already has a `request_context` argument keep
 
 In-memory delivery normally needs a detached snapshot. If middleware adds a value the SDK can't copy (for example, an object with an app serializer), the client still gets the reply, but rule properties that need the delivered copy are omitted. If the same handler value with a serializer reached the client at its original path, the SDK can reuse its write-time capture without comparing against the live reply.
 
+Lists selected from `structuredContent` are checked there, not against text content. When a serializer's captured output is compared with delivery, it must match as a whole; matching keys alone are not enough.
+
 A scalar copied into a new object still uses the handler's value. Values reached outside the callback arguments, for example through a closure, use normal capture. A newly added value with its own serializer is serialized once. Changes a rule makes inside a handler value already captured through an app serializer do not replace its write-time output; that output still has to match delivery. If no independent serializer output is available on a byte transport, the SDK omits the value rather than calling the serializer again. Values reached through getters use the normal capture path; the delivery check does not track data copied into fresh objects by a serializer. Serializers or getters with side effects on other values behave as before. Unobserved or custom MCP transports still use handler values, including in-memory responses queued without a receiving callback.
 
 ## Server feedback: submit_feedback
