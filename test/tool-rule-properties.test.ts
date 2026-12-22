@@ -13,10 +13,10 @@ import {
   captures,
   directToolReport,
   mcpToolCall,
+  observedTransports,
   runDirectCase,
   runMcpCase,
   toolRuleFixture,
-  type Transport,
 } from './tool-rule-properties-driver.ts';
 
 const sdks = [
@@ -24,11 +24,139 @@ const sdks = [
   { v2: true, sdk: 'server-v2' },
 ];
 /** Transports whose writes the SDK observes; `memory` hands the client objects, not bytes. */
-const observed: Transport[] = ['stdio', 'http-sse', 'http-json', 'memory'];
 const everyObserved = sdks.flatMap((sdk) =>
-  observed.flatMap((transport) => [true, false].map((capture) => ({ ...sdk, transport, capture }))),
+  observedTransports(sdk.v2).flatMap((transport) =>
+    [true, false].map((capture) => ({ ...sdk, transport, capture })),
+  ),
 );
 const text = (value: unknown) => [{ type: 'text', text: JSON.stringify(value) }];
+
+describe.each(
+  everyObserved.flatMap((cell) =>
+    [false, true].map((ruleAfterWrite) => ({ ...cell, ruleAfterWrite })),
+  ),
+)('MCP intersection ($sdk $transport capture=$capture late=$ruleAfterWrite)', (cell) => {
+  it.each([false, true])('intersects a moved object (media=%s)', async (media) => {
+    const { a, properties } = await mcpToolCall({
+      ...cell,
+      handler: () => ({
+        content: [],
+        structuredContent: {
+          row: media ? { id: 1, mime_type: 'image/png', data: CANARY } : { id: 1, label: CANARY },
+          sub: { id: 1, out: { id: 2 } },
+        },
+      }),
+      deliver: delivers({
+        row: media ? { id: 1, data: CANARY } : { id: 1, label: CANARY },
+        sub: { id: 1, out: { id: 2 } },
+      }),
+      properties: (_args, result) => {
+        if (!media) result.row.label = 'PUBLIC';
+        result.sub.out = result.row;
+        return { pick: result.sub, moved: result.row };
+      },
+    });
+    expect(properties?.pick).toEqual({ id: 1 });
+    expect(properties?.moved).toEqual({ id: 1 });
+    expect(JSON.stringify(a.events)).not.toContain(CANARY);
+  });
+
+  it('uses only matching keys emitted by an opaque pick’s serializer', async () => {
+    const toJSON = vi.fn(() => ({ id: 1 }));
+    const { a, properties } = await mcpToolCall({
+      ...cell,
+      handler: () => ({
+        content: [],
+        structuredContent: { user: { id: 1, label: CANARY, toJSON } },
+      }),
+      deliver: delivers({ user: { id: 1, label: CANARY } }),
+      properties: (_args, result) => ({ pick: result.user }),
+    });
+    if (cell.transport === 'memory') {
+      expect(toJSON).toHaveBeenCalledOnce();
+      expect(properties?.pick).toEqual({ id: 1 });
+    } else {
+      expect(toJSON).not.toHaveBeenCalled();
+      expect(properties).not.toHaveProperty('pick');
+    }
+    expect(JSON.stringify(a.events)).not.toContain(CANARY);
+  });
+
+  it('omits a list when a stripped URI no longer matches delivery', async () => {
+    const { a, properties } = await mcpToolCall({
+      ...cell,
+      handler: () => ({
+        content: [],
+        structuredContent: { rows: [`data:image/png;base64,${CANARY}`] },
+      }),
+      deliver: delivers({ rows: [CANARY] }),
+      properties: (_args, result) => ({ pick: result.rows }),
+    });
+    expect(properties).not.toHaveProperty('pick');
+    expect(JSON.stringify(a.events)).not.toContain(CANARY);
+  });
+
+  it('keeps matching data beside a serialized non-media marker', async () => {
+    const { a, properties } = await mcpToolCall({
+      ...cell,
+      handler: () => ({
+        content: [],
+        structuredContent: {
+          id: 1,
+          type: { toJSON: () => 'text' },
+          data: 'PUBLIC',
+          secret: CANARY,
+        },
+      }),
+      deliver: delivers({ id: 1, type: 'text', data: 'PUBLIC' }),
+      properties: (_args, result) => ({ pick: result }),
+    });
+    expect(properties?.pick).toEqual({
+      id: 1,
+      data: 'PUBLIC',
+      ...(cell.transport === 'memory' && { type: 'text' }),
+    });
+    expect(JSON.stringify(a.events)).not.toContain(CANARY);
+  });
+
+  it('uses a fresh serializer’s output even when it reads a getter', async () => {
+    const { a, properties } = await mcpToolCall({
+      ...cell,
+      handler: () => ({ content: [], structuredContent: { id: 1, secret: CANARY } }),
+      deliver: delivers({ id: 1 }),
+      properties: () => ({
+        get pick() {
+          return { label: 'PUBLIC' };
+        },
+        toJSON() {
+          return { pick: this.pick };
+        },
+      }),
+    });
+    expect(properties?.pick).toEqual({ label: 'PUBLIC' });
+    expect(JSON.stringify(a.events)).not.toContain(CANARY);
+  });
+
+  it.each(['RULE', 'WIRE'])(
+    'uses the live list serializer only when it matches delivery (%s)',
+    async (serialized) => {
+      const toJSON = vi.fn(() => [serialized]);
+      const { a, properties } = await mcpToolCall({
+        ...cell,
+        handler: () => ({ content: [], structuredContent: { row: [CANARY] } }),
+        deliver: delivers({ row: ['WIRE'] }),
+        properties: (_args, result) => {
+          result.row.toJSON = toJSON;
+          return { pick: result.row };
+        },
+      });
+      expect(toJSON).toHaveBeenCalledTimes(1);
+      if (serialized === 'WIRE') expect(properties?.pick).toEqual(['WIRE']);
+      else expect(properties).not.toHaveProperty('pick');
+      expect(JSON.stringify(a.events)).not.toContain(CANARY);
+    },
+  );
+});
 
 describe('delivered-copy regressions', () => {
   it.each(
@@ -50,7 +178,8 @@ describe('delivered-copy regressions', () => {
         properties: (_args, result) => ({ whole: result, picked: result[0] }),
       });
       expect(received.content).toEqual(text(delivered));
-      expect(properties?.whole).toEqual(delivered);
+      if (sameLength) expect(properties?.whole).toEqual(delivered);
+      else expect(properties).not.toHaveProperty('whole');
       expect(properties).not.toHaveProperty('picked');
     },
   );
@@ -223,7 +352,7 @@ describe('shared fixture tool-rule-properties-v0.1', () => {
       .filter((c) => c.setup.scenario === 'mcp_observed')
       .flatMap((c) =>
         sdks.flatMap(({ v2, sdk }) =>
-          observed.flatMap((transport) =>
+          observedTransports(v2).flatMap((transport) =>
             captures().flatMap((capture) =>
               // The rule runs before the write, or after it when the identity resolves late.
               ['before', 'after'].map((rule) => ({
@@ -556,7 +685,7 @@ describe('observed MCP writes', () => {
           return { pick: result };
         },
       });
-      expect(properties?.pick).toEqual({ id: 1, row: row('PUBLIC') });
+      expect(properties?.pick).toEqual({ id: 1 });
     },
   );
 
@@ -953,7 +1082,9 @@ describe('observed MCP writes', () => {
     },
   );
 
-  it.each(sdks.flatMap((sdk) => observed.map((transport) => ({ ...sdk, transport }))))(
+  it.each(
+    sdks.flatMap((sdk) => observedTransports(sdk.v2).map((transport) => ({ ...sdk, transport }))),
+  )(
     'M17: past the pairing budget, an object the SDK cannot place is left out ($sdk $transport)',
     async ({ v2, transport }) => {
       const handler = {

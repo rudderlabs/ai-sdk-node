@@ -62,7 +62,7 @@ it.each(captures)(
 const memory = observed.filter(({ transport }) => transport === 'memory');
 
 it.each(observed)(
-  'round 3: moved opaque handler values use their delivered path %j',
+  'round 3: moved opaque handler values must match at the output field %j',
   async (options) => {
     const toJSON = vi.fn(() => ({ label: 'PRIVATE' }));
     const { properties } = await mcpToolCall({
@@ -80,12 +80,8 @@ it.each(observed)(
         return { pick: result };
       },
     });
-    expect(properties?.pick).toEqual({
-      id: 1,
-      item: { label: 'PUBLIC' },
-      out: { label: 'PUBLIC' },
-    });
-    expect(toJSON).not.toHaveBeenCalled();
+    expect(properties?.pick).toEqual({ id: 1 });
+    expect(toJSON).toHaveBeenCalledTimes(options.transport === 'memory' ? 1 : 0);
   },
 );
 
@@ -104,7 +100,7 @@ it.each(memory)('round 3: a handler row gains a masking serializer %j', async (o
       return { pick: result.row };
     },
   });
-  expect(properties?.pick).toEqual({ id: 7 });
+  expect(properties).not.toHaveProperty('pick');
   expect(toJSON).toHaveBeenCalledOnce();
 });
 
@@ -131,10 +127,11 @@ it.each(memory)(
         }),
       }),
     });
-    expect(properties).toMatchObject({ flag: 1, pick: { label: 'PUBLIC' } });
+    expect(properties).toMatchObject({ flag: 1 });
+    expect(properties).not.toHaveProperty('pick');
     expect(properties).not.toHaveProperty('ambiguous');
     expect(properties).not.toHaveProperty('absent');
-    expect(toJSON).not.toHaveBeenCalled();
+    expect(toJSON).toHaveBeenCalledTimes(3);
   },
 );
 
@@ -256,7 +253,7 @@ it.each(captures)(
 );
 
 it.each(memory)(
-  'round 1: deleting an MCP serializer keeps the delivered field %j',
+  'round 1: deleting an MCP serializer does not expose its private fields %j',
   async (options) => {
     const { properties } = await mcpToolCall({
       ...options,
@@ -267,7 +264,7 @@ it.each(memory)(
         return { pick: result };
       },
     });
-    expect(properties?.pick).toEqual({ id: 1, row: { label: 'PUBLIC' } });
+    expect(properties?.pick).toEqual({ id: 1 });
   },
 );
 
@@ -332,7 +329,7 @@ it.each(observed)('round 1: an added list value is serialized exactly once %j', 
       return { pick: result };
     },
   });
-  expect(properties).not.toHaveProperty('pick');
+  expect(properties?.pick).toEqual(['PUBLIC']);
   expect(toJSON).toHaveBeenCalledOnce();
 });
 
@@ -466,7 +463,7 @@ it.each(observed.filter(({ capture }) => capture))(
 it.each(observed)('reviewer threads and text-array serializer %j', async (options) => {
   for (const kind of ['getter', 'proxy', 'deletion', 'sibling']) {
     const object = kind === 'deletion';
-    const input = object ? { id: 1, ssn: CANARY } : [{ label: CANARY }];
+    const input = object ? { id: 1, ssn: CANARY } : [{ label: 'handler-only' }];
     const delivered = object ? input : [{ label: 'PUBLIC' }];
     const serializer = vi.fn(() => ({ label: CANARY }));
     const { received, properties } = await mcpToolCall({
@@ -496,16 +493,20 @@ it.each(observed)('reviewer threads and text-array serializer %j', async (option
         if (kind === 'proxy') return new Proxy({ rows: result }, {});
         const picked = { label: 'PUBLIC' };
         result.toJSON = () => {
-          picked.label = CANARY;
+          picked.label = 'serializer-side-effect';
           return serializer();
         };
         return { rows: result, picked };
       },
     });
     expect(received.content).toEqual(text(delivered));
+    if (kind === 'getter') expect(properties?.rows).toEqual(input);
+    else if (kind === 'sibling') {
+      expect(properties).not.toHaveProperty('rows');
+      expect(properties?.picked).toEqual({ label: 'serializer-side-effect' });
+      expect(serializer).toHaveBeenCalledOnce();
+    }
     expect(JSON.stringify(properties), kind).not.toContain(CANARY);
-    expect(serializer).not.toHaveBeenCalled();
-    if (kind === 'sibling') expect(properties?.picked).toEqual({ label: 'PUBLIC' });
   }
 });
 
@@ -567,7 +568,7 @@ it.each(observed.filter(({ transport }) => transport === 'memory'))(
         return { row: result.row, image: result.image };
       },
     });
-    expect(properties?.row).toEqual({ id: 1, label: 'PUBLIC' });
+    expect(properties?.row).toEqual({ id: 1 });
     expect(properties?.image).toEqual({ mime_type: 'image/png' });
     expect(type).not.toHaveBeenCalled();
   },
@@ -678,7 +679,7 @@ it.each(observed)(
   },
 );
 
-it.each(observed)('a merge keeps stripping from either media marker %j', async (options) => {
+it.each(observed)('data omitted by either capture does not match delivery %j', async (options) => {
   const { properties } = await mcpToolCall({
     ...options,
     handler: () => ({
@@ -728,7 +729,7 @@ it.each(observed)('differential: base telemetry and serializer count %j', async 
     expect(JSON.stringify(baseline)).not.toContain(CANARY);
     expect(a.one('mcp_tool_called').properties.result_size_bytes).toBe(94);
     expect(JSON.stringify(properties)).not.toContain(CANARY);
-    expect(toJSON.mock.calls.length).toBeLessThanOrEqual(1);
+    expect(toJSON).toHaveBeenCalledOnce();
   } finally {
     vi.useRealTimers();
   }

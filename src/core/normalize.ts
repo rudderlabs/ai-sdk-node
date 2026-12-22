@@ -22,7 +22,7 @@ const MEDIA_TYPES = new Set([
 ]);
 const hasMediaType = (type: unknown): boolean => typeof type === 'string' && MEDIA_TYPES.has(type);
 
-export const isByte = (value: unknown): boolean =>
+const isByte = (value: unknown): boolean =>
   Number.isInteger(value) && (value as number) >= 0 && (value as number) <= 255;
 
 /** Native byte buffers and the serialized `{ type: 'Buffer', data: [...] }` shape. */
@@ -87,28 +87,14 @@ export function stripReportedPayload(
   seed: unknown,
   entries: Array<[string, unknown]>,
 ): Array<[string, unknown]> {
-  return isObject(seed)
-    ? stripReportedMarkers(
-        (key) => Object.prototype.propertyIsEnumerable.call(seed, key),
-        seed.type,
-        isBytes(seed),
-        entries,
-      )
-    : entries;
+  if (!isObject(seed)) return entries;
+  const type = seed.type;
+  let strip = isBytes(seed) || hasMediaType(type);
+  if (!strip)
+    for (const key of MEDIA_KEYS)
+      if ((strip = Object.prototype.propertyIsEnumerable.call(seed, key))) break;
+  return strip ? entries.filter(([key]) => !PAYLOAD_KEYS.has(key)) : entries;
 }
-
-export const stripReportedMarkers = (
-  hasKey: (key: string) => boolean,
-  type: unknown,
-  buffer: boolean,
-  entries: Array<[string, unknown]>,
-): Array<[string, unknown]> => {
-  if (!buffer && !hasMediaType(type)) {
-    for (const key of MEDIA_KEYS) if ((buffer = hasKey(key))) break;
-    if (!buffer) return entries;
-  }
-  return entries.filter(([key]) => !PAYLOAD_KEYS.has(key));
-};
 
 export const droppedReportedPayload = (value: unknown): boolean =>
   value === undefined || isBytes(value);

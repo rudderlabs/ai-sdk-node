@@ -626,7 +626,8 @@ type DeclaredBuilder = (
   delivered?: Json,
   observed?: {
     resolve: ResolveRule;
-    snapshot: Json | undefined;
+    result: Json;
+    serialized: boolean | undefined;
     aliases: ReadonlyArray<readonly [object, unknown]>;
   },
 ) => (() => void) | undefined;
@@ -656,10 +657,6 @@ function completionEligible(message: Json, method: string): boolean | undefined 
   return isError?.value === true;
 }
 
-/**
- * Pairs `original` and its data-property descendants with their delivered JSON, stopping at a
- * value's own serializer, so a rule property selecting one reuses what the client received.
- */
 /**
  * The fields a result's status signals and error text read (`content[].type` and `text`,
  * `structuredContent`'s cursors, `nextCursor`, an error's `message`), taken from the whole value
@@ -2073,12 +2070,12 @@ class Connection {
                 );
               const wireResult = wire && isObject(wire.result) ? wire.result : undefined;
               finish(
-                (value) =>
-                  resolveRule(value === result ? captured : value, { useLive: () => false }),
+                (value) => resolve(value === result ? captured : value),
                 wireResult,
-                wire && {
+                wireResult && {
                   resolve: resolveRule,
-                  snapshot: delivered.serialized !== undefined ? wireResult : undefined,
+                  result: wireResult,
+                  serialized: delivered?.serialized,
                   aliases,
                 },
               );
@@ -2324,8 +2321,7 @@ class Connection {
           let projected: { value: unknown } | undefined;
           const deliveredProjection = (): unknown =>
             (projected ??= {
-              value:
-                observed.snapshot?.structuredContent ?? toolResultValue(observed.snapshot?.content),
+              value: observed.result.structuredContent ?? toolResultValue(observed.result.content),
             }).value;
           resolved = captureValue(
             undefined,
@@ -2346,7 +2342,8 @@ class Connection {
                   ),
                 observed.resolve,
                 new WeakSet(observed.aliases.map(([source]) => source)),
-                observed.snapshot,
+                observed.result,
+                observed.serialized,
                 deliveredProjection,
               ),
           );

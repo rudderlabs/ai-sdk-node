@@ -201,7 +201,7 @@ it.each(
   },
 );
 it.each(transports)(
-  'MCP rule properties reuse delivered descendants or serialize live without delivery $v2 $transport',
+  'MCP rule properties only emit serializer output they can verify $v2 $transport',
   async ({ v2, transport }) => {
     const n = { child: 0, item: 0 };
     const counting = (key: 'child' | 'item') => ({ toJSON: () => `capture-${++n[key]}` });
@@ -223,10 +223,14 @@ it.each(transports)(
       await pending;
       await tick();
       const declared = h.a.one('lookup_done').properties;
-      const calls = transport === 'custom' ? 2 : 1;
-      expect(declared.nested).toBe(`capture-${calls}`);
-      expect(declared.deep).toBe(`capture-${calls}`);
-      expect(n).toEqual({ child: calls, item: calls });
+      if (transport === 'custom') {
+        expect(declared.nested).toBe('capture-1');
+        expect(declared.deep).toBe('capture-1');
+      } else {
+        expect(declared).not.toHaveProperty('nested');
+        expect(declared).not.toHaveProperty('deep');
+      }
+      expect(n).toEqual({ child: 1, item: 1 });
     } finally {
       await h.close();
     }

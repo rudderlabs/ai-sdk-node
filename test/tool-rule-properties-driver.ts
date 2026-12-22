@@ -3,7 +3,9 @@ import { readFileSync } from 'node:fs';
 import { PassThrough } from 'node:stream';
 import { expect } from 'vitest';
 import { Server as Server1 } from '@modelcontextprotocol/sdk/server/index.js';
+import { SSEServerTransport } from '@modelcontextprotocol/sdk/server/sse.js';
 import { StdioServerTransport as Stdio1 } from '@modelcontextprotocol/sdk/server/stdio.js';
+import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { WebStandardStreamableHTTPServerTransport as Http1 } from '@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js';
 import { InMemoryTransport as Memory1 } from '@modelcontextprotocol/sdk/inMemory.js';
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
@@ -12,7 +14,7 @@ import {
   InMemoryTransport as Memory2,
   WebStandardStreamableHTTPServerTransport as Http2,
 } from '@modelcontextprotocol/server';
-import { StdioServerTransport as Stdio2 } from '@modelcontextprotocol/server/stdio';
+import { serveStdio, StdioServerTransport as Stdio2 } from '@modelcontextprotocol/server/stdio';
 import { aiInteraction } from '../src/index.ts';
 import { wrapMcpServer } from '../src/mcp/index.ts';
 import { resetMcpMemory } from '../src/mcp/memory.ts';
@@ -112,7 +114,30 @@ function ruleProperties(s: any, roots: Roots): Record<string, unknown> {
   );
 }
 
-export type Transport = 'stdio' | 'http-sse' | 'http-json' | 'memory' | 'custom';
+export type Transport =
+  | 'stdio'
+  | 'stdio-channel'
+  | 'http-sse'
+  | 'http-json'
+  | 'http-batch'
+  | 'http-store'
+  | 'node-http-sse'
+  | 'node-http-json'
+  | 'legacy-sse'
+  | 'memory'
+  | 'custom';
+
+export const observedTransports = (v2: boolean): Transport[] => [
+  'stdio',
+  'http-sse',
+  'http-json',
+  'http-batch',
+  'http-store',
+  'memory',
+  ...(v2
+    ? (['stdio-channel'] as const)
+    : (['legacy-sse', 'node-http-sse', 'node-http-json'] as const)),
+];
 
 export interface McpCall {
   v2: boolean;
@@ -163,14 +188,34 @@ function connection(
     if (!memoryWithoutReceiver) client.onmessage = (message: any) => messages.push(message);
     return { transport: server, received: () => messages };
   }
-  if (kind === 'stdio') {
+  if (kind === 'stdio' || kind === 'stdio-channel' || kind === 'legacy-sse') {
     const output = new PassThrough();
     output.on('data', (chunk) => (wire += String(chunk)));
+    if (kind === 'legacy-sse')
+      return {
+        transport: new SSEServerTransport(
+          '/messages',
+          Object.assign(output, { writeHead() {} }) as any,
+        ),
+        received: parsed,
+      };
     return { transport: new (v2 ? Stdio2 : Stdio1)(new PassThrough(), output), received: parsed };
   }
-  const transport: any = new (v2 ? Http2 : Http1)({ enableJsonResponse: kind === 'http-json' });
-  transport._requestToStreamMapping.set(1, 's');
-  transport._streamMapping.set('s', {
+  const HttpTransport = kind.startsWith('node-')
+    ? StreamableHTTPServerTransport
+    : v2
+      ? Http2
+      : Http1;
+  const transport: any = new HttpTransport({
+    enableJsonResponse: kind.endsWith('-json') || kind === 'http-batch',
+    ...(kind === 'http-store' && {
+      eventStore: { replayEventsAfter: async () => 's', storeEvent: async () => 'event' },
+    }),
+  });
+  const wireTransport = transport._webStandardTransport ?? transport;
+  wireTransport._requestToStreamMapping.set(1, 's');
+  if (kind === 'http-batch') wireTransport._requestToStreamMapping.set(2, 's');
+  wireTransport._streamMapping.set('s', {
     controller: {
       enqueue: (chunk: Uint8Array) => (wire += new TextDecoder().decode(chunk)),
     },
@@ -218,13 +263,33 @@ export async function mcpToolCall(call: McpCall): Promise<{
     const delivered = call.deliver ? { ...message, result: call.deliver(message.result) } : message;
     await call.whileWriteWaits?.();
     try {
+      if (call.transport === 'http-batch') {
+        const sent = send(delivered, options);
+        await send({ jsonrpc: '2.0', id: 2, result: {} });
+        return await sent;
+      }
       return await send(delivered, options);
     } finally {
       setTimeout(identified, 5);
     }
   };
+  let stdio: ReturnType<typeof serveStdio> | undefined;
   try {
-    await server.connect(transport);
+    if (call.transport === 'stdio-channel') {
+      stdio = serveStdio(() => server, { transport });
+      await new Promise((resolve) => setImmediate(resolve));
+      transport.onmessage({
+        jsonrpc: '2.0',
+        id: 0,
+        method: 'initialize',
+        params: {
+          protocolVersion: '2025-11-25',
+          capabilities: {},
+          clientInfo: { name: 'fixture', version: '1' },
+        },
+      });
+      await new Promise((resolve) => setImmediate(resolve));
+    } else await server.connect(transport);
     transport.onmessage({
       jsonrpc: '2.0',
       id: 1,
@@ -241,6 +306,7 @@ export async function mcpToolCall(call: McpCall): Promise<{
       properties: events[0]?.properties,
     };
   } finally {
+    await stdio?.close();
     await server.close();
     resetMcpMemory();
   }

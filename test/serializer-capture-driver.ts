@@ -586,7 +586,7 @@ export function assertSerializerCaseKnown(c: SerializerCase): void {
 }
 
 function expectLiveRuleSerializer(c: SerializerCase, expected: SerializerCase['expect']): void {
-  const { scenario, report, site, write } = c.setup;
+  const { scenario, report, site } = c.setup;
   const calls = { ...expected.serializer_calls };
   const decoded = { ...expected.decoded };
   let nowEmitted: string | undefined;
@@ -606,16 +606,12 @@ function expectLiveRuleSerializer(c: SerializerCase, expected: SerializerCase['e
     decoded.call_arguments = { public: 'capture-4' };
     calls.value = 4;
     nowEmitted = 'capture-4';
-  } else if (scenario === 'mcp_write' && write === 'success' && decoded.rule_result) {
-    decoded.mcp_result = decoded.rule_result = { public: 'capture-2' };
-    calls.after_write = 2;
-    nowEmitted = 'capture-2';
   } else if (scenario === 'pause_restore') {
     decoded.after_resume = { public: 'capture-2' };
     calls.pending_tool_value = 2;
     nowEmitted = 'capture-2';
   } else if (
-    (scenario === 'serializer_pause' && (site === 'tool_result' || site === 'mcp_result')) ||
+    (scenario === 'serializer_pause' && site === 'tool_result') ||
     (scenario === 'capture_site' && site === 'record_tool_result' && c.id.startsWith('P2-'))
   ) {
     calls.value = 2;
