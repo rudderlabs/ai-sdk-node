@@ -368,28 +368,28 @@ describe('direct reports', () => {
   });
 
   it.each([true, false])(
-    'B5: a serializer that rebuilds its list keeps the report-time output (capture=%s)',
+    'B5: a live serializer keeps stripping on retained media identities (capture=%s)',
     async (capture) => {
       const media: Record<string, unknown> = { mime_type: 'image/png', data: CANARY };
-      const items: unknown[] = ['public', media];
+      const items: unknown[] = ['old', media];
       let calls = 0;
       const args = {
         toJSON: () => {
           calls++;
-          return items.map((item) => (item === media ? { ...media } : item));
+          return [...items];
         },
       };
       const { a, properties } = await directToolReport({
         capture,
         args,
         properties: (input) => {
-          items.shift();
+          items[0] = 'new';
           delete media.mime_type;
           return { input };
         },
       });
-      expect(properties?.input).toEqual(['public', { mime_type: 'image/png' }]);
-      expect(calls).toBe(1);
+      expect(properties?.input).toEqual(['new', {}]);
+      expect(calls).toBe(2);
       expect(JSON.stringify(a.events)).not.toContain(CANARY);
     },
   );

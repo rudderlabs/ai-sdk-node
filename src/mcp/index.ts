@@ -2073,7 +2073,8 @@ class Connection {
                 );
               const wireResult = wire && isObject(wire.result) ? wire.result : undefined;
               finish(
-                (value) => (value === result ? resolve(captured) : resolve(value)),
+                (value) =>
+                  resolveRule(value === result ? captured : value, { useLive: () => false }),
                 wireResult,
                 wire && {
                   resolve: resolveRule,
@@ -2302,16 +2303,9 @@ class Connection {
     }
     const placable = handler?.freeze();
     const build: DeclaredBuilder = (resolve, delivered, observed) => {
-      const live = observed && handler;
-      const opaque =
-        live &&
-        value !== null &&
-        typeof value === 'object' &&
-        (types.isProxy(extra) ||
-          (!plainRuleValue(extra) && hasSerializer(extra) && live.cannotPlaceOpaqueBag(extra)));
       if (
         delivered &&
-        (live && !opaque ? value === null || typeof value !== 'object' : !isObject(value))
+        (observed && handler ? value === null || typeof value !== 'object' : !isObject(value))
       ) {
         const deliveredValue: unknown = safe(() => {
           const structured: unknown = delivered.structuredContent;
@@ -2326,36 +2320,36 @@ class Connection {
       }
       let resolved: unknown;
       if (handler && observed) {
-        if (placable && !opaque) {
-          let paths: { result: unknown; projection: unknown } | undefined;
+        if (placable) {
           let projected: { value: unknown } | undefined;
           const deliveredProjection = (): unknown =>
             (projected ??= {
               value:
                 observed.snapshot?.structuredContent ?? toolResultValue(observed.snapshot?.content),
             }).value;
-          resolved = handler.capture(
-            extra,
-            () =>
-              (paths ??= {
-                result: captureValue(
-                  undefined,
-                  (_unused, _resolve, _size, _failed, _top, resolveRule) =>
-                    resolveRule(observed.snapshot, {
-                      replacement: (source) =>
-                        copiedBytes.has(source) ? { value: bytePlaceholder } : undefined,
-                    }),
-                ),
-                projection: projection ? stripBinary(deliveredProjection()) : undefined,
-              }),
-            observed.resolve,
-            new WeakSet(observed.aliases.map(([source]) => source)),
-            observed.snapshot,
-            deliveredProjection,
+          resolved = captureValue(
+            undefined,
+            (_unused, _resolve, _size, _failed, _top, resolveRule) =>
+              handler.capture(
+                extra,
+                (value, budget, depth) =>
+                  stripBinary(
+                    resolveRule(
+                      value,
+                      {
+                        replacement: (source) =>
+                          copiedBytes.has(source) ? { value: bytePlaceholder } : undefined,
+                      },
+                      budget,
+                      depth,
+                    ),
+                  ),
+                observed.resolve,
+                new WeakSet(observed.aliases.map(([source]) => source)),
+                observed.snapshot,
+                deliveredProjection,
+              ),
           );
-        } else if (opaque && placable) {
-          // Main still dispatches the serializer, but its output cannot prove handler provenance.
-          resolve(extra);
         }
       } else resolved = stripBinary(resolve(extra));
       const captured = isObject(resolved) ? resolved : {};
@@ -2743,6 +2737,7 @@ function hookTransport(wrapped: Wrapped, transport: McpTransportLike, started: b
     }
   };
   const hookOnMessage = () => {
+    if (!types.isProxy(transport)) safe(() => observeTransportWrites(transport), 'mcp');
     const onclose = transport.onclose;
     transport.onclose = () => {
       safe(() => conn.closed());

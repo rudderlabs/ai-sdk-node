@@ -61,6 +61,200 @@ it.each(captures)(
 
 const memory = observed.filter(({ transport }) => transport === 'memory');
 
+it.each(observed)(
+  'round 3: moved opaque handler values use their delivered path %j',
+  async (options) => {
+    const toJSON = vi.fn(() => ({ label: 'PRIVATE' }));
+    const { properties } = await mcpToolCall({
+      ...options,
+      handler: () => ({
+        content: [],
+        structuredContent: { id: 1, item: { toJSON }, out: { label: 'safe' } },
+      }),
+      deliver: (result) => ({
+        ...result,
+        structuredContent: { id: 1, item: { label: 'PUBLIC' }, out: { label: 'safe' } },
+      }),
+      properties: (_args, result) => {
+        result.out = result.item;
+        return { pick: result };
+      },
+    });
+    expect(properties?.pick).toEqual({
+      id: 1,
+      item: { label: 'PUBLIC' },
+      out: { label: 'PUBLIC' },
+    });
+    expect(toJSON).not.toHaveBeenCalled();
+  },
+);
+
+it.each(memory)('round 3: a handler row gains a masking serializer %j', async (options) => {
+  const toJSON = vi.fn(() => ({ id: 7 }));
+  const reply = () => ({
+    content: [],
+    structuredContent: { id: 1, row: { id: 1, label: 'PRIVATE' } },
+  });
+  const { properties } = await mcpToolCall({
+    ...options,
+    handler: reply,
+    deliver: reply,
+    properties: (_args, result) => {
+      result.row.toJSON = toJSON;
+      return { pick: result.row };
+    },
+  });
+  expect(properties?.pick).toEqual({ id: 7 });
+  expect(toJSON).toHaveBeenCalledOnce();
+});
+
+it.each(memory)(
+  'round 3: serializer output places only unambiguous delivered references %j',
+  async (options) => {
+    const toJSON = vi.fn(() => ({ label: 'PRIVATE' }));
+    const item = { toJSON };
+    const shared = { toJSON };
+    const missing = { toJSON };
+    const { properties } = await mcpToolCall({
+      ...options,
+      handler: () => ({ content: [], structuredContent: { item, shared, other: shared, missing } }),
+      deliver: () => ({
+        content: [],
+        structuredContent: { item: { label: 'PUBLIC' }, shared: 'one', other: 'two' },
+      }),
+      properties: (_args, result) => ({
+        toJSON: () => ({
+          flag: 1,
+          pick: result.item,
+          ambiguous: result.shared,
+          absent: result.missing,
+        }),
+      }),
+    });
+    expect(properties).toMatchObject({ flag: 1, pick: { label: 'PUBLIC' } });
+    expect(properties).not.toHaveProperty('ambiguous');
+    expect(properties).not.toHaveProperty('absent');
+    expect(toJSON).not.toHaveBeenCalled();
+  },
+);
+
+it.each(observed)(
+  'round 3: delivered-only fields respect the budget at insertion %j',
+  async (options) => {
+    const buffers = (length: number) =>
+      Array.from({ length }, () => ({ type: 'Buffer', data: [] }));
+    const { properties } = await mcpToolCall({
+      ...options,
+      handler: () => ({ content: [], structuredContent: { id: 1 } }),
+      deliver: (result) => ({
+        ...result,
+        structuredContent: { id: 1, pad: buffers(30_000), label: 'PRIVATE' },
+      }),
+      properties: (_args, result) => ({ first: buffers(10_000), pick: result }),
+    });
+    expect(properties?.first).toEqual([]);
+    expect(properties?.pick).toEqual({ id: 1, pad: [{ type: 'Buffer' }] });
+  },
+);
+
+it.each(observed)('round 3: an undefined MIME marker is absent %j', async (options) => {
+  const { properties } = await mcpToolCall({
+    ...options,
+    handler: () => ({
+      content: [],
+      structuredContent: { id: 1, mimeType: undefined, data: 'PUBLIC' },
+    }),
+    deliver: (result) => ({ ...result, structuredContent: { id: 1, data: 'PUBLIC' } }),
+    properties: (_args, result) => ({ pick: result }),
+  });
+  expect(properties?.pick).toEqual({ id: 1, data: 'PUBLIC' });
+});
+
+it.each(observed)(
+  'round 3: an unchanged sparse list uses the delivered list %j',
+  async (options) => {
+    const { properties } = await mcpToolCall({
+      ...options,
+      handler: () => {
+        const rows = new Array<string>(2);
+        rows[1] = 'ready';
+        return { content: [], structuredContent: { rows } };
+      },
+      deliver: (result) => ({ ...result, structuredContent: { rows: [null, 'ready'] } }),
+      properties: (_args, result) => ({ pick: result.rows }),
+    });
+    expect(properties?.pick).toEqual([null, 'ready']);
+  },
+);
+
+it.each(observed)(
+  'round 3: an unused opaque child does not veto serializer output %j',
+  async (options) => {
+    const unused = vi.fn(() => 'unused');
+    const toJSON = vi.fn(() => ({ flag: 1 }));
+    const { properties } = await mcpToolCall({
+      ...options,
+      handler: () => ({ content: [], structuredContent: { id: 1 } }),
+      properties: () => ({ nested: { toJSON: unused }, toJSON }),
+    });
+    expect(properties?.flag).toBe(1);
+    expect(toJSON).toHaveBeenCalledOnce();
+    expect(unused).not.toHaveBeenCalled();
+  },
+);
+
+it.each(memory)(
+  'round 3: a faux write boundary does not record before a rejecting gate %j',
+  async (options) => {
+    let reads = 0;
+    const descriptor = Object.getOwnPropertyDescriptor;
+    const probe = vi.spyOn(Object, 'getOwnPropertyDescriptor').mockImplementation((value, key) => {
+      if (key === 'probeKey') reads++;
+      return descriptor(value, key);
+    });
+    const when = vi.fn(() => {
+      probe.mockRestore();
+      return false;
+    });
+    const ruleProperties = vi.fn();
+    try {
+      const { properties } = await mcpToolCall({
+        ...options,
+        transport: 'custom',
+        handler: () => ({ content: [], structuredContent: { row: { probeKey: 1 } } }),
+        when,
+        properties: ruleProperties,
+      });
+      expect(when).toHaveBeenCalledOnce();
+      expect(ruleProperties).not.toHaveBeenCalled();
+      expect(properties).toBeUndefined();
+      expect(reads).toBe(0);
+    } finally {
+      probe.mockRestore();
+    }
+  },
+);
+
+it.each(captures)(
+  'round 3: a reported serializer sees the rule edit (capture=%s)',
+  async (capture) => {
+    const toJSON = vi.fn(function (this: { label: string }) {
+      return { label: this.label };
+    });
+    const { properties } = await directToolReport({
+      capture,
+      separateResult: true,
+      args: { row: { label: 'PRIVATE', toJSON } },
+      properties: (args) => {
+        args.row.label = 'PUBLIC';
+        return { pick: args.row };
+      },
+    });
+    expect(properties?.pick).toEqual({ label: 'PUBLIC' });
+    expect(toJSON).toHaveBeenCalledTimes(2);
+  },
+);
+
 it.each(memory)(
   'round 1: deleting an MCP serializer keeps the delivered field %j',
   async (options) => {
@@ -447,7 +641,7 @@ it.each(captures)(
       getter: { id: 1 },
     });
     expect(properties).not.toHaveProperty('buffer');
-    expect(input.opaque.toJSON).toHaveBeenCalledOnce();
+    expect(input.opaque.toJSON).toHaveBeenCalledTimes(2);
   },
 );
 

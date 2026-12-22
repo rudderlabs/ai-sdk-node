@@ -20,14 +20,16 @@ const MEDIA_TYPES = new Set([
   'input_image',
   'input_file',
 ]);
+const hasMediaType = (type: unknown): boolean => typeof type === 'string' && MEDIA_TYPES.has(type);
+
+export const isByte = (value: unknown): boolean =>
+  Number.isInteger(value) && (value as number) >= 0 && (value as number) <= 255;
 
 /** Native byte buffers and the serialized `{ type: 'Buffer', data: [...] }` shape. */
 function isBytes(v: unknown): boolean {
   if (v instanceof ArrayBuffer || ArrayBuffer.isView(v)) return true;
   if (!isObject(v)) return false;
-  const byte = (n: unknown): boolean =>
-    Number.isInteger(n) && (n as number) >= 0 && (n as number) <= 255;
-  return v.type === 'Buffer' && Array.isArray(v.data) && v.data.every(byte);
+  return v.type === 'Buffer' && Array.isArray(v.data) && v.data.every(isByte);
 }
 
 /**
@@ -67,7 +69,7 @@ const isMedia = (value: Record<string, unknown>, kind: unknown = value.type): bo
   hasMediaMarker(Object.keys(value), kind);
 
 function hasMediaMarker(keys: Iterable<string>, kind: unknown): boolean {
-  if (typeof kind === 'string' && MEDIA_TYPES.has(kind)) return true;
+  if (hasMediaType(kind)) return true;
   for (const key of keys) if (MEDIA_KEYS.has(key)) return true;
   return false;
 }
@@ -85,10 +87,28 @@ export function stripReportedPayload(
   seed: unknown,
   entries: Array<[string, unknown]>,
 ): Array<[string, unknown]> {
-  return isObject(seed) && (isMedia(seed) || isBytes(seed))
-    ? entries.filter(([key]) => !PAYLOAD_KEYS.has(key))
+  return isObject(seed)
+    ? stripReportedMarkers(
+        (key) => Object.prototype.propertyIsEnumerable.call(seed, key),
+        seed.type,
+        isBytes(seed),
+        entries,
+      )
     : entries;
 }
+
+export const stripReportedMarkers = (
+  hasKey: (key: string) => boolean,
+  type: unknown,
+  buffer: boolean,
+  entries: Array<[string, unknown]>,
+): Array<[string, unknown]> => {
+  if (!buffer && !hasMediaType(type)) {
+    for (const key of MEDIA_KEYS) if ((buffer = hasKey(key))) break;
+    if (!buffer) return entries;
+  }
+  return entries.filter(([key]) => !PAYLOAD_KEYS.has(key));
+};
 
 export const droppedReportedPayload = (value: unknown): boolean =>
   value === undefined || isBytes(value);

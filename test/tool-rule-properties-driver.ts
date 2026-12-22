@@ -151,6 +151,7 @@ function connection(
     return {
       // No write the SDK can observe.
       transport: {
+        _stdout: {},
         start: async () => {},
         close: async () => {},
         send: async (message: any) => void messages.push(message),
