@@ -153,6 +153,8 @@ export function recordHandler(
           entries: (source) => records.get(source)?.after ?? undefined,
           useLive: (source) => records.has(source) || !wireAliases.has(source),
           serializerMemo: (source) => {
+            if (serialized && wireAliases.has(source) && records.get(source)?.after === null)
+              return 'only';
             if (!serializers.has(source)) return undefined;
             const current =
               serialized === false && !wireAliases.has(source) && ruleSerializer(source);

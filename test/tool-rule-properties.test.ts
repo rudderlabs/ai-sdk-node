@@ -216,7 +216,7 @@ describe.each(
   });
 
   it.each(['RULE', 'WIRE'])(
-    'uses the live list serializer only when it matches delivery (%s)',
+    'does not run a rule-added list serializer in place of a wire alias (%s)',
     async (serialized) => {
       const toJSON = vi.fn(() => [serialized]);
       const { a, properties } = await mcpToolCall({
@@ -228,8 +228,9 @@ describe.each(
           return { pick: result.row };
         },
       });
-      expect(toJSON).toHaveBeenCalledTimes(1);
-      if (serialized === 'WIRE') expect(properties?.pick).toEqual(['WIRE']);
+      expect(toJSON).toHaveBeenCalledTimes(cell.transport === 'memory' ? 1 : 0);
+      if (cell.transport === 'memory' && serialized === 'WIRE')
+        expect(properties?.pick).toEqual(['WIRE']);
       else expect(properties).not.toHaveProperty('pick');
       expect(JSON.stringify(a.events)).not.toContain(CANARY);
     },
