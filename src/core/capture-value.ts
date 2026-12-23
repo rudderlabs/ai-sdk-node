@@ -22,7 +22,7 @@ export interface RuleWalk {
   serializerMemo?: (source: object) => 'reuse' | 'only' | undefined;
   serializerReceiver?: (
     source: object,
-    captureEntry: (key: string, value: unknown) => unknown,
+    captureEntry: (key: string, value: unknown, distance: number) => unknown,
   ) => object | undefined;
   delivered?: (
     source: object,
@@ -625,9 +625,9 @@ export function captureValue<T = unknown>(
       if (dispatch && (memoHit || typeof serializer === 'function')) {
         const receiver =
           !memoHit && rule?.serializerReceiver
-            ? rule.serializerReceiver(value, (key, entry) => {
+            ? rule.serializerReceiver(value, (key, entry, distance) => {
                 if (spent()) return undefined;
-                const captured = walk(entry, key, depth + 1, true, true, value);
+                const captured = walk(entry, key, depth + distance, true, true);
                 return budget.cut || captured.invalid ? undefined : captured.value;
               })
             : value;
