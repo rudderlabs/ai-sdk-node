@@ -76,6 +76,16 @@ describe.each(
     expect(properties?.pick).toEqual({ id: 1 });
   });
 
+  it('does not count an undefined handler key as shared with delivery', async () => {
+    const { properties } = await mcpToolCall({
+      ...cell,
+      handler: () => ({ content: [], structuredContent: { row: { optional: undefined } } }),
+      deliver: (result) => ({ ...result, structuredContent: { row: { id: 7 } } }),
+      properties: (_args, result) => ({ pick: result.row }),
+    });
+    expect(properties?.pick).toEqual({ id: 7 });
+  });
+
   it('only omits the withheld list child, not its wrapper', async () => {
     const { properties } = await mcpToolCall({
       ...cell,

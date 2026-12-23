@@ -125,6 +125,8 @@ export function recordHandler(result: unknown, value: unknown, projection: boole
   };
   for (const source of aliases) markAlias(source);
   aliases.length = 0;
+  // Every string the record holds, gathered after the rule ran (the string guard in capture()).
+  const handlerStrings = new Set<string>();
 
   return {
     freeze(): boolean {
@@ -137,7 +139,10 @@ export function recordHandler(result: unknown, value: unknown, projection: boole
         record.after = plainRuleValue(source)
           ? entries(source, afterBudget, record.path.length === 1 && record.path[0] === 'result')
           : null;
-        for (const child of record.before.values()) save(child);
+        for (const child of record.before.values()) {
+          if (typeof child === 'string') handlerStrings.add(child);
+          else save(child);
+        }
       };
       save(result);
       if (projection) save(value);
@@ -158,6 +163,19 @@ export function recordHandler(result: unknown, value: unknown, projection: boole
       const cuts = new WeakSet<object>();
       const origins = new WeakMap<object, object>();
       const deliveredRoots = new Map<boolean, { raw: unknown; captured: unknown }>();
+      const deliveredRoot = (projected: boolean): { raw: unknown; captured: unknown } => {
+        let root = deliveredRoots.get(projected);
+        if (!root) {
+          const raw = captureDelivered(
+            projected ? deliveredProjection() : wireResult,
+            new Budget(),
+            0,
+          );
+          deliveredRoots.set(projected, (root = { raw, captured: stripBinary(raw) }));
+        }
+        return root;
+      };
+      const reached = new Set<object>();
       const live = stripBinary(
         resolve(extra, {
           sources,
@@ -183,6 +201,7 @@ export function recordHandler(result: unknown, value: unknown, projection: boole
             );
           },
           delivered: (source, budget, depth, canSerialize) => {
+            if (records.has(source)) reached.add(source);
             const placement = records.get(source) ?? (canSerialize && opaque.get(source));
             if (!canSerialize && !records.has(source)) return undefined;
             if (!placement) return opaque.has(source) ? { value: undefined } : undefined;
@@ -193,19 +212,10 @@ export function recordHandler(result: unknown, value: unknown, projection: boole
                 at(wireResult, path.slice(1)) === source
                 ? { value: undefined, sameCapture: true }
                 : { value: undefined };
-            const projection = path[0] === 'projection';
-            let deliveredRoot = deliveredRoots.get(projection);
-            if (!deliveredRoot) {
-              const raw = captureDelivered(
-                projection ? deliveredProjection() : wireResult,
-                new Budget(),
-                0,
-              );
-              deliveredRoots.set(projection, (deliveredRoot = { raw, captured: stripBinary(raw) }));
-            }
+            const root = deliveredRoot(path[0] === 'projection');
             const relative = path.slice(1);
-            const kept = at(deliveredRoot.captured, relative);
-            const value = captureDelivered(at(deliveredRoot.raw, relative), budget, depth);
+            const kept = at(root.captured, relative);
+            const value = captureDelivered(at(root.raw, relative), budget, depth);
             return {
               value:
                 kept === undefined || (budget.cut && Array.isArray(value))
@@ -271,7 +281,10 @@ export function recordHandler(result: unknown, value: unknown, projection: boole
           const children = node.map((entry, index) => item(String(index), entry, target[index]));
           return children.includes(withheld) ? withheld : children;
         }
-        const beforeKeys = [...record.before.keys()];
+        // An undefined value is no key in the captured handler map, so it shares nothing with D.
+        const beforeKeys = [...record.before.keys()].filter(
+          (key) => record.before.get(key) !== undefined,
+        );
         if (
           !isObject(node) ||
           !isObject(target) ||
@@ -291,10 +304,7 @@ export function recordHandler(result: unknown, value: unknown, projection: boole
           stripReportedPayload(
             origins.get(node) ?? node,
             output,
-            hasMediaMarker(
-              beforeKeys.filter((key) => record.before.get(key) !== undefined),
-              record.before.get('type'),
-            ),
+            hasMediaMarker(beforeKeys, record.before.get('type')),
           ),
         );
       };
@@ -322,7 +332,50 @@ export function recordHandler(result: unknown, value: unknown, projection: boole
         return Object.fromEntries(children.filter(([, entry]) => entry !== withheld));
       };
       const output = rewrite(live, true);
-      return output === withheld ? undefined : output;
+      if (output === withheld) return undefined;
+      // String guard: a handler string the client received nowhere, or one the rule deleted or
+      // changed in a handler container it returned, is left out wherever the output holds it.
+      const blocked = new Set<string>();
+      if (handlerStrings.size) {
+        const received = new Set<string>();
+        const gather = (node: unknown): void => {
+          if (typeof node === 'string') received.add(node);
+          else if (node !== null && typeof node === 'object')
+            for (const child of Object.values(node)) gather(child);
+        };
+        // A live in-memory reply the SDK couldn't snapshot has no delivered copy: nothing was received.
+        if (serialized !== undefined) {
+          gather(deliveredRoot(false).captured);
+          if (projection) gather(deliveredRoot(true).captured);
+        }
+        for (const text of handlerStrings) if (!received.has(text)) blocked.add(text);
+      }
+      const seen = new Set<object>();
+      const removed = (entry: unknown): void => {
+        if (typeof entry === 'string') blocked.add(entry);
+        else if (entry !== null && typeof entry === 'object' && !seen.has(entry)) {
+          seen.add(entry);
+          for (const child of records.get(entry)?.before.values() ?? []) removed(child);
+        }
+      };
+      for (const source of reached) {
+        const record = records.get(source);
+        if (record?.after)
+          for (const [key, entry] of record.before)
+            if (!record.after.has(key) || !Object.is(record.after.get(key), entry)) removed(entry);
+      }
+      if (!blocked.size) return output;
+      const guard = (node: unknown): unknown => {
+        if (typeof node === 'string') return blocked.has(node) ? withheld : node;
+        if (node === null || typeof node !== 'object') return node;
+        if (Array.isArray(node)) return node.map(guard).filter((entry) => entry !== withheld);
+        return Object.fromEntries(
+          Object.entries(node)
+            .map(([key, entry]) => [key, guard(entry)] as const)
+            .filter(([, entry]) => entry !== withheld),
+        );
+      };
+      return guard(output);
     },
   };
 }

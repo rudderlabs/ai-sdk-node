@@ -306,6 +306,33 @@ it('does not give a late-named direct rule arguments from an unnamed report', as
   );
 });
 
+it.each(captures)(
+  'a later report that marks an argument object as media keeps its payload stripped (capture=%s)',
+  async (capture) => {
+    const analytics = setup({
+      captureContent: capture,
+      eventRules: {
+        tools: {
+          lookup: {
+            event: 'looked_up',
+            properties: (_args, result: Record<string, unknown>) => {
+              delete result.mime_type;
+              return { pick: result };
+            },
+          },
+        },
+      },
+    });
+    const value: Record<string, unknown> = { id: 1, data: CANARY };
+    await aiInteraction({ userId: 'u' }, (interaction) => {
+      interaction.recordToolCall(1, [{ id: 't', name: 'lookup', args: value }]);
+      value.mime_type = 'image/png';
+      interaction.recordToolCall(1, [{ id: 't', name: 'lookup', result: value }]);
+    });
+    expect(analytics.named('looked_up')[0]?.properties.pick).toEqual({ id: 1 });
+  },
+);
+
 it.each(
   captures.flatMap((capture) =>
     [false, true].map((separateResult) => ({ capture, separateResult })),
@@ -759,7 +786,7 @@ it.each(
     ),
   ),
 )(
-  'error rules check callback picks against delivery and capture unrecorded closure picks normally %j',
+  'error rules check callback picks against delivery and drop undelivered strings from closure picks %j',
   async (options) => {
     const row = { id: 1, label: CANARY };
     const { properties } = await mcpToolCall({
@@ -768,7 +795,8 @@ it.each(
       deliver: (result) => ({ ...result, structuredContent: { row: { id: 1, label: 'PUBLIC' } } }),
       properties: (_args, result) => ({ handler: row, callback: result.row }),
     });
-    expect(properties?.handler).toEqual({ id: 1, label: options.capture ? CANARY : 'PUBLIC' });
+    // The client received the handler's label nowhere, so the string guard leaves it out.
+    expect(properties?.handler).toEqual(options.capture ? { id: 1 } : { id: 1, label: 'PUBLIC' });
     expect(properties?.callback).toEqual({ id: 1, label: 'PUBLIC' });
   },
 );
@@ -813,7 +841,8 @@ it.each(observed)('reviewer threads and text-array serializer %j', async (option
       },
     });
     expect(received.content).toEqual(text(delivered));
-    if (kind === 'getter') expect(properties?.rows).toEqual(input);
+    // The handler-only label reached the client nowhere: the string guard leaves it out.
+    if (kind === 'getter') expect(properties?.rows).toEqual([{}]);
     else if (kind === 'sibling') {
       expect(properties).not.toHaveProperty('rows');
       expect(properties?.picked).toEqual({ label: 'serializer-side-effect' });
@@ -821,6 +850,44 @@ it.each(observed)('reviewer threads and text-array serializer %j', async (option
     }
     expect(JSON.stringify(properties), kind).not.toContain(CANARY);
   }
+});
+
+it.each(
+  observed.flatMap((options) =>
+    ['getter', 'proxy', 'deletion'].map((kind) => ({ ...options, kind })),
+  ),
+)('a toJSON clone of a masked handler value sends no private string %j', async (cell) => {
+  const { kind, ...options } = cell;
+  const input = kind === 'deletion' ? { id: 1, ssn: CANARY } : [{ label: CANARY }];
+  const delivered = kind === 'deletion' ? input : [{ label: 'PUBLIC' }];
+  const { properties } = await mcpToolCall({
+    ...options,
+    handler: () => ({ content: text(input) }),
+    deliver: () => ({ content: text(delivered) }),
+    properties: (_args, result) => {
+      if (kind === 'deletion') {
+        delete result.ssn;
+        return {
+          rows: result,
+          toJSON() {
+            return { rows: structuredClone(this.rows) };
+          },
+        };
+      }
+      if (kind === 'getter') {
+        return {
+          get rows() {
+            return result;
+          },
+          toJSON() {
+            return { rows: structuredClone(this.rows) };
+          },
+        };
+      }
+      return new Proxy({ rows: result }, {});
+    },
+  });
+  expect(JSON.stringify(properties ?? {})).not.toContain(CANARY);
 });
 
 it.each(observed)(

@@ -66,6 +66,8 @@ const KNOWN_CASE_IDS = new Set([
   'M11-rule-change-keeps-middleware-mask',
   'M12-unchanged-handler-list',
   'M20-middleware-added-key',
+  'M21-reordered-list-keeps-rule-deletion',
+  'M22-masked-scalar-copied-out',
 ]);
 
 export function assertToolRuleCaseKnown(c: ToolRuleCase): void {

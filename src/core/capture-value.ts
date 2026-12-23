@@ -536,7 +536,9 @@ export function captureValue<T = unknown>(
       (ignoreAlias || rule.useLive?.(value) !== false) &&
       !capturedSerializer &&
       plainValue;
-    const reported = seed ? seed.get(value) : prior?.value;
+    // This report's own capture of the value is newer than a seed from an earlier report.
+    const own = memo.get(value);
+    const reported = own ? own.value : seed ? seed.get(value) : prior?.value;
     if (rule && (seed || (prior && !rule.useLive)) && droppedReportedPayload(reported)) {
       if (prior) chargePrior(prior.value, before);
       return { value: undefined, json: undefined, invalid: true };
