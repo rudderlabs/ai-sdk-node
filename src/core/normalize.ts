@@ -4,8 +4,18 @@ const isObject = (v: unknown): v is Record<string, unknown> =>
   v !== null && typeof v === 'object' && !Array.isArray(v);
 
 const DATA_URI = /^data:([a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+)?(;[^,]*)?,/i;
+const uriPreview = (match: RegExpExecArray): string => `data:${match[1] ?? ''}`;
+
+export function dataUriRestriction(
+  value: unknown,
+): { preview: string; payload: string } | undefined {
+  if (typeof value !== 'string') return undefined;
+  const match = DATA_URI.exec(value);
+  return match ? { preview: uriPreview(match), payload: value.slice(match[0].length) } : undefined;
+}
 const PAYLOAD_KEYS = new Set(['data', 'bytes', 'base64', 'b64_json']);
 const MEDIA_KEYS = new Set(['mime_type', 'mimeType', 'media_type', 'mediaType', 'source_type']);
+const MEDIA_MARKERS = ['type', ...MEDIA_KEYS];
 const MEDIA_TYPES = new Set([
   'image',
   'audio',
@@ -45,7 +55,7 @@ function stripNormal(
 ): unknown {
   if (typeof value === 'string') {
     const uri = DATA_URI.exec(value);
-    return uri ? `data:${uri[1] ?? ''}` : value;
+    return uri ? uriPreview(uri) : value;
   }
   if (!Array.isArray(value) && !isObject(value)) return value;
   // With a cache, each distinct container is stripped once and its output reused at every place.
@@ -99,6 +109,109 @@ export function stripReportedPayload(
 
 export const droppedReportedPayload = (value: unknown): boolean =>
   value === undefined || isBytes(value);
+
+interface PayloadRestriction {
+  value: unknown;
+  buffer?: WeakRef<object>;
+  marker?: true;
+}
+
+export class PayloadRestrictions {
+  readonly #positions = new WeakMap<
+    object,
+    { length?: number; fields: Map<string, PayloadRestriction> }
+  >();
+  readonly #strings = new Set<string>();
+  readonly #byteArrays = new WeakSet<object>();
+
+  record(owner: object, captured: object, read: (key: string | number) => unknown): void {
+    const array = Array.isArray(captured);
+    const buffer = isBytes(captured);
+    const media = isObject(captured) && (isMedia(captured) || buffer);
+    const fields = this.#positions.get(owner)?.fields;
+    let hasPayload = false;
+    for (const [key, value] of Object.entries(captured)) {
+      const prior = fields?.get(key);
+      if (prior?.marker) {
+        prior.value = typeof value === 'string' ? value : undefined;
+        continue;
+      }
+      const uri = dataUriRestriction(value);
+      const byteValue = isBytes(value);
+      const mediaPayload = media && PAYLOAD_KEYS.has(key);
+      const dropped = mediaPayload || byteValue;
+      hasPayload ||= mediaPayload;
+      const empty = isObject(value) && Object.keys(value).length === 0;
+      const original =
+        prior?.buffer || (byteValue && isObject(value)) || empty
+          ? read(array ? Number(key) : key)
+          : undefined;
+      const blob =
+        empty &&
+        isObject(original) &&
+        !types.isProxy(original) &&
+        Object.getPrototypeOf(original) === Blob.prototype;
+      if (prior?.buffer && !dropped && isObject(original) && prior.buffer.deref() === original) {
+        fields?.delete(key);
+        continue;
+      }
+      if (!dropped && !uri && !blob && !prior) continue;
+      const positions = this.#fields(owner, array ? captured.length : undefined);
+      const preview =
+        !dropped && (!prior || prior.value !== undefined)
+          ? (uri?.preview ?? (blob ? {} : undefined))
+          : undefined;
+      positions.set(key, {
+        value: preview,
+        ...(byteValue &&
+          isObject(value) &&
+          isObject(original) && { buffer: new WeakRef(original) }),
+      });
+      if (typeof value === 'string') {
+        if (dropped) this.#strings.add(value);
+        if (uri?.payload) this.#strings.add(uri.payload);
+      }
+    }
+    if (hasPayload && isObject(captured))
+      for (const key of MEDIA_MARKERS) {
+        const marker = captured[key];
+        if (typeof marker === 'string')
+          this.#fields(owner).set(key, { value: marker, marker: true });
+      }
+    if (buffer) {
+      const data = read('data');
+      if (Array.isArray(data)) this.#byteArrays.add(data);
+    }
+  }
+
+  #fields(owner: object, length?: number): Map<string, PayloadRestriction> {
+    let position = this.#positions.get(owner);
+    if (!position) {
+      position = { fields: new Map(), ...(length !== undefined && { length }) };
+      this.#positions.set(owner, position);
+    }
+    return position.fields;
+  }
+
+  restrict(
+    value: unknown,
+    parent: object | undefined,
+    key: string,
+    unchanged: () => boolean,
+  ): PayloadRestriction | undefined {
+    const prior = parent && this.#positions.get(parent);
+    if (
+      prior?.fields.has(key) &&
+      value !== undefined &&
+      (prior.length === undefined || (Array.isArray(parent) && parent.length === prior.length))
+    )
+      return prior.fields.get(key);
+    if (Array.isArray(value) && this.#byteArrays.has(value)) return { value: undefined };
+    if (typeof value === 'string' && this.#strings.has(value) && !unchanged())
+      return { value: undefined };
+    return undefined;
+  }
+}
 
 /** A media or `Buffer`-typed object the budget cut: its marker may be among the values left out, so its payload goes too. */
 export const cutMedia = (

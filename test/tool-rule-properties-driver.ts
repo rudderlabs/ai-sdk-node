@@ -153,6 +153,7 @@ export interface McpCall {
   deliver?: (result: any) => any;
   /** Runs in the middleware after `deliver`, while the write waits. */
   whileWriteWaits?: () => unknown;
+  onMemoryReceive?: (result: unknown) => void;
   when?: (args: any, result: any) => boolean;
   properties?: (args: any, result: any) => any;
   /**
@@ -168,6 +169,7 @@ function connection(
   kind: Transport,
   v2: boolean,
   memoryWithoutReceiver = false,
+  onMemoryReceive?: (result: unknown) => void,
 ): { transport: any; received: () => any[] } {
   const messages: any[] = [];
   let wire = '';
@@ -189,7 +191,11 @@ function connection(
     };
   if (kind === 'memory') {
     const [client, server]: any[] = v2 ? Memory2.createLinkedPair() : Memory1.createLinkedPair();
-    if (!memoryWithoutReceiver) client.onmessage = (message: any) => messages.push(message);
+    if (!memoryWithoutReceiver)
+      client.onmessage = (message: any) => {
+        messages.push(message);
+        if (message.id === 1) onMemoryReceive?.(message.result);
+      };
     return { transport: server, received: () => messages };
   }
   if (kind === 'stdio' || kind === 'stdio-channel' || kind === 'legacy-sse') {
@@ -265,7 +271,12 @@ export async function mcpToolCall(call: McpCall): Promise<{
       tools: { lookup: { event: 'looked_up', when: call.when, properties: call.properties } },
     },
   });
-  const { transport, received } = connection(call.transport, call.v2, call.memoryWithoutReceiver);
+  const { transport, received } = connection(
+    call.transport,
+    call.v2,
+    call.memoryWithoutReceiver,
+    call.onMemoryReceive,
+  );
   // App send middleware, installed before connect so the SDK's hook sits above it.
   const send = transport.send.bind(transport);
   transport.send = async (message: any, options: any) => {
@@ -330,6 +341,7 @@ export async function directToolReport(report: {
   errorType?: string;
   /** Reports the result on its own, after the call. */
   separateResult?: boolean;
+  beforeResult?: () => void;
   when?: (args: any, result: any) => boolean;
   properties?: (args: any, result: any) => any;
 }): Promise<{ a: FakeAnalytics; properties: Record<string, unknown> | undefined }> {
@@ -348,7 +360,10 @@ export async function directToolReport(report: {
     interaction.recordToolCall(1, [
       { id: 't', name: 'lookup', args: report.args, ...(!report.separateResult && outcome) },
     ]);
-    if (report.separateResult) interaction.recordToolResult('t', outcome);
+    if (report.separateResult) {
+      report.beforeResult?.();
+      interaction.recordToolResult('t', outcome);
+    }
   });
   const events = a.named('looked_up');
   expect(events.length).toBeLessThanOrEqual(1);

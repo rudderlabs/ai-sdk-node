@@ -5,6 +5,7 @@ import {
   droppedReportedPayload,
   MAX_DEPTH,
   MAX_NODES,
+  PayloadRestrictions,
   stripBinary,
   stripReportedPayload,
   stripShared,
@@ -39,6 +40,10 @@ export type ResolveRule = (
   budget?: Budget,
   depth?: number,
 ) => unknown;
+
+export class ToolRuleCapture extends WeakMap<object, unknown> {
+  readonly payloads = new PayloadRestrictions();
+}
 
 const serializedMemoEntries = new WeakMap<WeakMap<object, unknown>, WeakSet<object>>();
 const serializerFailures = new WeakMap<WeakMap<object, unknown>, WeakSet<object>>();
@@ -383,6 +388,7 @@ export function captureValue<T = unknown>(
   const cut = new Set<object>();
   const dumped = new Map<object, unknown>();
   const reportOf = () => rule?.seeds ?? (captured instanceof WeakMap ? captured : undefined);
+  const payloads = remembered instanceof ToolRuleCapture ? remembered.payloads : undefined;
   let failedSerializers = remembered && serializerFailures.get(remembered);
   const markSerializerFailed = (value: object): void => {
     if (!remembered) return;
@@ -494,6 +500,39 @@ export function captureValue<T = unknown>(
     seeded = false,
     ignoreAlias = false,
   ): Resolved => {
+    if (rule) {
+      const report = reportOf();
+      const latest = parent && memo.get(parent);
+      const atParent = (prior: unknown): unknown =>
+        prior !== null &&
+        typeof prior === 'object' &&
+        (!Array.isArray(prior) || (Array.isArray(parent) && prior.length === parent.length)) &&
+        Object.hasOwn(prior, key)
+          ? (prior as Record<string, unknown>)[key]
+          : undefined;
+      const restrict = (payload: PayloadRestrictions | undefined) =>
+        payload?.restrict(
+          value,
+          parent,
+          key,
+          () => atParent(latest?.value ?? (parent && report?.get(parent))) === value,
+        );
+      const earlier = report instanceof ToolRuleCapture ? report.payloads : undefined;
+      const current = restrict(payloads);
+      const prior = !current && earlier !== payloads ? restrict(earlier) : undefined;
+      let restricted = current ?? prior;
+      if (prior?.value !== undefined && latest) {
+        const field = atParent(latest.value);
+        if (field !== prior.value)
+          restricted = { value: prior.marker && typeof field === 'string' ? field : undefined };
+      }
+      if (restricted)
+        return {
+          value: restricted.value,
+          json: restricted.value,
+          invalid: restricted.value === undefined,
+        };
+    }
     if (typeof value === 'bigint') return { value: String(value), json: undefined, invalid: true };
     if (['undefined', 'function', 'symbol'].includes(typeof value))
       return { value: undefined, json: undefined };
@@ -813,6 +852,12 @@ export function captureValue<T = unknown>(
           invalid: value instanceof Map ? false : invalid,
         };
       }
+      if (payloads && !rule && !types.isProxy(value))
+        payloads.record(
+          value,
+          (Array.isArray(value) ? output.json : output.value) as object,
+          (key) => recall(value, key, () => undefined),
+        );
       if (scalars) rule?.scalarSources?.set(output.value as object, scalars);
       output = place(output);
       remember(value, output);

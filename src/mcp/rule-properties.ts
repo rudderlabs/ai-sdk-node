@@ -2,6 +2,7 @@ import { types } from 'node:util';
 import { type ResolveRule, type RuleWalk } from '../core/capture-value.js';
 import {
   Budget,
+  dataUriRestriction,
   hasMediaMarker,
   MAX_DEPTH,
   stripBinary,
@@ -326,6 +327,7 @@ export function recordHandler(result: unknown, value: unknown, projection: boole
         target: unknown,
         inList: boolean,
         substitute: boolean,
+        capturedPath = wireAliases.has(source),
       ): unknown => {
         const record = recordOf(source);
         if (record?.ambiguous) return withheld;
@@ -346,6 +348,9 @@ export function recordHandler(result: unknown, value: unknown, projection: boole
         const item = (key: string, entry: unknown, delivered: unknown): unknown => {
           const before = record.before.get(key);
           const after = afterEntries.get(key);
+          const uri = dataUriRestriction(before);
+          if (uri?.payload && entry === after && after === uri.payload)
+            return capturedPath && delivered === uri.preview ? delivered : withheld;
           if (before instanceof Identity) {
             const child = before.record;
             const captured = provenance(entry);
@@ -364,6 +369,7 @@ export function recordHandler(result: unknown, value: unknown, projection: boole
                 delivered,
                 inList || Array.isArray(node),
                 substitute,
+                capturedPath || wireAliases.has(captured.source),
               );
           } else if (
             record.before.has(key) &&
@@ -482,7 +488,12 @@ export function recordHandler(result: unknown, value: unknown, projection: boole
           if (serialized !== undefined) gather(deliveredRoot(false).captured);
           if (projection && (serialized !== undefined || independentArray))
             gather(deliveredRoot(true).captured);
-          for (const text of handlerStrings) if (!received.has(text)) blocked.add(text);
+          for (const text of handlerStrings) {
+            if (received.has(text)) continue;
+            blocked.add(text);
+            const payload = dataUriRestriction(text)?.payload;
+            if (payload) blocked.add(payload);
+          }
         }
         const seen = new Set<object>();
         const removed = (entry: unknown): void => {

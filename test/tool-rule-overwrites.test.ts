@@ -25,6 +25,105 @@ const observedWithSpans = observed.flatMap((options) =>
 const text = (value: unknown) => [{ type: 'text', text: JSON.stringify(value) }];
 
 it.each(captures)(
+  'keeps data URIs restricted when the app removes their prefixes before the result (capture=%s)',
+  async (capture) => {
+    const args = {
+      photo: `data:image/png;base64,${CANARY}`,
+      parts: [Buffer.from('PRIVATE'), `data:audio/wav;base64,${CANARY}`, 'PUBLIC'],
+      label: 'PUBLIC',
+    };
+    const { properties } = await directToolReport({
+      capture,
+      separateResult: true,
+      args,
+      result: { status: 'PUBLIC' },
+      beforeResult: () => {
+        args.photo = CANARY;
+        args.parts[1] = CANARY;
+      },
+      properties: (input) => ({ picked: input, copied: { ...input }, extracted: input.photo }),
+    });
+    expect(properties?.picked).toEqual({
+      photo: 'data:image/png',
+      parts: ['data:audio/wav', 'PUBLIC'],
+      label: 'PUBLIC',
+    });
+    expect(properties?.copied).toEqual({ parts: ['data:audio/wav', 'PUBLIC'], label: 'PUBLIC' });
+    expect(properties).not.toHaveProperty('extracted');
+  },
+);
+
+it.each(
+  captures.flatMap((capture) => [false, true].map((fromResult) => ({ capture, fromResult }))),
+)('does not send moved or reshaped snapshot payloads %j', async ({ capture, fromResult }) => {
+  const input = {
+    photo: { type: 'image', data: CANARY, label: 'PUBLIC' },
+    bytes: { type: 'Buffer', data: [...Buffer.from(CANARY)] },
+    native: Uint8Array.from(Buffer.from(CANARY)),
+    blob: new Blob([CANARY]),
+  };
+  const { properties } = await directToolReport({
+    capture,
+    args: fromResult ? {} : input,
+    result: fromResult ? input : {},
+    properties: (args, result) => {
+      const picked = fromResult ? result : args;
+      const photo = picked.photo.data;
+      const bytes = picked.bytes.data;
+      picked.photo.sibling = photo;
+      delete picked.photo.data;
+      delete picked.photo.type;
+      delete picked.bytes.type;
+      picked.native = CANARY;
+      picked.blob = CANARY;
+      return { picked, moved: { photo, bytes, label: 'PUBLIC' } };
+    },
+  });
+  expect(properties?.picked).toEqual({ photo: { label: 'PUBLIC' }, blob: {} });
+  expect(properties?.moved).toEqual({ label: 'PUBLIC' });
+});
+
+it.each(captures)(
+  'omits a previously restricted field if a newer tool report captured it without its marker (capture=%s)',
+  async (captureContent) => {
+    const analytics = setup({
+      captureContent,
+      eventRules: {
+        tools: { lookup: { event: 'looked_up', properties: (args) => ({ picked: args }) } },
+      },
+    });
+    const shared = { photo: `data:image/png;base64,${CANARY}`, label: 'PUBLIC' };
+    await aiInteraction({ userId: 'u' }, (interaction) => {
+      interaction.recordToolCall(1, [{ id: 't', name: 'lookup', args: shared }]);
+      shared.photo = CANARY;
+      interaction.recordToolCall(1, [{ id: 't', result: shared }]);
+    });
+    expect(analytics.named('looked_up')[0]?.properties.picked).toEqual({ label: 'PUBLIC' });
+  },
+);
+
+it.each(observedWithSpans.filter(({ ruleAfterWrite }) => ruleAfterWrite))(
+  'keeps the verified delivered URI preview after a late rule removes its prefix %j',
+  async (options) => {
+    const row = { photo: `data:image/png;base64,${CANARY}`, label: 'PUBLIC' };
+    const { properties } = await mcpToolCall({
+      ...options,
+      handler: () => ({ content: [], structuredContent: { row } }),
+      properties: (_args, result) => {
+        result.row.photo = CANARY;
+        return { picked: result, copied: { ...result }, extracted: result.row.photo };
+      },
+    });
+    const expected = { photo: 'data:image/png', label: 'PUBLIC' };
+    expect(properties?.picked).toEqual({ row: expected });
+    expect(properties?.copied).toEqual({
+      row: options.transport === 'memory' ? { label: 'PUBLIC' } : expected,
+    });
+    expect(properties).not.toHaveProperty('extracted');
+  },
+);
+
+it.each(captures)(
   'does not retry a failed serializer in a later tool report (capture=%s)',
   async (capture) => {
     const toJSON = vi.fn(() => {

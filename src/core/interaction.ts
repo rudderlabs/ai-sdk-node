@@ -1,4 +1,9 @@
-import { captureValue, serializerRunning, type ResolveRule } from './capture-value.js';
+import {
+  captureValue,
+  serializerRunning,
+  ToolRuleCapture,
+  type ResolveRule,
+} from './capture-value.js';
 import { BoundedMap, BoundedSet } from './bounded.js';
 import { skippedSpanCalls, validSpanSource, type SpanSource } from './span-call-rules.js';
 import { finishWrapperSpan, newTraceId, type WrapperSpan } from './span.js';
@@ -2441,7 +2446,7 @@ export class Interaction {
       if (calls && !this.#addTool(tool)) this.#foldTool(tool);
       return;
     }
-    const capturedValues = new WeakMap<object, unknown>();
+    const capturedValues = state.config.toolRules.size ? new ToolRuleCapture() : new WeakMap();
     captureValue(
       undefined,
       (_unused, resolve, size, _failed, _top, resolveRule) => {
@@ -2651,7 +2656,7 @@ export class Interaction {
               return resolved;
             },
             [],
-            (tool.capturedValues ??= new WeakMap()),
+            (tool.capturedValues ??= ruled ? new ToolRuleCapture() : new WeakMap()),
           );
         mergeToolResult(tool, result);
         this.#toolEvent(tool);
