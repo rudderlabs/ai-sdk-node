@@ -31,7 +31,7 @@ export interface RuleWalk {
     depth: number,
     canSerialize: boolean,
   ) => { value: unknown; sameCapture?: true } | undefined;
-  replacement?: (source: object) => { value: unknown } | undefined;
+  replacement?: (source: object, budget: Budget, depth: number) => { value: unknown } | undefined;
 }
 
 export type ResolveRule = (
@@ -46,7 +46,6 @@ export class ToolRuleCapture extends WeakMap<object, unknown> {
 }
 
 const serializedMemoEntries = new WeakMap<WeakMap<object, unknown>, WeakSet<object>>();
-const serializerFailures = new WeakMap<WeakMap<object, unknown>, WeakSet<object>>();
 interface GetterRead {
   get: WeakRef<() => unknown>;
   value: unknown;
@@ -398,11 +397,9 @@ export function captureValue<T = unknown>(
   const dumped = new Map<object, unknown>();
   const reportOf = () => rule?.seeds ?? (captured instanceof WeakMap ? captured : undefined);
   const payloads = remembered instanceof ToolRuleCapture ? remembered.payloads : undefined;
-  let failedSerializers = remembered && serializerFailures.get(remembered);
+  let failedSerializers: WeakSet<object> | undefined;
   const markSerializerFailed = (value: object): void => {
-    if (!remembered) return;
-    if (!failedSerializers) serializerFailures.set(remembered, (failedSerializers = new WeakSet()));
-    failedSerializers.add(value);
+    (failedSerializers ??= new WeakSet()).add(value);
   };
   // The `toJSON` capture would call on `value`: own or inherited.
   const serializerOf = (value: object, useMemo: boolean): unknown => {
@@ -577,8 +574,13 @@ export function captureValue<T = unknown>(
       (depthCuts?.has(value) || (report && capturedDepthCuts.get(report)?.has(value)))
     )
       return { value: undefined, json: undefined, invalid: true };
-    const replacement = rule?.replacement?.(value);
-    if (replacement) return { value: replacement.value, json: replacement.value };
+    const replacement = rule?.replacement?.(value, budget, depth);
+    if (replacement)
+      return {
+        value: replacement.value,
+        json: replacement.value,
+        invalid: replacement.value === undefined,
+      };
     if (seeded && types.isProxy(value) && !prior)
       return { value: undefined, json: undefined, invalid: true };
     const plainValue = rule && plainRuleValue(value);

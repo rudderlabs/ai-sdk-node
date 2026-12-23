@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { types } from 'node:util';
 
 const isObject = (v: unknown): v is Record<string, unknown> =>
@@ -121,7 +122,7 @@ export class PayloadRestrictions {
     object,
     { length?: number; earlierLength?: number; fields: Map<string, PayloadRestriction> }
   >();
-  readonly #strings = new Set<string>();
+  readonly #strings = new Map<number, Set<string>>();
   readonly #payloadContainers = new WeakSet<object>();
   readonly #scannedPayloads = new WeakSet<object>();
 
@@ -178,7 +179,7 @@ export class PayloadRestrictions {
           this.#payloadContainers.add(original);
         this.#recordPayloadStrings(value);
       } else if (uri?.payload) {
-        this.#strings.add(uri.payload);
+        this.#recordString(uri.payload);
       }
     }
     if (hasPayload && isObject(captured))
@@ -191,9 +192,9 @@ export class PayloadRestrictions {
 
   #recordPayloadStrings(value: unknown): void {
     if (typeof value === 'string') {
-      this.#strings.add(value);
+      this.#recordString(value);
       const uri = dataUriRestriction(value);
-      if (uri?.payload) this.#strings.add(uri.payload);
+      if (uri?.payload) this.#recordString(uri.payload);
     } else if (
       value !== null &&
       typeof value === 'object' &&
@@ -204,6 +205,12 @@ export class PayloadRestrictions {
       this.#scannedPayloads.add(value);
       for (const child of Object.values(value)) this.#recordPayloadStrings(child);
     }
+  }
+
+  #recordString(value: string): void {
+    let hashes = this.#strings.get(value.length);
+    if (!hashes) this.#strings.set(value.length, (hashes = new Set()));
+    hashes.add(payloadHash(value));
   }
 
   #fields(owner: object, length?: number): Map<string, PayloadRestriction> {
@@ -234,11 +241,16 @@ export class PayloadRestrictions {
       return prior.fields.get(key);
     if (value !== null && typeof value === 'object' && this.#payloadContainers.has(value))
       return { value: undefined };
-    if (typeof value === 'string' && this.#strings.has(value) && !unchanged())
-      return { value: undefined };
+    if (typeof value === 'string') {
+      const hashes = this.#strings.get(value.length);
+      if (hashes && !unchanged() && hashes.has(payloadHash(value))) return { value: undefined };
+    }
     return undefined;
   }
 }
+
+const payloadHash = (value: string): string =>
+  createHash('sha256').update(value, 'utf16le').digest('hex');
 
 /** A media or `Buffer`-typed object the budget cut: its marker may be among the values left out, so its payload goes too. */
 export const cutMedia = (

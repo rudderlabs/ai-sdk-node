@@ -2356,9 +2356,10 @@ class Connection {
               const structured = Object.getOwnPropertyDescriptor(result, 'structuredContent');
               if (structured && !('value' in structured)) return undefined;
               const content = Object.getOwnPropertyDescriptor(result, 'content');
-              const value: unknown = structured?.value ?? content?.value;
-              if (!Array.isArray(value)) return undefined;
-              const copy = completionCopy({ value });
+              const candidate: unknown = structured?.value ?? content?.value;
+              if (!Array.isArray(candidate) && !(types.isProxy(value) && isObject(candidate)))
+                return undefined;
+              const copy = completionCopy({ value: candidate });
               if (copy) {
                 projected.value =
                   structured?.value != null ? copy.value : toolResultValue(copy.value);

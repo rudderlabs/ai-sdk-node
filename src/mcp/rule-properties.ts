@@ -153,6 +153,13 @@ export function recordHandler(result: unknown, value: unknown, projection: boole
       );
     }
   };
+  const opaqueProjection =
+    (arrayValue || types.isProxy(value)) &&
+    !plainRuleValue(value) &&
+    value !== null &&
+    typeof value === 'object'
+      ? tokenOf(value)
+      : undefined;
   visit(result, ['result'], false);
   const independentArray = !projection && arrayValue && plainRuleValue(value) && !recordOf(value);
   projection ||= independentArray;
@@ -228,6 +235,17 @@ export function recordHandler(result: unknown, value: unknown, projection: boole
             scalarSources,
             cuts,
             entries: (source) => recordOf(source)?.after ?? undefined,
+            replacement: (source, budget, depth) => {
+              if (!opaqueProjection || identities.get(source) !== opaqueProjection)
+                return undefined;
+              const { raw, captured } = deliveredRoot(true);
+              const paired =
+                captured !== null &&
+                typeof captured === 'object' &&
+                Array.isArray(captured) === arrayValue;
+              const delivered = paired ? captureDelivered(raw, budget, depth) : undefined;
+              return { value: budget.cut ? undefined : stripBinary(delivered) };
+            },
             useLive: (source) => !!recordOf(source) || !wireAliases.has(source),
             serializerMemo: (source) => {
               if (serialized && wireAliases.has(source) && recordOf(source)?.after === null)
@@ -534,6 +552,11 @@ export function recordHandler(result: unknown, value: unknown, projection: boole
         const copies = new WeakMap<object, object>();
         const receiverRecord = recordOf(source);
         const detach = (entry: object, key: string, depth: number): object | undefined => {
+          const token = entry === source ? undefined : identities.get(entry);
+          if (opaqueProjection && token === opaqueProjection) {
+            const captured = captureEntry(key, entry, depth);
+            return captured !== null && typeof captured === 'object' ? captured : undefined;
+          }
           if (types.isProxy(entry) || depth >= MAX_DEPTH) return undefined;
           if (active.has(entry)) {
             cyclic.add(entry);
@@ -541,7 +564,6 @@ export function recordHandler(result: unknown, value: unknown, projection: boole
           }
           const copy = copies.get(entry);
           if (copy) return copy;
-          const token = entry === source ? undefined : identities.get(entry);
           if (token?.record) {
             if (!verifiable(entry)) return undefined;
             const node = stripBinary(

@@ -1,4 +1,6 @@
 import { readFileSync } from 'node:fs';
+import { setFlagsFromString } from 'node:v8';
+import { runInNewContext } from 'node:vm';
 import { expect, it, vi } from 'vitest';
 import { aiInteraction } from '../src/index.ts';
 import { setup } from './helpers.ts';
@@ -23,6 +25,119 @@ const observedWithSpans = observed.flatMap((options) =>
   [false, true].map((spans) => ({ ...options, spans })),
 );
 const text = (value: unknown) => [{ type: 'text', text: JSON.stringify(value) }];
+
+it.each(
+  versions.flatMap((v2) =>
+    transports.flatMap((transport) =>
+      captures.flatMap((capture) =>
+        [false, true].flatMap((spans) =>
+          ['proxy', 'subclass', 'toJSON'].flatMap((shape) =>
+            [false, true].map((envelope) => ({ v2, transport, capture, spans, shape, envelope })),
+          ),
+        ),
+      ),
+    ),
+  ),
+)('uses verified MCP delivery for non-plain selected arrays %j', async (options) => {
+  const block = (value: string) => ({ type: 'text', text: value });
+  const blocks = [block('PRIVATE'), block('PUBLIC')];
+  const delivered = [block('PUBLIC'), block('PUBLIC')];
+  const toJSON = vi.fn(() => blocks);
+  const content =
+    options.shape === 'proxy'
+      ? new Proxy(blocks, {})
+      : options.shape === 'subclass'
+        ? new (class extends Array<ReturnType<typeof block>> {})(...blocks)
+        : Object.assign([...blocks], { toJSON });
+  const { properties } = await mcpToolCall({
+    ...options,
+    rawResponse: true,
+    handler: () => ({ content }),
+    deliver: () => ({ content: delivered }),
+    properties: (_args, rows) =>
+      options.envelope
+        ? {
+            box: {
+              rows,
+              toJSON() {
+                return { rows: this.rows };
+              },
+            },
+          }
+        : { rows },
+  });
+  expect(properties).toMatchObject(
+    options.envelope ? { box: { rows: delivered } } : { rows: delivered },
+  );
+  expect(toJSON).not.toHaveBeenCalled();
+});
+
+it.each(
+  captures.flatMap((capture) =>
+    [false, true].flatMap((spans) => [false, true].map((nested) => ({ capture, spans, nested }))),
+  ),
+)('uses the later report when a tool serializer recovers %j', async (options) => {
+  const toJSON = vi
+    .fn()
+    .mockImplementationOnce(() => {
+      throw new Error('unavailable');
+    })
+    .mockReturnValue({ ok: true });
+  const row = { label: CANARY, toJSON };
+  const { a, properties } = await directToolReport({
+    ...options,
+    separateResult: true,
+    args: { row },
+    result: { row },
+    properties: (_args, result) => ({ picked: options.nested ? { row: result.row } : result.row }),
+  });
+  expect(toJSON).toHaveBeenCalledTimes(2);
+  expect(properties).toMatchObject({
+    picked: options.nested ? { row: { ok: true } } : { ok: true },
+    result_size_bytes: 19,
+  });
+  expect(JSON.stringify(a.events)).not.toContain(CANARY);
+});
+
+it.each([false, true])(
+  'releases stripped strings after settled tool rules (when=%s)',
+  async (allowed) => {
+    setFlagsFromString('--expose_gc');
+    const gc = runInNewContext('gc') as () => void;
+    const heap = async () => {
+      await new Promise((resolve) => setImmediate(resolve));
+      gc();
+      gc();
+      return process.memoryUsage().heapUsed;
+    };
+    const analytics = setup({
+      captureContent: false,
+      eventRules: {
+        tools: {
+          lookup: {
+            event: 'looked_up',
+            when: () => allowed,
+            properties: () => ({ label: 'PUBLIC' }),
+          },
+        },
+      },
+    });
+    const before = await heap();
+    const settled = await aiInteraction({ userId: 'u' }, (interaction) => {
+      for (let index = 0; index < 8; index++) {
+        const prefix = `${CANARY}${index}`;
+        const data = Buffer.alloc(4 * 1024 * 1024 - prefix.length, 'x').toString() + prefix;
+        interaction.recordToolCall(1, [
+          { id: String(index), name: 'lookup', args: { type: 'image', data }, result: {} },
+        ]);
+      }
+      return interaction;
+    });
+    expect((await heap()) - before).toBeLessThan(8 * 1024 * 1024);
+    expect(settled.ended).toBe(true);
+    expect(analytics.named('looked_up')).toHaveLength(allowed ? 8 : 0);
+  },
+);
 
 it.each(captures)(
   'keeps data URIs restricted when the app removes their prefixes before the result (capture=%s)',
@@ -190,7 +305,7 @@ it.each(observedWithSpans.filter(({ ruleAfterWrite }) => ruleAfterWrite))(
 );
 
 it.each(captures)(
-  'does not retry a failed serializer in a later tool report (capture=%s)',
+  'captures a failing serializer once in each tool report (capture=%s)',
   async (capture) => {
     const toJSON = vi.fn(() => {
       throw new Error('unavailable');
@@ -203,7 +318,7 @@ it.each(captures)(
       result: { row },
       properties: (args, result) => ({ arg: args.row, outcome: result.row }),
     });
-    expect(toJSON).toHaveBeenCalledOnce();
+    expect(toJSON).toHaveBeenCalledTimes(2);
     expect(properties).toMatchObject({ arg: null });
     expect(properties).not.toHaveProperty('outcome');
     expect(JSON.stringify(a.events)).not.toContain(CANARY);

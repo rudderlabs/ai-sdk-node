@@ -336,6 +336,7 @@ export async function mcpToolCall(call: McpCall): Promise<{
 /** One `lookup` call through the direct tool report API, ended with its interaction. */
 export async function directToolReport(report: {
   capture: boolean;
+  spans?: boolean;
   args: unknown;
   result?: unknown;
   errorType?: string;
@@ -346,7 +347,10 @@ export async function directToolReport(report: {
   properties?: (args: any, result: any) => any;
 }): Promise<{ a: FakeAnalytics; properties: Record<string, unknown> | undefined }> {
   const a = setup({
-    captureContent: report.capture,
+    captureContent:
+      report.spans === undefined
+        ? report.capture
+        : { default: report.capture, spans: report.spans },
     eventRules: {
       tools: { lookup: { event: 'looked_up', when: report.when, properties: report.properties } },
     },

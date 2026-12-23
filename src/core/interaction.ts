@@ -526,7 +526,7 @@ interface RecordedTool {
   args?: unknown;
   result?: unknown;
   resultSize?: number | undefined;
-  capturedValues?: WeakMap<object, unknown>;
+  capturedValues?: WeakMap<object, unknown> | undefined;
   agentName?: string | undefined;
   /** Its outcome or output was seen: a declared tool event can be sent. */
   settled?: boolean;
@@ -2526,7 +2526,7 @@ export class Interaction {
           // A span captures only the attributes it keeps; only rules need the call's own values.
           const spans =
             this.capturesSpanContent && currentCallDetails()?.captureResolved !== undefined;
-          tool.capturedValues ??= capturedValues;
+          if (!tool.fired && !tool.ruleOutcome) tool.capturedValues ??= capturedValues;
           if (tool.args === undefined) {
             if (ruled && !Object.hasOwn(call, 'capturedArgs')) resolve(call.args);
             // Rules get the app's original objects until the call settles, as before this series.
@@ -2656,7 +2656,9 @@ export class Interaction {
               return resolved;
             },
             [],
-            (tool.capturedValues ??= ruled ? new ToolRuleCapture() : new WeakMap()),
+            tool.fired || tool.ruleOutcome
+              ? undefined
+              : (tool.capturedValues ??= ruled ? new ToolRuleCapture() : new WeakMap()),
           );
         mergeToolResult(tool, result);
         this.#toolEvent(tool);
@@ -3610,7 +3612,7 @@ export class Interaction {
       const rule = state.config.toolRules.get(tool.rawName ?? tool.name);
       if (!rule) continue;
       tool.ruleOutcome = this.#toolRuleOutcome(tool);
-      tool.args = tool.result = undefined;
+      tool.args = tool.result = tool.capturedValues = undefined;
     }
   }
 
@@ -3705,7 +3707,7 @@ export class Interaction {
       safe(() => {
         const outcome = tool.ruleOutcome ?? this.#toolRuleOutcome(tool, resolve);
         // Fired: the originals are no longer needed.
-        tool.args = tool.result = undefined;
+        tool.args = tool.result = tool.capturedValues = undefined;
         if (outcome.suppressed) return;
         const custom = outcome.properties;
         const p = guardEventProperties(custom, this.capture, TOOL_EVENT_RESERVED);
