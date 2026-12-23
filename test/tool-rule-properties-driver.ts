@@ -322,6 +322,7 @@ export async function directToolReport(report: {
   capture: boolean;
   args: unknown;
   result?: unknown;
+  errorType?: string;
   /** Reports the result on its own, after the call. */
   separateResult?: boolean;
   when?: (args: any, result: any) => boolean;
@@ -333,7 +334,11 @@ export async function directToolReport(report: {
       tools: { lookup: { event: 'looked_up', when: report.when, properties: report.properties } },
     },
   });
-  const outcome = report.result === undefined ? {} : { result: report.result, error: false };
+  const outcome = report.errorType
+    ? { result: report.result, error: true, errorType: report.errorType }
+    : report.result === undefined
+      ? {}
+      : { result: report.result, error: false };
   await aiInteraction({ userId: 'u' }, (interaction) => {
     interaction.recordToolCall(1, [
       { id: 't', name: 'lookup', args: report.args, ...(!report.separateResult && outcome) },

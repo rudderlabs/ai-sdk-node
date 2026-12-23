@@ -1,6 +1,12 @@
 import { isDeepStrictEqual, types } from 'node:util';
 import { type ResolveRule } from '../core/capture-value.js';
-import { Budget, MAX_DEPTH, stripBinary } from '../core/normalize.js';
+import {
+  Budget,
+  hasMediaMarker,
+  MAX_DEPTH,
+  stripBinary,
+  stripReportedPayload,
+} from '../core/normalize.js';
 import { ownRuleEntry, plainRuleValue, ruleAccessor, ruleSerializer } from '../core/rule-value.js';
 import { isObject, type Json } from './util.js';
 
@@ -12,6 +18,22 @@ interface RecordEntry {
   ambiguous: boolean;
   before: Map<string, unknown>;
   after?: Map<string, unknown> | null;
+}
+
+function sameJson(left: unknown, right: unknown): boolean {
+  if (left === right) return true;
+  if (Array.isArray(left))
+    return (
+      Array.isArray(right) &&
+      left.length === right.length &&
+      left.every((entry, index) => sameJson(entry, right[index]))
+    );
+  if (!isObject(left) || !isObject(right)) return false;
+  const keys = Object.keys(left);
+  return (
+    keys.length === Object.keys(right).length &&
+    keys.every((key) => Object.hasOwn(right, key) && sameJson(left[key], right[key]))
+  );
 }
 
 function at(value: unknown, path: Path): unknown {
@@ -214,7 +236,7 @@ export function recordHandler(result: unknown, value: unknown, projection: boole
           return withheld;
         const afterEntries = record?.after;
         if (!record || !afterEntries)
-          return target !== undefined && isDeepStrictEqual(node, target) ? node : withheld;
+          return target !== undefined && sameJson(node, target) ? node : withheld;
         const item = (key: string, entry: unknown, delivered: unknown): unknown => {
           const before = record.before.get(key);
           const after = afterEntries.get(key);
@@ -237,7 +259,7 @@ export function recordHandler(result: unknown, value: unknown, projection: boole
           ) {
             return delivered;
           }
-          return isDeepStrictEqual(entry, delivered) ? entry : withheld;
+          return sameJson(entry, delivered) ? entry : withheld;
         };
         if (Array.isArray(node)) {
           if (
@@ -249,10 +271,11 @@ export function recordHandler(result: unknown, value: unknown, projection: boole
           const children = node.map((entry, index) => item(String(index), entry, target[index]));
           return children.includes(withheld) ? withheld : children;
         }
+        const beforeKeys = [...record.before.keys()];
         if (
           !isObject(node) ||
           !isObject(target) ||
-          ![...record.before.keys()].some((key) => Object.hasOwn(target, key))
+          (beforeKeys.length > 0 && !beforeKeys.some((key) => Object.hasOwn(target, key)))
         )
           return withheld;
         const output: Array<[string, unknown]> = [];
@@ -264,7 +287,16 @@ export function recordHandler(result: unknown, value: unknown, projection: boole
         if (!cuts.has(source))
           for (const [key, entry] of Object.entries(target))
             if (!record.before.has(key) && !afterEntries.has(key)) output.push([key, entry]);
-        return Object.fromEntries(output);
+        return Object.fromEntries(
+          stripReportedPayload(
+            origins.get(node) ?? node,
+            output,
+            hasMediaMarker(
+              beforeKeys.filter((key) => record.before.get(key) !== undefined),
+              record.before.get('type'),
+            ),
+          ),
+        );
       };
       const rewrite = (node: unknown, root = false): unknown => {
         if (node === null || typeof node !== 'object') return node;
@@ -277,9 +309,7 @@ export function recordHandler(result: unknown, value: unknown, projection: boole
         }
         const scalars = scalarSources.get(raw);
         const child = (key: string, value: unknown): unknown =>
-          scalars?.has(key) && !isDeepStrictEqual(scalars.get(key), value)
-            ? withheld
-            : rewrite(value);
+          scalars?.has(key) && !sameJson(scalars.get(key), value) ? withheld : rewrite(value);
         if (Array.isArray(node)) {
           if (scalars && Array.isArray(raw) && raw.length !== node.length) return withheld;
           return node

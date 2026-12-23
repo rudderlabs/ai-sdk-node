@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { expect, it, vi } from 'vitest';
 import { aiInteraction } from '../src/index.ts';
 import { setup } from './helpers.ts';
@@ -65,6 +66,305 @@ it.each(captures)(
 );
 
 const memory = observed.filter(({ transport }) => transport === 'memory');
+
+it.each(
+  memory.flatMap((options) =>
+    ['type', 'mime_type'].flatMap((marker) =>
+      [false, true].map((removeInRule) => ({ options, marker, removeInRule })),
+    ),
+  ),
+)(
+  'strips middleware payload additions after a media marker is removed %j',
+  async ({ options, marker, removeInRule }) => {
+    const payload = { data: CANARY, bytes: CANARY, base64: CANARY, b64_json: CANARY };
+    const { a, received, properties } = await mcpToolCall({
+      ...options,
+      handler: () => ({
+        content: [],
+        structuredContent: { row: { id: 1, [marker]: marker === 'type' ? 'image' : 'image/png' } },
+      }),
+      deliver: (result) => ({
+        ...result,
+        structuredContent: { row: { id: 1, label: 'safe', ...payload } },
+      }),
+      properties: (_args, result) => {
+        if (removeInRule) Reflect.deleteProperty(result.row, marker);
+        return { pick: result.row, whole: result };
+      },
+    });
+    expect(received.structuredContent.row).toMatchObject(payload);
+    expect(properties?.pick).toEqual({ id: 1, label: 'safe' });
+    expect(properties?.whole).toEqual({ row: { id: 1, label: 'safe' } });
+    expect(JSON.stringify(a.events)).not.toContain(CANARY);
+  },
+);
+
+it.each(observed)(
+  'keeps middleware additions to empty objects at the same path %j',
+  async (options) => {
+    const delivered = { row: { id: 1 }, list: [{ id: 2 }], empty: {} };
+    const { properties, received } = await mcpToolCall({
+      ...options,
+      handler: () => ({ content: [], structuredContent: { row: {}, list: [{}], empty: {} } }),
+      deliver: (result) => ({ ...result, structuredContent: delivered }),
+      properties: (_args, result) => ({ pick: result, row: result.row, list: result.list }),
+    });
+    expect(received.structuredContent).toEqual(delivered);
+    expect(properties?.pick).toEqual(delivered);
+    expect(properties?.row).toEqual(delivered.row);
+    expect(properties?.list).toEqual(delivered.list);
+  },
+);
+
+const directOutcomes = [
+  { separateResult: false, result: { ok: true }, status: 'success' },
+  { separateResult: true, result: { ok: true }, status: 'success' },
+  { separateResult: true, result: null, status: 'success' },
+  { separateResult: true, status: 'unknown' },
+  { separateResult: true, errorType: 'app_error', status: 'error' },
+  { separateResult: true, errorType: 'cancelled', status: 'error' },
+  { separateResult: true, errorType: 'timeout', status: 'error' },
+  { separateResult: true, errorType: 'denied', status: 'denied' },
+].flatMap((outcome) => captures.map((capture) => ({ ...outcome, capture })));
+
+it.each(directOutcomes)(
+  'does not reopen an argument subtree cut at the report depth %j',
+  async (outcome) => {
+    const child = { type: 'image', data: CANARY };
+    const parent = { id: 7, child, list: [child] };
+    let args: unknown = parent;
+    for (let level = 0; level < 63; level++) args = { next: args };
+    const { a, properties } = await directToolReport({
+      ...outcome,
+      args,
+      properties: () => {
+        Reflect.deleteProperty(child, 'type');
+        return { pick: parent, child };
+      },
+    });
+    expect(properties?.tool_status).toBe(outcome.status);
+    expect(properties?.pick).toEqual({ id: 7 });
+    expect(properties).not.toHaveProperty('child');
+    expect(JSON.stringify(a.events)).not.toContain(CANARY);
+  },
+);
+
+it.each(directOutcomes)(
+  'reuses unchanged argument getters without ignoring replacements %j',
+  async (outcome) => {
+    const read = vi.fn(() => 7);
+    const readBytes = vi.fn(() => Buffer.from(CANARY));
+    const throws = vi.fn(() => {
+      throw new Error('unreadable');
+    });
+    const replace = vi.fn(() => 9);
+    const original = vi.fn(() => 8);
+    const row = {
+      get id() {
+        return read();
+      },
+      get other() {
+        return original();
+      },
+      get unavailable() {
+        return throws();
+      },
+    };
+    const list = Object.defineProperties([0, 0], {
+      0: { get: readBytes, enumerable: true },
+      1: { get: read, enumerable: true },
+    });
+    const { a, properties } = await directToolReport({
+      ...outcome,
+      args: { row, list },
+      properties: () => {
+        Object.defineProperty(row, 'other', { get: replace });
+        return { row, list };
+      },
+    });
+    expect(properties?.tool_status).toBe(outcome.status);
+    expect(properties?.row).toEqual({ id: 7, other: 9 });
+    expect(properties?.list).toEqual([7]);
+    expect(read).toHaveBeenCalledTimes(2);
+    expect(readBytes).toHaveBeenCalledOnce();
+    expect(original).toHaveBeenCalledOnce();
+    expect(replace).toHaveBeenCalledOnce();
+    expect(throws).toHaveBeenCalledOnce();
+    expect(JSON.stringify(a.events)).not.toContain(CANARY);
+  },
+);
+
+it.each(directOutcomes.filter((outcome) => outcome.result !== undefined))(
+  'captures an independently reported result previously cut from arguments %j',
+  async (outcome) => {
+    const result = { id: 7, text: 'visible' };
+    let args: unknown = result;
+    for (let level = 0; level < 64; level++) args = { next: args };
+    const { properties } = await directToolReport({
+      ...outcome,
+      args,
+      result,
+      properties: (_args, result) => ({ pick: result }),
+    });
+    expect(properties?.tool_status).toBe(outcome.status);
+    expect(properties?.result_size_bytes).toBe(Buffer.byteLength(JSON.stringify(result)));
+    expect(properties?.pick).toEqual(result);
+  },
+);
+
+it.each(directOutcomes)(
+  'keeps fields and list items read by getters before a traversal cut %j',
+  async (outcome) => {
+    const read = vi.fn(() => ({ label: 'seen' }));
+    const unread = vi.fn(() => 'unread');
+    const row = {
+      get label() {
+        return read();
+      },
+      list: Object.defineProperties([null, Array(100_000).fill(null), null], {
+        0: { get: read },
+        2: { get: unread, configurable: true },
+      }),
+      trailing: true,
+    };
+    const { properties } = await directToolReport({
+      ...outcome,
+      args: row,
+      properties: () => {
+        row.list.length = 1;
+        return { row };
+      },
+    });
+    expect(properties?.tool_status).toBe(outcome.status);
+    expect(properties?.row).toEqual({
+      label: { label: 'seen' },
+      list: [{ label: 'seen' }],
+      trailing: true,
+    });
+    expect(read).toHaveBeenCalledTimes(2);
+    expect(unread).not.toHaveBeenCalled();
+  },
+);
+
+it.each(directOutcomes)(
+  'does not rediscover a serializer through an unchanged getter %j',
+  async (outcome) => {
+    const changingGetter = () =>
+      vi
+        .fn<() => (() => unknown) | undefined>()
+        .mockReturnValueOnce(undefined)
+        .mockReturnValue(() => ({ unexpected: true }));
+    const read = changingGetter();
+    const inherited = changingGetter();
+    const replaced = vi.fn(() => undefined);
+    const args = {
+      own: Object.defineProperty({ id: 1 }, 'toJSON', { get: read }),
+      inherited: Object.assign(
+        Object.create(Object.defineProperty({}, 'toJSON', { get: inherited })),
+        { id: 2 },
+      ),
+      replaced: Object.defineProperty({ id: 3 }, 'toJSON', { get: replaced, configurable: true }),
+    };
+    const serializer = vi.fn(() => ({ safe: true }));
+    const { properties } = await directToolReport({
+      ...outcome,
+      args,
+      properties: () => {
+        Object.defineProperty(args.replaced, 'toJSON', { get: () => serializer });
+        return { pick: args };
+      },
+    });
+    expect(properties?.tool_status).toBe(outcome.status);
+    expect(properties?.pick).toEqual({
+      own: { id: 1 },
+      inherited: { id: 2 },
+      replaced: { safe: true },
+    });
+    expect(read).toHaveBeenCalledOnce();
+    expect(inherited).toHaveBeenCalledOnce();
+    expect(replaced).toHaveBeenCalledOnce();
+    expect(serializer).toHaveBeenCalledOnce();
+  },
+);
+
+it('does not give a late-named direct rule arguments from an unnamed report', async () => {
+  const properties = vi.fn((args, result) => ({ args, result }));
+  const analytics = setup({
+    eventRules: { tools: { lookup: { event: 'looked_up', properties } } },
+  });
+  await aiInteraction({ userId: 'u' }, (interaction) => {
+    interaction.recordToolCall(1, [{ id: 't', args: { id: 7 } }]);
+    interaction.recordToolCall(1, [{ id: 't', name: 'lookup', result: { ok: true } }]);
+  });
+  expect(properties).toHaveBeenCalledExactlyOnceWith(undefined, { ok: true });
+  expect(analytics.named('looked_up')[0]?.properties).toMatchObject({ result: { ok: true } });
+  expect(readFileSync(new URL('../docs/events.md', import.meta.url), 'utf8')).toMatch(
+    /`recordToolCall`, arguments from an unnamed report are not retained/,
+  );
+  expect(readFileSync(new URL('../docs/privacy.md', import.meta.url), 'utf8')).toContain(
+    'Arguments from an unnamed direct tool report are not retained',
+  );
+});
+
+it.each(
+  captures.flatMap((capture) =>
+    [false, true].map((separateResult) => ({ capture, separateResult })),
+  ),
+)(
+  'keeps budget-cut direct argument media private when the rule removes the payload %j',
+  async (options) => {
+    const row = { type: 'image', data: CANARY, list: Array(100_000).fill(null), id: 7 };
+    const { properties } = await directToolReport({
+      ...options,
+      args: row,
+      result: {},
+      properties: () => {
+        Reflect.deleteProperty(row, 'list');
+        Reflect.deleteProperty(row, 'type');
+        Reflect.deleteProperty(row, 'data');
+        return { row };
+      },
+    });
+    expect(properties?.row).toEqual({ id: 7 });
+  },
+);
+
+it('documents the limit on stripping budget-cut direct argument media', () => {
+  expect(readFileSync(new URL('../docs/privacy.md', import.meta.url), 'utf8')).toContain(
+    "If traversal stops before the object's snapshot is complete, removing the marker can expose the payload; remove the payload too.",
+  );
+});
+
+it.each(observed)(
+  'matches signed zero as a JSON number at every nesting level %j',
+  async (options) => {
+    const { properties, received } = await mcpToolCall({
+      ...options,
+      handler: () => ({
+        content: [],
+        structuredContent: { scalar: 1, list: [1], nested: { count: 1 } },
+      }),
+      deliver: (result) => ({
+        ...result,
+        structuredContent: {
+          scalar: Math.round(-0.1),
+          list: [Math.round(-0.1)],
+          nested: { count: Math.round(-0.1) },
+        },
+      }),
+      properties: (_args, result) => {
+        const zero = Math.round(-0.1);
+        result.scalar = zero;
+        result.list = [zero];
+        result.nested = { count: zero };
+        return { pick: result };
+      },
+    });
+    const expected = { scalar: 0, list: [0], nested: { count: 0 } };
+    expect(JSON.parse(JSON.stringify(received.structuredContent))).toEqual(expected);
+    expect(JSON.parse(JSON.stringify(properties?.pick))).toEqual(expected);
+  },
+);
 
 it.each(observed)(
   'round 3: moved opaque handler values must match at the output field %j',

@@ -68,7 +68,7 @@ function stripNormal(
 const isMedia = (value: Record<string, unknown>, kind: unknown = value.type): boolean =>
   hasMediaMarker(Object.keys(value), kind);
 
-function hasMediaMarker(keys: Iterable<string>, kind: unknown): boolean {
+export function hasMediaMarker(keys: Iterable<string>, kind: unknown): boolean {
   if (hasMediaType(kind)) return true;
   for (const key of keys) if (MEDIA_KEYS.has(key)) return true;
   return false;
@@ -86,10 +86,11 @@ const stripMarkedPayload = (
 export function stripReportedPayload(
   seed: unknown,
   entries: Array<[string, unknown]>,
+  knownMedia = false,
 ): Array<[string, unknown]> {
   if (!isObject(seed)) return entries;
   const type = seed.type;
-  let strip = isBytes(seed) || hasMediaType(type);
+  let strip = knownMedia || isBytes(seed) || hasMediaType(type);
   if (!strip)
     for (const key of MEDIA_KEYS)
       if ((strip = Object.prototype.propertyIsEnumerable.call(seed, key))) break;

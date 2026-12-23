@@ -37,6 +37,18 @@ export type ResolveRule = (
 ) => unknown;
 
 const serializedMemoEntries = new WeakMap<WeakMap<object, unknown>, WeakSet<object>>();
+interface GetterRead {
+  get: WeakRef<() => unknown>;
+  value: unknown;
+}
+type GetterReads = Map<string | number, GetterRead>;
+const capturedGetters = new WeakMap<WeakMap<object, unknown>, WeakMap<object, GetterReads>>();
+const capturedNonSerializers = new WeakMap<
+  WeakMap<object, unknown>,
+  WeakMap<object, GetterRead['get']>
+>();
+const capturedDepthCuts = new WeakMap<WeakMap<object, unknown>, WeakSet<object>>();
+const omittedGetterItem = Symbol('omitted getter item');
 
 /** Values the provider responses a root's projections read may hold together (a test seam). */
 export const sourceLimit = { nodes: MAX_NODES * MAX_DEPTH, visits: MAX_NODES * 64 };
@@ -316,6 +328,11 @@ export function captureValue<T = unknown>(
       ? new Map<object, Resolved>(captured.map(([key, value]) => [key, { value, json: value }]))
       : undefined;
   const memo = new Map<object, Resolved>();
+  const depthCuts = remembered && new Set<object>();
+  const getterReads = remembered && new Map<object, GetterReads>();
+  const getterCopies = getterReads && new Map<object, unknown>();
+  const nonSerializers = remembered && new Map<object, GetterRead['get']>();
+  let detached: Map<object, unknown> | undefined;
   const path = new Set<object>();
   let rule: RuleWalk | undefined;
   let readLive: ReadOnce | undefined;
@@ -335,6 +352,19 @@ export function captureValue<T = unknown>(
     return count;
   };
   const { once: readOnce, recall } = propertyReads();
+  const readReported: ReadOnce = (owner, key, read) => {
+    const descriptor: { get?: () => unknown } | undefined =
+      getterReads && !types.isProxy(owner)
+        ? Object.getOwnPropertyDescriptor(owner, key)
+        : undefined;
+    const get = descriptor?.get;
+    if (!getterReads || !get) return readOnce(owner, key, read);
+    let reads = getterReads.get(owner);
+    if (!reads) getterReads.set(owner, (reads = new Map<string | number, GetterRead>()));
+    if (reads.get(key)?.get.deref() !== get)
+      reads.set(key, { get: new WeakRef(get), value: undefined });
+    return readOnce(owner, key, read);
+  };
   let walkFailed = false;
   // Each root has its own budget; walks nested in one (a recipe's resolves) share it.
   let budget = new Budget();
@@ -347,15 +377,32 @@ export function captureValue<T = unknown>(
   // them whole. Their serializer output is kept so the app serializer still runs once per report.
   const cut = new Set<object>();
   const dumped = new Map<object, unknown>();
+  const reportOf = () => rule?.seeds ?? (captured instanceof WeakMap ? captured : undefined);
   // The `toJSON` capture would call on `value`: own or inherited.
   const findSerializer = (value: object, useMemo = false): unknown => {
     for (let owner: object | null = value; owner && owner !== Object.prototype;) {
-      if (Object.hasOwn(owner, 'toJSON'))
-        return (rule && !useMemo ? (readLive ??= propertyReads(true).once) : readOnce)(
+      const descriptor: { get?: () => unknown } | undefined = Object.getOwnPropertyDescriptor(
+        owner,
+        'toJSON',
+      );
+      if (descriptor) {
+        const get = !types.isProxy(value) && !types.isProxy(owner) && descriptor.get;
+        if (rule && get) {
+          const report = reportOf();
+          const observed =
+            nonSerializers?.get(value) ??
+            (report && capturedNonSerializers.get(report)?.get(value));
+          if (observed?.deref() === get) return undefined;
+        }
+        const serializer = (rule && !useMemo ? (readLive ??= propertyReads(true).once) : readOnce)(
           value,
           'toJSON',
           () => (value as { toJSON?: unknown }).toJSON,
         );
+        if (!rule && get && typeof serializer !== 'function')
+          nonSerializers?.set(value, new WeakRef(get));
+        return serializer;
+      }
       owner = Object.getPrototypeOf(owner) as object | null;
     }
     return undefined;
@@ -378,6 +425,8 @@ export function captureValue<T = unknown>(
     return out;
   };
   const remember = (value: object, output: Resolved): void => {
+    if (!rule && getterReads?.has(value) && !Array.isArray(value))
+      getterCopies?.set(value, output.value);
     if (!cut.has(value)) (rule ? live : memo).set(value, output);
   };
   const spent = (): boolean => {
@@ -438,7 +487,8 @@ export function captureValue<T = unknown>(
       return { value, json: value };
     }
     if (running.has(value)) return { value: null, json: null };
-    if (path.has(value) || depth >= 64) {
+    if (path.has(value) || depth >= MAX_DEPTH) {
+      if (!rule && depth >= MAX_DEPTH) depthCuts?.add(value);
       if (rule?.cuts) for (const open of path) rule.cuts.add(open);
       return { value: undefined, json: undefined, invalid: true };
     }
@@ -446,6 +496,7 @@ export function captureValue<T = unknown>(
     ignoreAlias ||= !!(parent && rule?.changedEntry?.(parent, key));
     const alias = aliases?.get(value);
     const seed = rule?.seeds?.has(value) ? rule.seeds : undefined;
+    const report = reportOf();
     const saved =
       captured instanceof WeakMap && captured.has(value)
         ? captured
@@ -456,6 +507,12 @@ export function captureValue<T = unknown>(
       memo.get(value) ??
       (ignoreAlias ? undefined : alias) ??
       (saved && { value: saved.get(value), json: saved.get(value) });
+    if (
+      rule &&
+      !prior &&
+      (depthCuts?.has(value) || (report && capturedDepthCuts.get(report)?.has(value)))
+    )
+      return { value: undefined, json: undefined, invalid: true };
     const replacement = rule?.replacement?.(value);
     if (replacement) return { value: replacement.value, json: replacement.value };
     if (seeded && types.isProxy(value) && !prior)
@@ -513,6 +570,9 @@ export function captureValue<T = unknown>(
       return delivered ? place(previous) : previous;
     }
     const entries = plain ? rule?.entries?.(value) : undefined;
+    const reuseGetters = rule !== undefined && (plain === true || !rule.useLive);
+    const observedGetters = reuseGetters && report && capturedGetters.get(report)?.get(value);
+    const currentGetters = reuseGetters && getterReads?.get(value);
     const read = (key: string | number): unknown => {
       const entry = entries?.get(String(key));
       if (entry === ruleAccessor && delivered && !delivered.sameCapture) {
@@ -521,13 +581,17 @@ export function captureValue<T = unknown>(
           ? (target as Record<string | number, unknown>)[key]
           : undefined;
       }
-      return entries && entry !== ruleAccessor
-        ? entry
-        : (plain ? (readLive ??= propertyReads(true).once) : readOnce)(
-            value,
-            key,
-            () => (value as Record<string | number, unknown>)[key],
-          );
+      if (entries && entry !== ruleAccessor) return entry;
+      const current = currentGetters ? currentGetters.get(key) : undefined;
+      const observed = current ?? (observedGetters ? observedGetters.get(key) : undefined);
+      if (observed) {
+        const getter = observed.get.deref();
+        if (getter && Object.getOwnPropertyDescriptor(value, key)?.get === getter)
+          return current ? capturedGetterValue(value, key, current.value) : observed.value;
+      }
+      const readValue = () => (value as Record<string | number, unknown>)[key];
+      if (!rule) return readReported(value, key, readValue);
+      return (plain ? (readLive ??= propertyReads(true).once) : readOnce)(value, key, readValue);
     };
     path.add(value);
     try {
@@ -619,6 +683,7 @@ export function captureValue<T = unknown>(
         const json: unknown[] = [];
         const normal: unknown[] = [];
         const add = (item: unknown, index: number): void => {
+          if (item === omittedGetterItem) return;
           const resolved = walk(
             item,
             String(index),
@@ -629,6 +694,10 @@ export function captureValue<T = unknown>(
             seeded || (plain && !!prior),
             ignoreAlias,
           );
+          const getter = !rule && getterReads?.get(value)?.get(index);
+          if (getter)
+            getter.value =
+              resolved.value === undefined && resolved.invalid ? omittedGetterItem : resolved.value;
           invalid ||= resolved.invalid === true;
           json.push(resolved.json ?? null);
           if (resolved.value !== undefined || !resolved.invalid)
@@ -823,6 +892,17 @@ export function captureValue<T = unknown>(
       }
     },
   };
+  function capturedGetterValue(owner: object, key: string | number, value: unknown): unknown {
+    const shared = (detached ??= new Map<object, unknown>());
+    if (!Array.isArray(owner)) {
+      const record = stripShared(getterCopies?.get(owner), shared);
+      return record !== null && typeof record === 'object' && Object.hasOwn(record, key)
+        ? (record as Record<string | number, unknown>)[key]
+        : undefined;
+    }
+    const stripped = stripShared(value, shared);
+    return stripped === undefined && value !== undefined ? omittedGetterItem : stripped;
+  }
   try {
     const resolved = resolve(value);
     return detach(
@@ -832,7 +912,7 @@ export function captureValue<T = unknown>(
     if (remembered) {
       // One pass: each distinct container is stripped once and reused where it appears; consumers
       // re-walk it with their own budget and depth cap.
-      const shared = new Map<object, unknown>();
+      const shared = (detached ??= new Map<object, unknown>());
       let serialized = serializedMemoEntries.get(remembered);
       const save = (output: Resolved, key: object): void => {
         remembered.set(key, stripShared(output.value, shared));
@@ -843,6 +923,29 @@ export function captureValue<T = unknown>(
       };
       aliases?.forEach(save);
       memo.forEach(save);
+      if (depthCuts?.size) {
+        let cuts = capturedDepthCuts.get(remembered);
+        if (!cuts) capturedDepthCuts.set(remembered, (cuts = new WeakSet()));
+        for (const source of depthCuts) if (!remembered.has(source)) cuts.add(source);
+      }
+      if (nonSerializers?.size) {
+        let saved = capturedNonSerializers.get(remembered);
+        if (!saved) capturedNonSerializers.set(remembered, (saved = new WeakMap()));
+        for (const [source, get] of nonSerializers) saved.set(source, get);
+      }
+      if (getterReads?.size) {
+        let getters = capturedGetters.get(remembered);
+        if (!getters) capturedGetters.set(remembered, (getters = new WeakMap()));
+        for (const [owner, reads] of getterReads) {
+          let previous = getters.get(owner);
+          if (!previous) getters.set(owner, (previous = new Map<string | number, GetterRead>()));
+          for (const [key, entry] of reads)
+            previous.set(key, {
+              get: entry.get,
+              value: capturedGetterValue(owner, key, entry.value),
+            });
+        }
+      }
     }
     memo.clear();
     path.clear();
