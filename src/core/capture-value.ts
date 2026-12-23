@@ -41,6 +41,7 @@ export type ResolveRule = (
 ) => unknown;
 
 const serializedMemoEntries = new WeakMap<WeakMap<object, unknown>, WeakSet<object>>();
+const serializerFailures = new WeakMap<WeakMap<object, unknown>, WeakSet<object>>();
 interface GetterRead {
   get: WeakRef<() => unknown>;
   value: unknown;
@@ -382,8 +383,14 @@ export function captureValue<T = unknown>(
   const cut = new Set<object>();
   const dumped = new Map<object, unknown>();
   const reportOf = () => rule?.seeds ?? (captured instanceof WeakMap ? captured : undefined);
+  let failedSerializers = remembered && serializerFailures.get(remembered);
+  const markSerializerFailed = (value: object): void => {
+    if (!remembered) return;
+    if (!failedSerializers) serializerFailures.set(remembered, (failedSerializers = new WeakSet()));
+    failedSerializers.add(value);
+  };
   // The `toJSON` capture would call on `value`: own or inherited.
-  const findSerializer = (value: object, useMemo = false): unknown => {
+  const serializerOf = (value: object, useMemo: boolean): unknown => {
     for (let owner: object | null = value; owner && owner !== Object.prototype;) {
       const descriptor: { get?: () => unknown } | undefined = Object.getOwnPropertyDescriptor(
         owner,
@@ -411,6 +418,15 @@ export function captureValue<T = unknown>(
     }
     return undefined;
   };
+  const findSerializer = (value: object, useMemo = false): unknown => {
+    if (failedSerializers?.has(value)) throw new Error('App serializer already failed');
+    try {
+      return serializerOf(value, useMemo);
+    } catch (error) {
+      markSerializerFailed(value);
+      throw error;
+    }
+  };
   // What a serializer returns, called at most once per report however many passes need it.
   const outputOf = (
     value: object,
@@ -422,6 +438,7 @@ export function captureValue<T = unknown>(
       try {
         dumped.set(value, serializer?.call(receiver, key));
       } catch (error) {
+        markSerializerFailed(value);
         dumped.set(value, new Threw(error));
       }
     }
@@ -650,6 +667,7 @@ export function captureValue<T = unknown>(
             rule = liveRule;
           }
         } catch {
+          markSerializerFailed(value);
           output = { value: null, json: null };
         } finally {
           running.delete(value);

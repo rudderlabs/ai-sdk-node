@@ -423,7 +423,7 @@ describe.each(
     expect(properties?.pick).toEqual({ id: 7 });
   });
 
-  it('only omits the withheld list child, not its wrapper', async () => {
+  it('keeps an unchanged list child selected outside its original list', async () => {
     const { properties } = await mcpToolCall({
       ...cell,
       handler: () => ({
@@ -435,8 +435,8 @@ describe.each(
         list: [result.id, result.rows[0]],
       }),
     });
-    expect(properties?.pick).toEqual({ id: 1 });
-    expect(properties?.list).toEqual([1]);
+    expect(properties?.pick).toEqual({ id: 1, row: { label: 'PUBLIC' } });
+    expect(properties?.list).toEqual([1, { label: 'PUBLIC' }]);
   });
 
   it('uses main’s capture for a value reached through a getter', async () => {

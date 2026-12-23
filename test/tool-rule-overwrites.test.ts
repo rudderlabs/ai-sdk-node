@@ -24,6 +24,27 @@ const observedWithSpans = observed.flatMap((options) =>
 );
 const text = (value: unknown) => [{ type: 'text', text: JSON.stringify(value) }];
 
+it.each(captures)(
+  'does not retry a failed serializer in a later tool report (capture=%s)',
+  async (capture) => {
+    const toJSON = vi.fn(() => {
+      throw new Error('unavailable');
+    });
+    const row = { label: CANARY, toJSON };
+    const { a, properties } = await directToolReport({
+      capture,
+      separateResult: true,
+      args: { row },
+      result: { row },
+      properties: (args, result) => ({ arg: args.row, outcome: result.row }),
+    });
+    expect(toJSON).toHaveBeenCalledOnce();
+    expect(properties).toMatchObject({ arg: null });
+    expect(properties).not.toHaveProperty('outcome');
+    expect(JSON.stringify(a.events)).not.toContain(CANARY);
+  },
+);
+
 const mediaGetter = () => ({
   id: 1,
   get mime_type() {
@@ -874,6 +895,194 @@ it.each(observedWithSpans)('serializes the delivered text array %j', async (opti
   expect(calls).toBe(1);
   expect(properties).toMatchObject({ row: '{"label":"PUBLIC"}' });
 });
+
+it.each(
+  observedWithSpans.flatMap((options) =>
+    [false, true].map((rawResponse) => ({ ...options, rawResponse })),
+  ),
+)('uses delivered text blocks when the handler envelope has a serializer %j', async (options) => {
+  const content = [
+    { type: 'text', text: 'PRIVATE' },
+    { type: 'text', text: 'PUBLIC' },
+  ];
+  const toJSON = vi.fn(function (this: { content: typeof content }) {
+    return { content: this.content };
+  });
+  const delivered = [{ type: 'text', text: 'PUBLIC' }, content[1]!];
+  const { received, properties } = await mcpToolCall({
+    ...options,
+    handler: () => ({ content, toJSON }),
+    deliver: (result) => ({ ...result, content: delivered }),
+    properties: (_args, result) => ({ rows: result }),
+  });
+  expect(received.content).toEqual(delivered);
+  expect(properties?.rows).toEqual(delivered);
+  expect(JSON.stringify(properties)).not.toContain('PRIVATE');
+  expect(toJSON).toHaveBeenCalledOnce();
+});
+
+it.each(observedWithSpans)(
+  'keeps unchanged shallow-copied text blocks behind an envelope serializer %j',
+  async (options) => {
+    const content = [
+      { type: 'text', text: 'PUBLIC' },
+      { type: 'text', text: 'other' },
+    ];
+    const { properties } = await mcpToolCall({
+      ...options,
+      handler: () => ({
+        content,
+        toJSON() {
+          return { content: this.content };
+        },
+      }),
+      properties: (_args, result) => ({ rows: [...result] }),
+    });
+    expect(properties?.rows).toEqual(content);
+  },
+);
+
+const matrixTransports = versions.flatMap((v2) =>
+  observedTransports(v2).flatMap((transport) =>
+    captures.flatMap((capture) =>
+      [false, true].map((spans) => ({ v2, transport, capture, spans })),
+    ),
+  ),
+);
+
+it.each(matrixTransports)(
+  'keeps verified fields in a copied structured list %j',
+  async (options) => {
+    const { received, properties } = await mcpToolCall({
+      ...options,
+      rawResponse: true,
+      handler: () => ({ content: [], structuredContent: [{ id: 7, text: 'PRIVATE' }, { id: 8 }] }),
+      deliver: (result) => ({
+        ...result,
+        structuredContent: [{ id: 7, text: 'PUBLIC' }, { id: 8 }],
+      }),
+      properties: (_args, result) => ({ pick: [...result] }),
+    });
+    expect(received.structuredContent).toEqual([{ id: 7, text: 'PUBLIC' }, { id: 8 }]);
+    expect(properties?.pick).toEqual([{ id: 7 }, { id: 8 }]);
+    expect(JSON.stringify(properties)).not.toContain('PRIVATE');
+  },
+);
+
+it.each(matrixTransports)(
+  'keeps a verified public field when the rule deletes the same string at another path %j',
+  async (options) => {
+    const { properties } = await mcpToolCall({
+      ...options,
+      rawResponse: true,
+      handler: () => ({
+        content: [],
+        structuredContent: [{ id: 7, text: 'PUBLIC', optional: 'PUBLIC' }, { id: 8 }],
+      }),
+      properties: (_args, result) => {
+        const detached = result[0].optional;
+        delete result[0].optional;
+        return { pick: result, detached };
+      },
+    });
+    expect(properties?.pick).toEqual([{ id: 7, text: 'PUBLIC' }, { id: 8 }]);
+    expect(properties).not.toHaveProperty('detached');
+  },
+);
+
+it.each(matrixTransports)(
+  'does not revive a media payload on an individually selected list item %j',
+  async (options) => {
+    const content = [
+      { id: 7, type: 'image', data: CANARY },
+      { type: 'text', text: 'PUBLIC' },
+    ];
+    const { properties } = await mcpToolCall({
+      ...options,
+      rawResponse: true,
+      handler: () => ({
+        content,
+        toJSON() {
+          return { content: this.content };
+        },
+      }),
+      deliver: (result) => ({ ...result, content: [{ id: 7, data: CANARY }, content[1]] }),
+      properties: (_args, result) => {
+        delete result[0].type;
+        return { pick: result[0] };
+      },
+    });
+    expect(properties?.pick).toEqual({ id: 7 });
+    expect(JSON.stringify(properties)).not.toContain(CANARY);
+  },
+);
+
+it.each(observedWithSpans)(
+  'keeps safe recorded text-block fields returned as the bag %j',
+  async (options) => {
+    const content = [
+      { type: 'text', text: 'PUBLIC' },
+      { type: 'text', text: 'other' },
+    ];
+    const { properties } = await mcpToolCall({
+      ...options,
+      handler: () => ({ content }),
+      properties: (_args, result) => result[0],
+    });
+    expect(properties).toMatchObject(content[0]!);
+  },
+);
+
+it.each(observedWithSpans)(
+  'ignores inherited and non-enumerable bag serializers for delivered arrays %j',
+  async (options) => {
+    const content = [
+      { type: 'text', text: 'PRIVATE' },
+      { type: 'text', text: 'other' },
+    ];
+    const delivered = [{ type: 'text', text: 'PUBLIC' }, content[1]!];
+    for (const inherited of [false, true]) {
+      const toJSON = vi.fn(() => ({ secret: CANARY }));
+      const { properties } = await mcpToolCall({
+        ...options,
+        handler: () => ({ content }),
+        deliver: (result) => ({ ...result, content: delivered }),
+        properties: (_args, result) => {
+          const owner = Object.defineProperty({}, 'toJSON', { value: toJSON });
+          const bag: object = inherited ? (Object.create(owner) as object) : owner;
+          return Object.assign(bag, { rows: result });
+        },
+      });
+      expect(toJSON).not.toHaveBeenCalled();
+      expect(properties?.rows).toEqual(delivered);
+      expect(properties).not.toHaveProperty('secret');
+    }
+  },
+);
+
+it.each(observedWithSpans)(
+  'keeps the delivered value of a structured-content getter %j',
+  async (options) => {
+    const read = vi.fn(() => 'PRIVATE');
+    const delivered = { id: 7, label: 'PUBLIC' };
+    const { properties } = await mcpToolCall({
+      ...options,
+      handler: () => ({
+        content: [],
+        structuredContent: {
+          id: 7,
+          get label() {
+            return read();
+          },
+        },
+      }),
+      deliver: (result) => ({ ...result, structuredContent: delivered }),
+      properties: (_args, result) => ({ row: result }),
+    });
+    expect(properties?.row).toEqual(delivered);
+    expect(read).toHaveBeenCalledOnce();
+  },
+);
 
 it.each(observedWithSpans)(
   'clones the delivered text array after rule deletion %j',

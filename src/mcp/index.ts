@@ -2345,10 +2345,29 @@ class Connection {
       if (handler && observed) {
         if (placable) {
           let projected: { value: unknown } | undefined;
-          const deliveredProjection = (): unknown =>
-            (projected ??= {
-              value: observed.result.structuredContent ?? toolResultValue(observed.result.content),
-            }).value;
+          const deliveredProjection = (): unknown => {
+            if (projected) return projected.value;
+            const result = observed.result;
+            if (observed.serialized === undefined) {
+              projected = { value: undefined };
+              if (types.isProxy(result)) return undefined;
+              const prototype: unknown = Object.getPrototypeOf(result);
+              if (prototype !== Object.prototype && prototype !== null) return undefined;
+              const structured = Object.getOwnPropertyDescriptor(result, 'structuredContent');
+              if (structured && !('value' in structured)) return undefined;
+              const content = Object.getOwnPropertyDescriptor(result, 'content');
+              const value: unknown = structured?.value ?? content?.value;
+              if (!Array.isArray(value)) return undefined;
+              const copy = completionCopy({ value });
+              if (copy) {
+                projected.value =
+                  structured?.value != null ? copy.value : toolResultValue(copy.value);
+              }
+              return projected.value;
+            }
+            projected = { value: result.structuredContent ?? toolResultValue(result.content) };
+            return projected.value;
+          };
           resolved = captureValue(
             undefined,
             (_unused, _resolve, _size, _failed, _top, resolveRule) =>
