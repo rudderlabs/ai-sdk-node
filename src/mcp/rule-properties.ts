@@ -1,4 +1,4 @@
-import { isDeepStrictEqual, types } from 'node:util';
+import { types } from 'node:util';
 import { type ResolveRule } from '../core/capture-value.js';
 import {
   Budget,
@@ -18,6 +18,11 @@ interface RecordEntry {
   ambiguous: boolean;
   before: Map<string, unknown>;
   after?: Map<string, unknown> | null;
+}
+
+class Identity {
+  record?: RecordEntry;
+  opaque?: { path: Path; underList: boolean } | null;
 }
 
 function sameJson(left: unknown, right: unknown): boolean {
@@ -74,16 +79,39 @@ function entries(
 }
 
 export function recordHandler(result: unknown, value: unknown, projection: boolean) {
-  const records = new WeakMap<object, RecordEntry>();
-  const opaque = new WeakMap<object, { path: Path; underList: boolean } | null>();
-  const serializers = new WeakMap<object, PropertyDescriptor>();
-  const aliases: object[] = [];
+  const textArray = projection && Array.isArray(value);
+  const projectionPath = ['projection'];
+  const identities = new WeakMap<object, Identity>();
+  const recordOf = (source: object): RecordEntry | undefined => identities.get(source)?.record;
+  const tokenOf = (entry: object): Identity => {
+    let token = identities.get(entry);
+    if (!token) identities.set(entry, (token = new Identity()));
+    return token;
+  };
+  const identity = (entry: unknown): unknown => {
+    if ((entry === null || typeof entry !== 'object') && typeof entry !== 'function') return entry;
+    return tokenOf(entry);
+  };
+  const descriptorIdentity = (
+    descriptor: Omit<PropertyDescriptor, 'get' | 'set'> & { get?: unknown; set?: unknown },
+  ): unknown[] => [
+    descriptor.configurable,
+    descriptor.enumerable,
+    descriptor.writable,
+    identity(descriptor.value),
+    identity(descriptor.get),
+    identity(descriptor.set),
+  ];
+  const serializers = new WeakMap<object, unknown[]>();
+  const aliases: Identity[] = [];
   const budget = new Budget();
+  const handlerStrings = new Set<string>();
   let incomplete = false;
   const visit = (source: unknown, path: Path, underList: boolean): void => {
     if (!plainRuleValue(source)) {
       if (source !== null && typeof source === 'object') {
-        opaque.set(source, opaque.has(source) ? null : { path, underList });
+        const token = tokenOf(source);
+        token.opaque = token.opaque === undefined ? { path, underList } : null;
         const descriptor = ruleSerializer(source);
         if (
           descriptor &&
@@ -91,42 +119,44 @@ export function recordHandler(result: unknown, value: unknown, projection: boole
             (typeof descriptor.value === 'function' &&
               !(types.isDate(source) && descriptor.value === Date.prototype.toJSON)))
         )
-          serializers.set(source, descriptor);
+          serializers.set(source, descriptorIdentity(descriptor));
       }
       return;
     }
-    const previous = records.get(source);
+    const token = tokenOf(source);
+    const previous = token.record;
     if (previous) {
-      aliases.push(source);
+      aliases.push(token);
       return;
     }
     if (path.length >= MAX_DEPTH) {
       budget.cut = true;
       return;
     }
-    const before = entries(source, budget, path.length === 1 && path[0] === 'result', () => {
+    const children = entries(source, budget, path.length === 1 && path[0] === 'result', () => {
       incomplete = true;
     });
-    records.set(source, { path, underList, before, ambiguous: false });
-    for (const [key, child] of before) {
+    const before = new Map<string, unknown>();
+    token.record = { path, underList, before, ambiguous: false };
+    for (const [key, child] of children) {
+      before.set(key, identity(child));
+      if (typeof child === 'string') handlerStrings.add(child);
       if (budget.cut) break;
       visit(child, [...path, key], underList || Array.isArray(source));
     }
   };
   visit(result, ['result'], false);
-  if (projection && !budget.cut) visit(value, ['projection'], false);
+  if (projection && !budget.cut) visit(value, projectionPath, false);
   const markAlias = (source: unknown): void => {
-    if (source === null || typeof source !== 'object') return;
-    if (opaque.has(source)) opaque.set(source, null);
-    const record = records.get(source);
+    if (!(source instanceof Identity)) return;
+    if (source.opaque !== undefined) source.opaque = null;
+    const record = source.record;
     if (!record || record.ambiguous) return;
     record.ambiguous = true;
     for (const child of record.before.values()) markAlias(child);
   };
   for (const source of aliases) markAlias(source);
   aliases.length = 0;
-  // Every string the record holds, gathered after the rule ran (the string guard in capture()).
-  const handlerStrings = new Set<string>();
 
   return {
     freeze(): boolean {
@@ -134,15 +164,12 @@ export function recordHandler(result: unknown, value: unknown, projection: boole
       const afterBudget = new Budget();
       const save = (source: unknown): void => {
         if (source === null || typeof source !== 'object' || afterBudget.cut) return;
-        const record = records.get(source);
+        const record = recordOf(source);
         if (!record || record.after !== undefined) return;
         record.after = plainRuleValue(source)
           ? entries(source, afterBudget, record.path.length === 1 && record.path[0] === 'result')
           : null;
-        for (const child of record.before.values()) {
-          if (typeof child === 'string') handlerStrings.add(child);
-          else save(child);
-        }
+        for (const child of record.after?.values() ?? []) save(child);
       };
       save(result);
       if (projection) save(value);
@@ -158,6 +185,9 @@ export function recordHandler(result: unknown, value: unknown, projection: boole
       serialized: boolean | undefined,
       deliveredProjection: () => unknown,
     ): unknown {
+      if (textArray && types.isProxy(extra)) return undefined;
+      const serializer = textArray ? ruleSerializer(extra) : undefined;
+      if (serializer && !('value' in serializer)) return undefined;
       const sources = new WeakMap<object, { source: object; delivered?: unknown }>();
       const scalarSources = new WeakMap<object, Map<string, unknown>>();
       const cuts = new WeakSet<object>();
@@ -176,60 +206,116 @@ export function recordHandler(result: unknown, value: unknown, projection: boole
         return root;
       };
       const reached = new Set<object>();
-      const live = stripBinary(
-        resolve(extra, {
-          sources,
-          scalarSources,
-          cuts,
-          entries: (source) => records.get(source)?.after ?? undefined,
-          useLive: (source) => records.has(source) || !wireAliases.has(source),
-          serializerMemo: (source) => {
-            if (serialized && wireAliases.has(source) && records.get(source)?.after === null)
-              return 'only';
-            if (!serializers.has(source)) return undefined;
-            const current =
-              serialized === false && !wireAliases.has(source) && ruleSerializer(source);
-            return current && isDeepStrictEqual(current, serializers.get(source))
-              ? 'reuse'
-              : 'only';
-          },
-          changedEntry: (parent, key) => {
-            const record = records.get(parent);
-            return (
-              !!record?.after?.has(key) &&
-              (!record.before.has(key) || !Object.is(record.before.get(key), record.after.get(key)))
-            );
-          },
-          delivered: (source, budget, depth, canSerialize) => {
-            if (records.has(source)) reached.add(source);
-            const placement = records.get(source) ?? (canSerialize && opaque.get(source));
-            if (!canSerialize && !records.has(source)) return undefined;
-            if (!placement) return opaque.has(source) ? { value: undefined } : undefined;
-            const { path } = placement;
-            if (serialized === undefined)
-              return serializers.has(source) &&
-                path[0] === 'result' &&
-                at(wireResult, path.slice(1)) === source
-                ? { value: undefined, sameCapture: true }
-                : { value: undefined };
-            const root = deliveredRoot(path[0] === 'projection');
-            const relative = path.slice(1);
-            const kept = at(root.captured, relative);
-            const value = captureDelivered(at(root.raw, relative), budget, depth);
-            return {
-              value:
-                kept === undefined || (budget.cut && Array.isArray(value))
-                  ? undefined
-                  : stripBinary(value),
-            };
-          },
-        }),
-        undefined,
-        undefined,
-        origins,
-      );
-      if (!isObject(live)) return live;
+      const captureLive = () =>
+        stripBinary(
+          resolve(extra, {
+            sources,
+            scalarSources,
+            cuts,
+            entries: (source) => recordOf(source)?.after ?? undefined,
+            useLive: (source) => !!recordOf(source) || !wireAliases.has(source),
+            serializerMemo: (source) => {
+              if (serialized && wireAliases.has(source) && recordOf(source)?.after === null)
+                return 'only';
+              const prior = serializers.get(source);
+              if (!prior) return undefined;
+              const current =
+                serialized === false && !wireAliases.has(source) && ruleSerializer(source);
+              return current &&
+                descriptorIdentity(current).every((entry, index) => Object.is(entry, prior[index]))
+                ? 'reuse'
+                : 'only';
+            },
+            serializerReceiver: (source, captureEntry) => {
+              if (!textArray || source !== extra) return source;
+              if (!Object.getOwnPropertyDescriptor(source, 'toJSON')?.enumerable) return undefined;
+              const receiver: Array<[string, unknown]> = [];
+              const projected = Symbol();
+              let merged: unknown = withheld;
+              for (const key of Object.keys(source)) {
+                const descriptor = Object.getOwnPropertyDescriptor(source, key);
+                if (!descriptor || !('value' in descriptor)) return undefined;
+                const property: unknown = descriptor.value;
+                if (!Array.isArray(property) || recordOf(property)?.path !== projectionPath) {
+                  receiver.push([key, property]);
+                  continue;
+                }
+                if (merged === withheld) {
+                  if (!verifiable(property)) return undefined;
+                  const node = stripBinary(
+                    captureEntry(key, property),
+                    undefined,
+                    undefined,
+                    origins,
+                  );
+                  const captured = provenance(node);
+                  if (captured?.source !== property || !('delivered' in captured)) return undefined;
+                  merged = intersect(node, property, captured.delivered, false);
+                  if (merged === withheld) return undefined;
+                }
+                receiver.push([key, projected]);
+              }
+              if (merged === withheld) return Object.fromEntries(receiver);
+              const detached = guard(merged, blockedStrings());
+              return Object.fromEntries(
+                receiver.map(([key, value]) => [key, value === projected ? detached : value]),
+              );
+            },
+            changedEntry: (parent, key) => {
+              const record = recordOf(parent);
+              return (
+                !!record?.after?.has(key) &&
+                (!record.before.has(key) ||
+                  !Object.is(record.before.get(key), identity(record.after.get(key))))
+              );
+            },
+            delivered: (source, budget, depth, canSerialize) => {
+              const record = recordOf(source);
+              if (record) reached.add(source);
+              const opaque = identities.get(source)?.opaque;
+              const placement = record ?? (canSerialize && opaque);
+              if (!canSerialize && !record) return undefined;
+              if (!placement) return opaque !== undefined ? { value: undefined } : undefined;
+              const { path } = placement;
+              if (serialized === undefined)
+                return serializers.has(source) &&
+                  path[0] === 'result' &&
+                  at(wireResult, path.slice(1)) === source
+                  ? { value: undefined, sameCapture: true }
+                  : { value: undefined };
+              const root = deliveredRoot(path[0] === 'projection');
+              const relative = path.slice(1);
+              const kept = at(root.captured, relative);
+              const value = captureDelivered(at(root.raw, relative), budget, depth);
+              return {
+                value:
+                  kept === undefined || (budget.cut && Array.isArray(value))
+                    ? undefined
+                    : stripBinary(value),
+              };
+            },
+          }),
+          undefined,
+          undefined,
+          origins,
+        );
       const withheld = Symbol('withheld rule property');
+      const verifiable = (source: object): boolean => {
+        const record = recordOf(source);
+        if (!record?.after || record.ambiguous || !plainRuleValue(source)) return false;
+        for (const [key, entry] of record.after) {
+          if (entry !== null && typeof entry === 'object') {
+            if (record.before.get(key) !== identity(entry) || !verifiable(entry)) return false;
+          } else if (
+            typeof entry === 'function' ||
+            typeof entry === 'symbol' ||
+            typeof entry === 'bigint'
+          ) {
+            return false;
+          }
+        }
+        return true;
+      };
       const provenance = (node: unknown) =>
         node !== null && typeof node === 'object'
           ? sources.get(origins.get(node) ?? node)
@@ -240,9 +326,14 @@ export function recordHandler(result: unknown, value: unknown, projection: boole
         target: unknown,
         inList: boolean,
       ): unknown => {
-        const record = records.get(source);
+        const record = recordOf(source);
         if (record?.ambiguous || (record?.underList && !inList)) return withheld;
-        if (serialized !== undefined && !record && !inList && opaque.get(source)?.underList)
+        if (
+          serialized !== undefined &&
+          !record &&
+          !inList &&
+          identities.get(source)?.opaque?.underList
+        )
           return withheld;
         const afterEntries = record?.after;
         if (!record || !afterEntries)
@@ -250,18 +341,19 @@ export function recordHandler(result: unknown, value: unknown, projection: boole
         const item = (key: string, entry: unknown, delivered: unknown): unknown => {
           const before = record.before.get(key);
           const after = afterEntries.get(key);
-          if (before !== null && typeof before === 'object') {
-            const child = records.get(before);
+          if (before instanceof Identity) {
+            const child = before.record;
             const captured = provenance(entry);
             if (
-              before === after &&
-              captured?.source === before &&
+              captured &&
+              before === identity(after) &&
+              captured.source === after &&
               child?.after &&
               child.path.length === record.path.length + 1 &&
               child.path.at(-1) === key &&
               record.path.every((part, index) => child.path[index] === part)
             )
-              return intersect(entry, before, delivered, inList || Array.isArray(node));
+              return intersect(entry, captured.source, delivered, inList || Array.isArray(node));
           } else if (
             record.before.has(key) &&
             Object.is(before, after) &&
@@ -331,51 +423,58 @@ export function recordHandler(result: unknown, value: unknown, projection: boole
         );
         return Object.fromEntries(children.filter(([, entry]) => entry !== withheld));
       };
-      const output = rewrite(live, true);
-      if (output === withheld) return undefined;
       // String guard: a handler string the client received nowhere, or one the rule deleted or
       // changed in a handler container it returned, is left out wherever the output holds it.
-      const blocked = new Set<string>();
-      if (handlerStrings.size) {
-        const received = new Set<string>();
-        const gather = (node: unknown): void => {
-          if (typeof node === 'string') received.add(node);
-          else if (node !== null && typeof node === 'object')
-            for (const child of Object.values(node)) gather(child);
+      const blockedStrings = (): Set<string> => {
+        const blocked = new Set<string>();
+        if (handlerStrings.size) {
+          const received = new Set<string>();
+          const gather = (node: unknown): void => {
+            if (typeof node === 'string') received.add(node);
+            else if (node !== null && typeof node === 'object')
+              for (const child of Object.values(node)) gather(child);
+          };
+          // A live in-memory reply the SDK couldn't snapshot has no delivered copy: nothing was received.
+          if (serialized !== undefined) {
+            gather(deliveredRoot(false).captured);
+            if (projection) gather(deliveredRoot(true).captured);
+          }
+          for (const text of handlerStrings) if (!received.has(text)) blocked.add(text);
+        }
+        const seen = new Set<object>();
+        const removed = (entry: unknown): void => {
+          if (typeof entry === 'string') blocked.add(entry);
+          else if (entry instanceof Identity && !seen.has(entry)) {
+            seen.add(entry);
+            for (const child of entry.record?.before.values() ?? []) removed(child);
+          }
         };
-        // A live in-memory reply the SDK couldn't snapshot has no delivered copy: nothing was received.
-        if (serialized !== undefined) {
-          gather(deliveredRoot(false).captured);
-          if (projection) gather(deliveredRoot(true).captured);
+        for (const source of reached) {
+          const record = recordOf(source);
+          if (record?.after)
+            for (const [key, entry] of record.before)
+              if (!record.after.has(key) || !Object.is(identity(record.after.get(key)), entry))
+                removed(entry);
         }
-        for (const text of handlerStrings) if (!received.has(text)) blocked.add(text);
-      }
-      const seen = new Set<object>();
-      const removed = (entry: unknown): void => {
-        if (typeof entry === 'string') blocked.add(entry);
-        else if (entry !== null && typeof entry === 'object' && !seen.has(entry)) {
-          seen.add(entry);
-          for (const child of records.get(entry)?.before.values() ?? []) removed(child);
-        }
+        return blocked;
       };
-      for (const source of reached) {
-        const record = records.get(source);
-        if (record?.after)
-          for (const [key, entry] of record.before)
-            if (!record.after.has(key) || !Object.is(record.after.get(key), entry)) removed(entry);
-      }
-      if (!blocked.size) return output;
-      const guard = (node: unknown): unknown => {
+      const guard = (node: unknown, blocked: Set<string>): unknown => {
         if (typeof node === 'string') return blocked.has(node) ? withheld : node;
         if (node === null || typeof node !== 'object') return node;
-        if (Array.isArray(node)) return node.map(guard).filter((entry) => entry !== withheld);
+        if (Array.isArray(node))
+          return node.map((entry) => guard(entry, blocked)).filter((entry) => entry !== withheld);
         return Object.fromEntries(
           Object.entries(node)
-            .map(([key, entry]) => [key, guard(entry)] as const)
+            .map(([key, entry]) => [key, guard(entry, blocked)] as const)
             .filter(([, entry]) => entry !== withheld),
         );
       };
-      return guard(output);
+      const live = captureLive();
+      if (!isObject(live)) return live;
+      const output = rewrite(live, true);
+      if (output === withheld) return undefined;
+      const blocked = blockedStrings();
+      return blocked.size ? guard(output, blocked) : output;
     },
   };
 }

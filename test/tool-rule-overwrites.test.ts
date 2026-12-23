@@ -19,6 +19,9 @@ const observed = versions.flatMap((v2) =>
     ),
   ),
 );
+const observedWithSpans = observed.flatMap((options) =>
+  [false, true].map((spans) => ({ ...options, spans })),
+);
 const text = (value: unknown) => [{ type: 'text', text: JSON.stringify(value) }];
 
 const mediaGetter = () => ({
@@ -841,8 +844,7 @@ it.each(observed)('reviewer threads and text-array serializer %j', async (option
       },
     });
     expect(received.content).toEqual(text(delivered));
-    // The handler-only label reached the client nowhere: the string guard leaves it out.
-    if (kind === 'getter') expect(properties?.rows).toEqual([{}]);
+    if (kind === 'getter') expect(properties).not.toHaveProperty('rows');
     else if (kind === 'sibling') {
       expect(properties).not.toHaveProperty('rows');
       expect(properties?.picked).toEqual({ label: 'serializer-side-effect' });
@@ -850,6 +852,59 @@ it.each(observed)('reviewer threads and text-array serializer %j', async (option
     }
     expect(JSON.stringify(properties), kind).not.toContain(CANARY);
   }
+});
+
+it.each(observedWithSpans)('serializes the delivered text array %j', async (options) => {
+  const toJSON = vi.fn(function (this: { rows: { label: string }[] }) {
+    return { row: JSON.stringify(this.rows[0]) };
+  });
+  const { properties } = await mcpToolCall({
+    ...options,
+    handler: () => ({ content: text([{ label: 'PRIVATE' }]) }),
+    deliver: () => ({ content: text([{ label: 'PUBLIC' }]) }),
+    properties: (_args, result) => ({ rows: result, toJSON }),
+  });
+  expect(toJSON).toHaveBeenCalledOnce();
+  expect(properties).toMatchObject({ row: '{"label":"PUBLIC"}' });
+});
+
+it.each(observedWithSpans)(
+  'clones the delivered text array after rule deletion %j',
+  async (options) => {
+    const input = [{ label: 'PRIVATE', accountId: 12345, note: CANARY }];
+    const delivered = [{ label: 'PUBLIC', accountId: 0, note: CANARY }];
+    const toJSON = vi.fn(function (this: { rows: typeof input }) {
+      return { rows: structuredClone(this.rows) };
+    });
+    const { properties } = await mcpToolCall({
+      ...options,
+      handler: () => ({ content: text(input) }),
+      deliver: () => ({ content: text(delivered) }),
+      properties: (_args, result) => {
+        delete result[0].note;
+        return { rows: result, toJSON };
+      },
+    });
+    expect(toJSON).toHaveBeenCalledOnce();
+    expect(properties?.rows).toEqual([{ label: 'PUBLIC', accountId: 0 }]);
+  },
+);
+
+it.each(observedWithSpans)('withholds an unverifiable serializer receiver %j', async (options) => {
+  const input = [{ label: 'PRIVATE', note: CANARY }];
+  const toJSON = vi.fn(function (this: { rows: typeof input }) {
+    return { row: JSON.stringify(this.rows[0]) };
+  });
+  const { a, properties } = await mcpToolCall({
+    ...options,
+    handler: () => ({ content: text(input) }),
+    deliver: () => ({ content: text([]) }),
+    properties: (_args, result) => ({ rows: result, toJSON }),
+  });
+  expect(toJSON).not.toHaveBeenCalled();
+  expect(properties).toMatchObject({ tool_name: 'lookup', tool_status: 'success' });
+  expect(properties).not.toHaveProperty('row');
+  expect(a.named('mcp_tool_called')).toHaveLength(1);
 });
 
 it.each(
@@ -951,6 +1006,34 @@ it.each(observed.filter(({ transport }) => transport === 'memory'))(
     expect(properties?.row).toEqual({ id: 1 });
     expect(properties?.image).toEqual({ mime_type: 'image/png' });
     expect(type).not.toHaveBeenCalled();
+  },
+);
+
+it.each(captures)(
+  'a rejecting gate does not keep a deleted handler child alive (capture=%s)',
+  async (capture) => {
+    const input: { child?: object } = { child: { label: CANARY } };
+    const weak = new WeakRef(input.child!);
+    let collected = false;
+    const when = vi.fn((_args, result) => {
+      delete result.child;
+      globalThis.gc?.();
+      collected = weak.deref() === undefined;
+      return false;
+    });
+    await new Promise((resolve) => setImmediate(resolve));
+    const { properties } = await mcpToolCall({
+      v2: false,
+      transport: 'memory',
+      capture,
+      rawResponse: true,
+      handler: () => ({ content: [], structuredContent: input }),
+      when,
+      properties: () => ({ unexpected: CANARY }),
+    });
+    expect(when).toHaveBeenCalledOnce();
+    expect(properties).toBeUndefined();
+    expect(collected).toBe(true);
   },
 );
 

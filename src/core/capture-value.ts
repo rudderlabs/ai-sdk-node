@@ -20,6 +20,10 @@ export interface RuleWalk {
   useLive?: (source: object) => boolean;
   changedEntry?: (parent: object, key: string) => boolean;
   serializerMemo?: (source: object) => 'reuse' | 'only' | undefined;
+  serializerReceiver?: (
+    source: object,
+    captureEntry: (key: string, value: unknown) => unknown,
+  ) => object | undefined;
   delivered?: (
     source: object,
     budget: Budget,
@@ -412,10 +416,11 @@ export function captureValue<T = unknown>(
     value: object,
     serializer: ((key: string) => unknown) | undefined,
     key: string,
+    receiver = value,
   ): unknown => {
     if (!dumped.has(value)) {
       try {
-        dumped.set(value, serializer?.call(value, key));
+        dumped.set(value, serializer?.call(receiver, key));
       } catch (error) {
         dumped.set(value, new Threw(error));
       }
@@ -618,6 +623,15 @@ export function captureValue<T = unknown>(
         return failed;
       }
       if (dispatch && (memoHit || typeof serializer === 'function')) {
+        const receiver =
+          !memoHit && rule?.serializerReceiver
+            ? rule.serializerReceiver(value, (key, entry) => {
+                if (spent()) return undefined;
+                const captured = walk(entry, key, depth + 1, true, true, value);
+                return budget.cut || captured.invalid ? undefined : captured.value;
+              })
+            : value;
+        if (!receiver) return { value: undefined, json: undefined, invalid: true };
         running.add(value);
         let output: Resolved;
         try {
@@ -626,6 +640,7 @@ export function captureValue<T = unknown>(
             value,
             serializer as ((key: string) => unknown) | undefined,
             key,
+            receiver,
           );
           const liveRule = rule;
           if (memoHit || serializerMemo) rule = undefined;

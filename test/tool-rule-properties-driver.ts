@@ -145,6 +145,7 @@ export interface McpCall {
   v2: boolean;
   transport: Transport;
   capture: boolean;
+  spans?: boolean;
   /** The tool handler's whole result. */
   handler: () => any;
   rawResponse?: boolean;
@@ -237,7 +238,9 @@ export async function mcpToolCall(call: McpCall): Promise<{
   /** The rule event's properties; undefined when it was not sent. */
   properties: Record<string, unknown> | undefined;
 }> {
-  const a = setup({ captureContent: call.capture });
+  const captureContent =
+    call.spans === undefined ? call.capture : { default: call.capture, spans: call.spans };
+  const a = setup({ captureContent });
   const Server: any = call.v2 ? Server2 : Server1;
   const server = new Server({ name: 'fixture', version: '1' }, { capabilities: { tools: {} } });
   server.setRequestHandler(call.v2 ? 'tools/list' : ListToolsRequestSchema, () => ({
@@ -256,7 +259,7 @@ export async function mcpToolCall(call: McpCall): Promise<{
   const identity = new Promise<void>((resolve) => (identified = resolve));
   wrapMcpServer(server, {
     analytics: a,
-    captureContent: call.capture,
+    captureContent,
     ...(call.ruleAfterWrite && { identify: () => identity.then(() => ({ userId: 'u' })) }),
     eventRules: {
       tools: { lookup: { event: 'looked_up', when: call.when, properties: call.properties } },
