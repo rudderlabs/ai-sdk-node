@@ -654,18 +654,23 @@ it.each(observed)('round 1: array subclasses remain opaque %j', async (options) 
 });
 
 it.each(observed)('round 1: an added list value is serialized exactly once %j', async (options) => {
-  const toJSON = vi.fn(() => 'PUBLIC');
+  let calls = 0;
   const { properties } = await mcpToolCall({
     ...options,
     handler: () => ({ content: text([0]) }),
     deliver: () => ({ content: text(['PUBLIC']) }),
     properties: (_args, result) => {
-      result[0] = { toJSON };
+      result[0] = {
+        toJSON() {
+          calls++;
+          return 'PUBLIC';
+        },
+      };
       return { pick: result };
     },
   });
   expect(properties?.pick).toEqual(['PUBLIC']);
-  expect(toJSON).toHaveBeenCalledOnce();
+  expect(calls).toBe(1);
 });
 
 it.each(memory)(
@@ -844,7 +849,7 @@ it.each(observed)('reviewer threads and text-array serializer %j', async (option
       },
     });
     expect(received.content).toEqual(text(delivered));
-    if (kind === 'getter') expect(properties).not.toHaveProperty('rows');
+    if (kind === 'getter') expect(properties?.rows).toEqual(delivered);
     else if (kind === 'sibling') {
       expect(properties).not.toHaveProperty('rows');
       expect(properties?.picked).toEqual({ label: 'serializer-side-effect' });
@@ -855,16 +860,18 @@ it.each(observed)('reviewer threads and text-array serializer %j', async (option
 });
 
 it.each(observedWithSpans)('serializes the delivered text array %j', async (options) => {
-  const toJSON = vi.fn(function (this: { rows: { label: string }[] }) {
+  let calls = 0;
+  function toJSON(this: { rows: { label: string }[] }) {
+    calls++;
     return { row: JSON.stringify(this.rows[0]) };
-  });
+  }
   const { properties } = await mcpToolCall({
     ...options,
     handler: () => ({ content: text([{ label: 'PRIVATE' }]) }),
     deliver: () => ({ content: text([{ label: 'PUBLIC' }]) }),
     properties: (_args, result) => ({ rows: result, toJSON }),
   });
-  expect(toJSON).toHaveBeenCalledOnce();
+  expect(calls).toBe(1);
   expect(properties).toMatchObject({ row: '{"label":"PUBLIC"}' });
 });
 
@@ -873,9 +880,11 @@ it.each(observedWithSpans)(
   async (options) => {
     const input = [{ label: 'PRIVATE', accountId: 12345, note: CANARY }];
     const delivered = [{ label: 'PUBLIC', accountId: 0, note: CANARY }];
-    const toJSON = vi.fn(function (this: { rows: typeof input }) {
+    let calls = 0;
+    function toJSON(this: { rows: typeof input }) {
+      calls++;
       return { rows: structuredClone(this.rows) };
-    });
+    }
     const { properties } = await mcpToolCall({
       ...options,
       handler: () => ({ content: text(input) }),
@@ -885,23 +894,25 @@ it.each(observedWithSpans)(
         return { rows: result, toJSON };
       },
     });
-    expect(toJSON).toHaveBeenCalledOnce();
+    expect(calls).toBe(1);
     expect(properties?.rows).toEqual([{ label: 'PUBLIC', accountId: 0 }]);
   },
 );
 
 it.each(observedWithSpans)('withholds an unverifiable serializer receiver %j', async (options) => {
   const input = [{ label: 'PRIVATE', note: CANARY }];
-  const toJSON = vi.fn(function (this: { rows: typeof input }) {
+  let calls = 0;
+  function toJSON(this: { rows: typeof input }) {
+    calls++;
     return { row: JSON.stringify(this.rows[0]) };
-  });
+  }
   const { a, properties } = await mcpToolCall({
     ...options,
     handler: () => ({ content: text(input) }),
     deliver: () => ({ content: text([]) }),
     properties: (_args, result) => ({ rows: result, toJSON }),
   });
-  expect(toJSON).not.toHaveBeenCalled();
+  expect(calls).toBe(0);
   expect(properties).toMatchObject({ tool_name: 'lookup', tool_status: 'success' });
   expect(properties).not.toHaveProperty('row');
   expect(a.named('mcp_tool_called')).toHaveLength(1);

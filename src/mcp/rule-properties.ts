@@ -79,7 +79,8 @@ function entries(
 }
 
 export function recordHandler(result: unknown, value: unknown, projection: boolean) {
-  const projectedList = projection && Array.isArray(value);
+  const arrayValue = Array.isArray(value);
+  const nonObjectValue = !isObject(value);
   const projectionPath = ['projection'];
   const identities = new WeakMap<object, Identity>();
   const recordOf = (source: object): RecordEntry | undefined => identities.get(source)?.record;
@@ -187,10 +188,10 @@ export function recordHandler(result: unknown, value: unknown, projection: boole
       wireResult: unknown,
       serialized: boolean | undefined,
       deliveredProjection: () => unknown,
+      hasDelivery: boolean,
     ): unknown {
-      if (projectedList && types.isProxy(extra)) return undefined;
-      const bagSerializer = projectedList && ruleSerializer(extra);
-      if (bagSerializer && !('value' in bagSerializer)) return undefined;
+      if (arrayValue && types.isProxy(extra)) return undefined;
+      if (arrayValue && hasDelivery) extra = Object.fromEntries(Object.entries(extra));
       const sources = new WeakMap<object, { source: object; delivered?: unknown }>();
       const scalarSources = new WeakMap<object, Map<string, unknown>>();
       const cuts = new WeakSet<object>();
@@ -484,7 +485,7 @@ export function recordHandler(result: unknown, value: unknown, projection: boole
             if (!descriptor) return undefined;
             descriptors.push([property, descriptor]);
             if (!('value' in descriptor)) {
-              if (projectedList && entry === extra && descriptor.enumerable) return undefined;
+              if (nonObjectValue) return undefined;
               accessor = true;
             }
             if (entry === source && property === 'toJSON' && serializers.has(source)) continue;
@@ -498,6 +499,16 @@ export function recordHandler(result: unknown, value: unknown, projection: boole
               changed = true;
             }
           }
+          const prototype = Object.getPrototypeOf(entry) as object | null;
+          if (
+            nonObjectValue &&
+            prototype &&
+            prototype !== Object.prototype &&
+            prototype !== Array.prototype &&
+            prototype !== Function.prototype &&
+            detach(prototype, '', depth + 1) !== prototype
+          )
+            return undefined;
           active.delete(entry);
           if (!changed) {
             copies.set(entry, entry);
@@ -512,7 +523,6 @@ export function recordHandler(result: unknown, value: unknown, projection: boole
               (!('value' in nestedSerializer) || typeof nestedSerializer.value === 'function'))
           )
             return undefined;
-          const prototype = Object.getPrototypeOf(entry) as object | null;
           const receiver = Object.defineProperties(
             Array.isArray(entry)
               ? (Object.setPrototypeOf([], prototype) as object)

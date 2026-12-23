@@ -2369,6 +2369,7 @@ class Connection {
                 observed.result,
                 observed.serialized,
                 deliveredProjection,
+                !!delivered,
               ),
           );
         }

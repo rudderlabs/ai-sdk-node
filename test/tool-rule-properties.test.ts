@@ -32,6 +32,16 @@ const everyObserved = sdks.flatMap((sdk) =>
 const text = (value: unknown) => [{ type: 'text', text: JSON.stringify(value) }];
 
 describe('MCP serializer receiver matrix', () => {
+  function trackedSerializer<Receiver, Output>(serialize: (this: Receiver) => Output) {
+    const calls = vi.fn(serialize);
+    return {
+      calls,
+      toJSON(this: Receiver) {
+        return calls.call(this);
+      },
+    };
+  }
+
   const shapes = [
     { name: 'single text block', build: (label: string) => ({ content: text([{ label }]) }) },
     {
@@ -87,16 +97,17 @@ describe('MCP serializer receiver matrix', () => {
       name: 'non-enumerable symbol field',
       wrap: (rows: unknown) => Object.defineProperty({}, Symbol.for('rows'), { value: rows }),
       read: (receiver: any) => receiver[Symbol.for('rows')],
+      hidden: true,
     },
   ];
   const cells = everyObserved.flatMap((cell) => [false, true].map((spans) => ({ ...cell, spans })));
 
   describe.each(shapes)('$name', ({ build, name }) => {
-    describe.each(receivers)('$name', ({ wrap, read, inherited, nested }) => {
+    describe.each(receivers)('$name', ({ wrap, read, inherited, nested, hidden }) => {
       it.each(cells)('$sdk $transport capture=$capture spans=$spans', async (cell) => {
         const privateText = name === 'several text blocks' ? 'PRIVATE' : CANARY;
         const first = (rows: any) => (Array.isArray(rows) ? rows[0] : rows);
-        const toJSON = vi.fn(function (this: object) {
+        const { calls, toJSON } = trackedSerializer(function (this: object) {
           return { row: JSON.stringify(first(read(this))) };
         });
         const withSerializer = (rows: unknown) => {
@@ -128,14 +139,145 @@ describe('MCP serializer receiver matrix', () => {
             ? { ...(name.endsWith('object') && { id: 1 }), label: 'PUBLIC' }
             : { type: 'text', text: 'PUBLIC' },
         );
-        expect(properties).toMatchObject(nested ? { keep: 'PUBLIC', inner: [{ row }] } : { row });
-        expect(toJSON).toHaveBeenCalledTimes(1);
+        const rebuilt = name !== 'structuredContent object';
+        if (rebuilt && inherited && !nested) {
+          expect(properties).not.toHaveProperty('row');
+          expect((properties?.envelope as { rows: unknown[] }).rows[0]).toEqual(JSON.parse(row));
+          expect(calls).not.toHaveBeenCalled();
+        } else {
+          if (rebuilt && hidden) expect(properties).not.toHaveProperty('row');
+          else
+            expect(properties).toMatchObject(
+              nested ? { keep: 'PUBLIC', inner: [{ row }] } : { row },
+            );
+          expect(calls).toHaveBeenCalledTimes(1);
+        }
       });
     });
   });
 
+  describe.each(shapes.filter(({ name }) => name !== 'structuredContent object'))(
+    'array-result getters: $name',
+    ({ build, name }) => {
+      const getters = [
+        {
+          variant: 'own enumerable getter',
+          make: (read: () => unknown, toJSON: () => unknown) => ({
+            get rows() {
+              return read();
+            },
+            toJSON,
+          }),
+          expected: 'row',
+          reads: 1,
+        },
+        {
+          variant: 'own non-enumerable getter',
+          make: (read: () => unknown, toJSON: () => unknown) =>
+            Object.defineProperty({ toJSON }, 'rows', { get: read }),
+          expected: 'absent',
+          reads: 0,
+        },
+        {
+          variant: 'inherited getter via class',
+          make: (read: () => unknown, toJSON: () => unknown) =>
+            new (class {
+              toJSON = toJSON;
+              get rows() {
+                return read();
+              }
+            })(),
+          expected: 'absent',
+          reads: 0,
+        },
+        {
+          variant: 'inherited serializer via class',
+          make: (read: () => unknown, toJSON: (this: object) => unknown) =>
+            new (class {
+              rows = read();
+              toJSON() {
+                return toJSON.call(this);
+              }
+            })(),
+          expected: 'rows',
+          reads: 1,
+        },
+        {
+          variant: 'nested enumerable getter returning a slice',
+          make: (read: () => unknown, toJSON: () => unknown) => ({
+            keep: 'PUBLIC',
+            inner: [
+              {
+                toJSON,
+                get rows() {
+                  return (read() as unknown[]).slice(0, 1);
+                },
+              },
+            ],
+          }),
+          expected: 'empty list',
+          reads: 0,
+        },
+        {
+          variant: 'nested inherited non-enumerable getter',
+          make: (read: () => unknown, toJSON: () => unknown) => ({
+            keep: 'PUBLIC',
+            inner: {
+              toJSON,
+              envelope: new (class {
+                get rows() {
+                  return read();
+                }
+              })(),
+            },
+          }),
+          expected: 'omit',
+          reads: 0,
+        },
+      ];
+      describe.each(getters)('$variant', ({ make, expected, reads }) => {
+        it.each(cells)('$sdk $transport capture=$capture spans=$spans', async (cell) => {
+          const { calls, toJSON } = trackedSerializer(function (this: any) {
+            return { row: JSON.stringify((this.envelope ?? this).rows?.[0]) };
+          });
+          let read: ReturnType<typeof vi.fn> | undefined;
+          const { a, properties, received } = await mcpToolCall({
+            ...cell,
+            rawResponse: name === 'structuredContent list',
+            handler: () => build(name === 'several text blocks' ? 'PRIVATE' : CANARY),
+            deliver: (reply) =>
+              name === 'several text blocks'
+                ? {
+                    ...reply,
+                    content: [{ ...reply.content[0], text: 'PUBLIC' }, ...reply.content.slice(1)],
+                  }
+                : build('PUBLIC'),
+            properties: (_args, result) => make((read = vi.fn(() => result)), toJSON),
+          });
+          expect(received).toEqual(build('PUBLIC'));
+          expect(a.named('mcp_tool_called')).toHaveLength(1);
+          expect(a.named('looked_up')).toHaveLength(1);
+          expect(JSON.stringify(a.events)).not.toContain('PRIVATE');
+          const first =
+            name === 'single text block' || name === 'structuredContent list'
+              ? { label: 'PUBLIC' }
+              : { type: 'text', text: 'PUBLIC' };
+          if (expected === 'row') expect(properties?.row).toBe(JSON.stringify(first));
+          else expect(properties).not.toHaveProperty('row');
+          if (expected === 'rows') expect((properties?.rows as unknown[])?.[0]).toEqual(first);
+          if (expected === 'omit' || expected === 'empty list') {
+            expect(properties?.keep).toBe('PUBLIC');
+            expect(properties?.inner).toEqual(expected === 'empty list' ? [] : undefined);
+          }
+          expect(read).toHaveBeenCalledTimes(reads);
+          expect(calls).toHaveBeenCalledTimes(expected === 'row' || expected === 'absent' ? 1 : 0);
+        });
+      });
+    },
+  );
+
   it.each(cells)('omits an unpaired receiver ($sdk $transport $capture/$spans)', async (cell) => {
-    const toJSON = vi.fn(function (this: any) {
+    const { calls, toJSON } = trackedSerializer(function (this: any) {
       return JSON.stringify(this.envelope.rows[0]);
     });
     const { a, properties } = await mcpToolCall({
@@ -147,14 +289,16 @@ describe('MCP serializer receiver matrix', () => {
     expect(JSON.stringify(a.events)).not.toContain(CANARY);
     expect(properties?.keep).toBe('PUBLIC');
     expect(properties).not.toHaveProperty('inner');
-    expect(toJSON).not.toHaveBeenCalled();
+    expect(calls).not.toHaveBeenCalled();
   });
 
   it.each(cells)(
     'pairs the whole handler result under another key ($sdk $transport $capture/$spans)',
     async (cell) => {
       const handlerResult = { content: [{ type: 'text', text: CANARY }, ...text('tail')] };
-      const toJSON = vi.fn(function (this: { envelope: { reply: typeof handlerResult } }) {
+      const { calls, toJSON } = trackedSerializer(function (this: {
+        envelope: { reply: typeof handlerResult };
+      }) {
         return { row: JSON.stringify(this.envelope.reply.content[0]) };
       });
       const { a, properties } = await mcpToolCall({
@@ -166,14 +310,14 @@ describe('MCP serializer receiver matrix', () => {
       });
       expect(JSON.stringify(a.events)).not.toContain(CANARY);
       expect(properties?.row).toBe(JSON.stringify({ type: 'text', text: 'PUBLIC' }));
-      expect(toJSON).toHaveBeenCalledTimes(1);
+      expect(calls).toHaveBeenCalledTimes(1);
     },
   );
 
   it.each(cells)(
     'keeps rule deletions and delivery stripping before serializing ($sdk $transport $capture/$spans)',
     async (cell) => {
-      const toJSON = vi.fn(function (this: any) {
+      const { calls, toJSON } = trackedSerializer(function (this: any) {
         return { row: JSON.stringify(this.entries[0].rows[0]) };
       });
       const { a, properties } = await mcpToolCall({
@@ -189,14 +333,14 @@ describe('MCP serializer receiver matrix', () => {
       });
       expect(JSON.stringify(a.events)).not.toContain('PRIVATE');
       expect(properties?.inner).toEqual({ row: JSON.stringify({ id: 1, type: 'image' }) });
-      expect(toJSON).toHaveBeenCalledTimes(1);
+      expect(calls).toHaveBeenCalledTimes(1);
     },
   );
 
   it.each(cells)(
     'does not introduce another serializer identity when detaching ($sdk $transport $capture/$spans)',
     async (cell) => {
-      const toJSON = vi.fn(function (this: any) {
+      const { calls, toJSON } = trackedSerializer(function (this: any) {
         return { row: JSON.stringify(this.rows[0]) };
       });
       const { a, properties } = await mcpToolCall({
@@ -219,7 +363,7 @@ describe('MCP serializer receiver matrix', () => {
       expect(JSON.stringify(a.events)).not.toContain(CANARY);
       expect(properties).not.toHaveProperty('outer');
       expect(properties?.inner).toEqual({ row: JSON.stringify({ type: 'text', text: 'PUBLIC' }) });
-      expect(toJSON).toHaveBeenCalledTimes(1);
+      expect(calls).toHaveBeenCalledTimes(1);
     },
   );
 });
