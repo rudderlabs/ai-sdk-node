@@ -102,6 +102,72 @@ it.each(captures)(
   },
 );
 
+it.each(captures.flatMap((capture) => [false, true].map((spans) => ({ capture, spans }))))(
+  'withholds unpaired payloads and new positions in a resized captured array %j',
+  async ({ capture, spans }) => {
+    const shared = [`data:image/png;base64,${CANARY}`, 'PUBLIC'];
+    const analytics = setup({
+      captureContent: { default: capture, spans },
+      emitSpans: spans,
+      eventRules: {
+        tools: { lookup: { event: 'looked_up', properties: (args) => ({ picked: args }) } },
+      },
+    });
+    await aiInteraction({ userId: 'u' }, (interaction) => {
+      interaction.recordToolCall(1, [{ id: 't', name: 'lookup', args: { shared } }]);
+      shared[0] = CANARY;
+      shared.push('PUBLIC');
+      interaction.recordToolResult('t', { result: shared });
+    });
+    expect(analytics.one('looked_up').properties.picked).toEqual({ shared: ['PUBLIC'] });
+  },
+);
+
+it.each(
+  captures.flatMap((capture) =>
+    [false, true].flatMap((spans) =>
+      ['object', 'array'].map((shape) => ({ capture, spans, shape })),
+    ),
+  ),
+)(
+  'withholds moved media containers and their nested strings %j',
+  async ({ capture, spans, shape }) => {
+    const nested = { secret: CANARY, uri: 'data:image/png;base64,PRIVATE' };
+    const payload = shape === 'array' ? [nested] : { nested };
+    const media = { type: 'image', data: payload, label: 'PUBLIC' };
+    const analytics = setup({
+      captureContent: { default: capture, spans },
+      emitSpans: spans,
+      eventRules: {
+        tools: {
+          lookup: {
+            event: 'looked_up',
+            properties: (args) => {
+              const moved: unknown = args.data;
+              delete args.data;
+              args.moved = moved;
+              args.secret = nested.secret;
+              return {
+                picked: args,
+                fresh: { contents: [moved, nested.uri.split(',')[1], 'PUBLIC'] },
+              };
+            },
+          },
+        },
+      },
+    });
+    await aiInteraction({ userId: 'u' }, (interaction) => {
+      interaction.recordToolCall(1, [
+        { id: 't', name: 'lookup', args: media, result: { ok: true } },
+      ]);
+    });
+    const properties = analytics.one('looked_up').properties;
+    expect(properties.picked).toEqual({ type: 'image', label: 'PUBLIC' });
+    expect(properties.fresh).toEqual({ contents: ['PUBLIC'] });
+    expect(JSON.stringify(analytics.events)).not.toMatch(/PRIVATE(?:_CANARY)?/);
+  },
+);
+
 it.each(observedWithSpans.filter(({ ruleAfterWrite }) => ruleAfterWrite))(
   'keeps the verified delivered URI preview after a late rule removes its prefix %j',
   async (options) => {

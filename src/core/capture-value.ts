@@ -60,6 +60,15 @@ const capturedNonSerializers = new WeakMap<
 const capturedDepthCuts = new WeakMap<WeakMap<object, unknown>, WeakSet<object>>();
 const omittedGetterItem = Symbol('omitted getter item');
 
+function matchingEntry(snapshot: unknown, parent: object | undefined, key: string): unknown {
+  return snapshot !== null &&
+    typeof snapshot === 'object' &&
+    (!Array.isArray(snapshot) || (Array.isArray(parent) && snapshot.length === parent.length)) &&
+    Object.hasOwn(snapshot, key)
+    ? (snapshot as Record<string, unknown>)[key]
+    : undefined;
+}
+
 /** Values the provider responses a root's projections read may hold together (a test seam). */
 export const sourceLimit = { nodes: MAX_NODES * MAX_DEPTH, visits: MAX_NODES * 64 };
 
@@ -503,13 +512,7 @@ export function captureValue<T = unknown>(
     if (rule) {
       const report = reportOf();
       const latest = parent && memo.get(parent);
-      const atParent = (prior: unknown): unknown =>
-        prior !== null &&
-        typeof prior === 'object' &&
-        (!Array.isArray(prior) || (Array.isArray(parent) && prior.length === parent.length)) &&
-        Object.hasOwn(prior, key)
-          ? (prior as Record<string, unknown>)[key]
-          : undefined;
+      const atParent = (prior: unknown): unknown => matchingEntry(prior, parent, key);
       const restrict = (payload: PayloadRestrictions | undefined) =>
         payload?.restrict(
           value,
@@ -783,7 +786,16 @@ export function captureValue<T = unknown>(
         // Read lazily: the budget is checked before each value is requested.
         if (Array.isArray(value)) {
           const length = entries ? (entries.get('length') as number) : value.length;
-          for (let i = 0; i < length; i++) {
+          let end = length;
+          if (rule && parent && report instanceof ToolRuleCapture) {
+            const earlierLength = report.payloads.earlierArrayLength(value);
+            if (earlierLength !== undefined) {
+              const expected = matchingEntry(report.get(parent), parent, key);
+              if (Array.isArray(expected) && expected !== reported)
+                end = Math.min(length, earlierLength);
+            }
+          }
+          for (let i = 0; i < end; i++) {
             if (spent()) break;
             add(read(i), i);
           }

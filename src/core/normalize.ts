@@ -119,16 +119,22 @@ interface PayloadRestriction {
 export class PayloadRestrictions {
   readonly #positions = new WeakMap<
     object,
-    { length?: number; fields: Map<string, PayloadRestriction> }
+    { length?: number; earlierLength?: number; fields: Map<string, PayloadRestriction> }
   >();
   readonly #strings = new Set<string>();
-  readonly #byteArrays = new WeakSet<object>();
+  readonly #payloadContainers = new WeakSet<object>();
+  readonly #scannedPayloads = new WeakSet<object>();
 
   record(owner: object, captured: object, read: (key: string | number) => unknown): void {
     const array = Array.isArray(captured);
     const buffer = isBytes(captured);
     const media = isObject(captured) && (isMedia(captured) || buffer);
-    const fields = this.#positions.get(owner)?.fields;
+    const position = this.#positions.get(owner);
+    const fields = position?.fields;
+    if (array && position?.length !== undefined && position.length !== captured.length) {
+      position.earlierLength ??= position.length;
+      position.length = captured.length;
+    }
     let hasPayload = false;
     for (const [key, value] of Object.entries(captured)) {
       const prior = fields?.get(key);
@@ -136,14 +142,14 @@ export class PayloadRestrictions {
         prior.value = typeof value === 'string' ? value : undefined;
         continue;
       }
-      const uri = dataUriRestriction(value);
       const byteValue = isBytes(value);
       const mediaPayload = media && PAYLOAD_KEYS.has(key);
+      const uri = mediaPayload ? undefined : dataUriRestriction(value);
       const dropped = mediaPayload || byteValue;
       hasPayload ||= mediaPayload;
       const empty = isObject(value) && Object.keys(value).length === 0;
       const original =
-        prior?.buffer || (byteValue && isObject(value)) || empty
+        mediaPayload || prior?.buffer || (byteValue && isObject(value)) || empty
           ? read(array ? Number(key) : key)
           : undefined;
       const blob =
@@ -167,9 +173,12 @@ export class PayloadRestrictions {
           isObject(value) &&
           isObject(original) && { buffer: new WeakRef(original) }),
       });
-      if (typeof value === 'string') {
-        if (dropped) this.#strings.add(value);
-        if (uri?.payload) this.#strings.add(uri.payload);
+      if (mediaPayload) {
+        if (original !== null && typeof original === 'object')
+          this.#payloadContainers.add(original);
+        this.#recordPayloadStrings(value);
+      } else if (uri?.payload) {
+        this.#strings.add(uri.payload);
       }
     }
     if (hasPayload && isObject(captured))
@@ -178,9 +187,22 @@ export class PayloadRestrictions {
         if (typeof marker === 'string')
           this.#fields(owner).set(key, { value: marker, marker: true });
       }
-    if (buffer) {
-      const data = read('data');
-      if (Array.isArray(data)) this.#byteArrays.add(data);
+  }
+
+  #recordPayloadStrings(value: unknown): void {
+    if (typeof value === 'string') {
+      this.#strings.add(value);
+      const uri = dataUriRestriction(value);
+      if (uri?.payload) this.#strings.add(uri.payload);
+    } else if (
+      value !== null &&
+      typeof value === 'object' &&
+      !ArrayBuffer.isView(value) &&
+      !types.isArrayBuffer(value) &&
+      !this.#scannedPayloads.has(value)
+    ) {
+      this.#scannedPayloads.add(value);
+      for (const child of Object.values(value)) this.#recordPayloadStrings(child);
     }
   }
 
@@ -191,6 +213,10 @@ export class PayloadRestrictions {
       this.#positions.set(owner, position);
     }
     return position.fields;
+  }
+
+  earlierArrayLength(owner: object): number | undefined {
+    return this.#positions.get(owner)?.earlierLength;
   }
 
   restrict(
@@ -206,7 +232,8 @@ export class PayloadRestrictions {
       (prior.length === undefined || (Array.isArray(parent) && parent.length === prior.length))
     )
       return prior.fields.get(key);
-    if (Array.isArray(value) && this.#byteArrays.has(value)) return { value: undefined };
+    if (value !== null && typeof value === 'object' && this.#payloadContainers.has(value))
+      return { value: undefined };
     if (typeof value === 'string' && this.#strings.has(value) && !unchanged())
       return { value: undefined };
     return undefined;
