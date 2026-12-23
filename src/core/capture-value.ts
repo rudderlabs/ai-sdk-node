@@ -544,6 +544,7 @@ export function captureValue<T = unknown>(
       ArrayBuffer.isView(value) ||
       (rule ? types.isArrayBuffer(value) : value instanceof ArrayBuffer)
     ) {
+      if (!rule) payloads?.recordNativeBytes();
       // Native bytes remain in the pass view only. Sizing converts them without toJSON.
       return { value, json: value };
     }
@@ -618,6 +619,23 @@ export function captureValue<T = unknown>(
         depth,
         plainValue === true || !!serializerMemo || typeof serializer === 'function',
       );
+    const keepSnapshotBytes = (output: Resolved): Resolved => {
+      if (rule && !rule.useLive && parent && output.value && typeof output.value === 'object') {
+        const earlier = report instanceof ToolRuleCapture ? report : undefined;
+        const current = memo.get(parent);
+        if (current || earlier?.has(parent)) {
+          const snapshot = matchingEntry(current?.value ?? earlier?.get(parent), parent, key);
+          const descend = !prior;
+          let kept = output.value as unknown;
+          if (payloads) kept = payloads.restrictByteCopies(kept, snapshot, budget, descend);
+          if (earlier && earlier.payloads !== payloads)
+            kept = earlier.payloads.restrictByteCopies(kept, snapshot, budget, descend);
+          if (kept !== output.value)
+            return { value: kept, json: kept, invalid: kept === undefined };
+        }
+      }
+      return output;
+    };
     const place = (output: Resolved): Resolved => {
       const target = delivered?.sameCapture ? stripBinary(output.value) : delivered?.value;
       if (output.value !== null && typeof output.value === 'object') {
@@ -635,7 +653,7 @@ export function captureValue<T = unknown>(
     if (previous) {
       if ((plain || delivered) && prior) chargePrior(prior.value, before);
       if (deliveredBudget) budget.left = Math.min(budget.left, deliveredBudget.left);
-      return delivered ? place(previous) : previous;
+      return keepSnapshotBytes(delivered ? place(previous) : previous);
     }
     const entries = plain ? rule?.entries?.(value) : undefined;
     const reuseGetters = rule !== undefined && (plain === true || !rule.useLive);
@@ -733,7 +751,7 @@ export function captureValue<T = unknown>(
         }
         const serialized = place({ ...output, serialized: true });
         remember(value, serialized);
-        return serialized;
+        return keepSnapshotBytes(serialized);
       }
       // JSON unboxes these after toJSON, including nested wrappers.
       if (value instanceof Number || value instanceof String || value instanceof Boolean) {
@@ -875,7 +893,7 @@ export function captureValue<T = unknown>(
       if (scalars) rule?.scalarSources?.set(output.value as object, scalars);
       output = place(output);
       remember(value, output);
-      return output;
+      return keepSnapshotBytes(output);
     } finally {
       if ((plain || delivered) && prior) chargePrior(prior.value, before);
       if (ignoreAlias && alias) chargePrior(alias.value, before);

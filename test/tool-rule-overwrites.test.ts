@@ -198,6 +198,73 @@ it.each(
   expect(properties?.moved).toEqual({ label: 'PUBLIC' });
 });
 
+it.each(
+  captures.flatMap((capture) =>
+    [false, true].flatMap((spans) =>
+      ['args', 'result', 'late-args'].flatMap((route) =>
+        ['native', 'media', 'buffer'].map((shape) => ({ capture, spans, route, shape })),
+      ),
+    ),
+  ),
+)('withholds cloned, appended and sliced snapshot bytes %j', async (options) => {
+  const binary = Buffer.from(CANARY);
+  const data = options.shape === 'native' ? binary : Array.from(binary);
+  const type = options.shape === 'buffer' ? 'Buffer' : 'image';
+  const input = {
+    media: { type, data },
+    label: 'PUBLIC',
+    publicList: [1, 2, 3],
+  };
+  const copy = () => {
+    Object.assign(input, {
+      cloned: structuredClone(Array.from(data)),
+      appended: [...data, 0, 'PUBLIC'],
+      sliced: [...Uint8Array.from(data).subarray(1, -1)],
+      nativeCopy: Buffer.from(data),
+      wrapped: { payload: [[[...data]]] },
+    });
+  };
+  const { properties } = await directToolReport({
+    ...options,
+    args: options.route === 'result' ? {} : input,
+    result: options.route === 'result' ? input : {},
+    separateResult: options.route === 'late-args',
+    beforeResult: copy,
+    properties: () => {
+      if (options.route !== 'late-args') copy();
+      return { picked: input };
+    },
+  });
+  expect(properties?.picked).toEqual({
+    ...(type !== 'Buffer' && { media: { type } }),
+    label: 'PUBLIC',
+    publicList: [1, 2, 3],
+  });
+});
+
+it.each(
+  [false, true].flatMap((spans) => ['buffer', 'typed-array'].map((shape) => ({ spans, shape }))),
+)('does not enumerate native byte arguments for a rejecting rule %j', async ({ spans, shape }) => {
+  const data = shape === 'buffer' ? Buffer.alloc(1024 * 1024) : new Uint8Array(1024 * 1024);
+  const ownKeys = vi.spyOn(Object, 'keys');
+  let enumerated: boolean;
+  try {
+    await directToolReport({
+      capture: false,
+      spans,
+      args: { type: 'image', data },
+      result: {},
+      separateResult: true,
+      when: () => false,
+      properties: () => ({ status: 'PUBLIC' }),
+    });
+    enumerated = ownKeys.mock.calls.some(([value]) => value === data);
+  } finally {
+    ownKeys.mockRestore();
+  }
+  expect(enumerated).toBe(false);
+});
+
 it.each(captures)(
   'omits a previously restricted field if a newer tool report captured it without its marker (capture=%s)',
   async (captureContent) => {

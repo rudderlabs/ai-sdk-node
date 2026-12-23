@@ -33,7 +33,7 @@ const MEDIA_TYPES = new Set([
 ]);
 const hasMediaType = (type: unknown): boolean => typeof type === 'string' && MEDIA_TYPES.has(type);
 
-const isByte = (value: unknown): boolean =>
+const isByte = (value: unknown): value is number =>
   Number.isInteger(value) && (value as number) >= 0 && (value as number) <= 255;
 
 /** Native byte buffers and the serialized `{ type: 'Buffer', data: [...] }` shape. */
@@ -125,6 +125,12 @@ export class PayloadRestrictions {
   readonly #strings = new Map<number, Set<string>>();
   readonly #payloadContainers = new WeakSet<object>();
   readonly #scannedPayloads = new WeakSet<object>();
+  readonly #byteLists: Array<{ length: number; hash: string; source?: WeakRef<unknown[]> }> = [];
+  #unverifiedBytes = false;
+
+  recordNativeBytes(): void {
+    this.#unverifiedBytes = true;
+  }
 
   record(owner: object, captured: object, read: (key: string | number) => unknown): void {
     const array = Array.isArray(captured);
@@ -148,7 +154,7 @@ export class PayloadRestrictions {
       const uri = mediaPayload ? undefined : dataUriRestriction(value);
       const dropped = mediaPayload || byteValue;
       hasPayload ||= mediaPayload;
-      const empty = isObject(value) && Object.keys(value).length === 0;
+      const empty = !byteValue && isObject(value) && Object.keys(value).length === 0;
       const original =
         mediaPayload || prior?.buffer || (byteValue && isObject(value)) || empty
           ? read(array ? Number(key) : key)
@@ -177,7 +183,7 @@ export class PayloadRestrictions {
       if (mediaPayload) {
         if (original !== null && typeof original === 'object')
           this.#payloadContainers.add(original);
-        this.#recordPayloadStrings(value);
+        this.#recordPayload(value, original);
       } else if (uri?.payload) {
         this.#recordString(uri.payload);
       }
@@ -190,7 +196,7 @@ export class PayloadRestrictions {
       }
   }
 
-  #recordPayloadStrings(value: unknown): void {
+  #recordPayload(value: unknown, original?: unknown): void {
     if (typeof value === 'string') {
       this.#recordString(value);
       const uri = dataUriRestriction(value);
@@ -203,8 +209,80 @@ export class PayloadRestrictions {
       !this.#scannedPayloads.has(value)
     ) {
       this.#scannedPayloads.add(value);
-      for (const child of Object.values(value)) this.#recordPayloadStrings(child);
+      if (Array.isArray(value) && value.length && value.every(isByte)) {
+        const source = Array.isArray(original) && !types.isProxy(original) ? original : undefined;
+        if (source && source.length !== value.length) this.#unverifiedBytes = true;
+        this.#byteLists.push({
+          length: value.length,
+          hash: byteHash(Buffer.from(value)),
+          ...(source && { source: new WeakRef(source) }),
+        });
+      } else {
+        for (const child of Object.values(value)) this.#recordPayload(child);
+      }
     }
+  }
+
+  restrictByteCopies(value: unknown, snapshot: unknown, budget: Budget, descend: boolean): unknown {
+    if (!this.#unverifiedBytes && !this.#byteLists.length) return value;
+    if (Array.isArray(value) && this.#copiedBytes(value, snapshot, budget)) return undefined;
+    if (!descend || value === null || typeof value !== 'object') return value;
+    if (isBytes(value)) return snapshot === undefined ? undefined : value;
+    const entries: Array<[string, unknown]> = [];
+    let changed = false;
+    for (const [key, child] of Object.entries(value)) {
+      if (budget.left <= 0) return undefined;
+      budget.left--;
+      const prior =
+        snapshot !== null && typeof snapshot === 'object' && Object.hasOwn(snapshot, key)
+          ? (snapshot as Record<string, unknown>)[key]
+          : undefined;
+      const kept = this.restrictByteCopies(child, prior, budget, true);
+      changed ||= kept !== child;
+      if (kept !== undefined) entries.push([key, kept]);
+    }
+    if (!changed) return value;
+    if (!entries.length) return undefined;
+    return Array.isArray(value) ? entries.map(([, child]) => child) : Object.fromEntries(entries);
+  }
+
+  #copiedBytes(value: unknown[], snapshot: unknown, budget: Budget): boolean {
+    let length = 0;
+    while (length < value.length && isByte(value[length])) length++;
+    if (!length) return false;
+    if (Array.isArray(snapshot) && snapshot.length >= length) {
+      let aligned = 0;
+      while (aligned < length && Object.is(snapshot[aligned], value[aligned])) aligned++;
+      if (aligned === length) return false;
+    }
+    if (this.#unverifiedBytes) return true;
+    const candidate = Buffer.allocUnsafe(length);
+    for (let index = 0; index < length; index++) candidate[index] = value[index] as number;
+    for (const payload of this.#byteLists) {
+      const cost = Math.ceil(Math.max(length, payload.length) / 64);
+      if (budget.left < cost) return true;
+      budget.left -= cost;
+      if (
+        length >= payload.length &&
+        byteHash(candidate.subarray(0, payload.length)) === payload.hash
+      )
+        return true;
+      if (length === payload.length) continue;
+      const source = payload.source?.deref();
+      if (source?.length !== payload.length) return true;
+      const bytes = Buffer.allocUnsafe(payload.length);
+      for (let index = 0; index < bytes.length; index++) {
+        const entry: unknown = Object.getOwnPropertyDescriptor(source, index)?.value;
+        if (!isByte(entry)) return true;
+        bytes[index] = entry;
+      }
+      if (
+        byteHash(bytes) !== payload.hash ||
+        (length < payload.length ? bytes.includes(candidate) : candidate.includes(bytes))
+      )
+        return true;
+    }
+    return false;
   }
 
   #recordString(value: string): void {
@@ -251,6 +329,7 @@ export class PayloadRestrictions {
 
 const payloadHash = (value: string): string =>
   createHash('sha256').update(value, 'utf16le').digest('hex');
+const byteHash = (value: Uint8Array): string => createHash('sha256').update(value).digest('hex');
 
 /** A media or `Buffer`-typed object the budget cut: its marker may be among the values left out, so its payload goes too. */
 export const cutMedia = (
