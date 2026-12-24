@@ -155,6 +155,21 @@ With `oneShot: true` and no explicit or context `conversationId`, an interaction
 
 See [custom properties](privacy.md#custom-properties).
 
+### Read usage mid-turn
+
+```ts
+const { costUsd } = interaction.usage();
+if (costUsd !== undefined && costUsd >= budgetUsd) stopTheAgent();
+```
+
+`usage()` returns the tokens, cost and per-model `breakdown` that `ai_response_received` would report now, without sending anything. After `end()` it returns the final numbers.
+
+- `costUsd` is absent when a successful call has no price ([Cost](#cost)).
+- Calls still running are not counted. The Claude Agent SDK adapter adds a run's calls only when the run finishes; the OpenAI Agents adapter does too when tracing is disabled.
+- A pause starts the numbers again from zero, as it does for the event.
+- To tell the agent's own calls from calls made inside tools, label them with `agentName` or `callPurpose`: each label gets its own `breakdown` entry.
+- The event may drop `breakdown` entries to fit the size limit; `usage()` keeps them all.
+
 ## Pauses and resumes
 
 A pending call in a pause snapshot keeps its `call_index` and `span_id`; restoring it does not replay a span.
@@ -290,9 +305,9 @@ Public names per entry point. Names marked deprecated in the type declarations a
 | `@rudderstack/ai/tracing`               | `registerTracing`, `createSpanProcessor`, `RudderStackSpanExporter`, `isAiSpan`, `defaultIdentity`, `isContentAttribute`, `isContentEvent`, `IDENTITY_ATTRIBUTES`, `CONTENT_ATTRIBUTE_KEYS`, `CONTENT_ATTRIBUTE_PREFIXES`, `CONTENT_EVENT_NAMES`, `CONTENT_EVENT_NAME_PATTERN`, `ALWAYS_STRIPPED_ATTRIBUTE_PREFIXES`, `DEFAULT_EVENT_NAME`, `DEFAULT_MAX_EVENT_BYTES`, `SCHEMA_VERSION`, `SCOPED_CONTENT_ATTRIBUTE_KEYS`                                                                                |
 | `@rudderstack/ai/tracing/vercel-ai-sdk` | `registerVercelAISDKTracing`, `createVercelAISDKSpanProcessor`, `RudderStackVercelAISDKExporter`                                                                                                                                                                                                                                                                                                                                                                                                        |
 
-Each entry point also exports the TypeScript types of its options (`ConfigureOptions`, `StartInteractionOptions`, `TaskOptions`, `WrapOpenAIOptions`, ...). `@rudderstack/ai/package.json` is exported too.
+Each entry point also exports the TypeScript types of its options (`ConfigureOptions`, `StartInteractionOptions`, `InteractionUsage`, `TaskOptions`, `WrapOpenAIOptions`, ...). `@rudderstack/ai/package.json` is exported too.
 
-`Interaction` members for application code: `id`, `conversationId`, `analytics`, `run(fn)`, `end(options)`, `pause(options)`, `resume()`, `bind(stream)`, `setIntent`, `setOutcome`, `setConfidence`, `setTraceId`, `recordCompaction`, `acceptOutput`, `emitPrompt` (with `emitPrompt: false`), `recordCall`, `recordToolCall`, `recordToolResult`. The identity and background options are readable as properties of the same name.
+`Interaction` members for application code: `id`, `conversationId`, `analytics`, `run(fn)`, `end(options)`, `usage()`, `pause(options)`, `resume()`, `bind(stream)`, `setIntent`, `setOutcome`, `setConfidence`, `setTraceId`, `recordCompaction`, `acceptOutput`, `emitPrompt` (with `emitPrompt: false`), `recordCall`, `recordToolCall`, `recordToolResult`. The identity and background options are readable as properties of the same name.
 
 ## Context
 

@@ -57,7 +57,7 @@ import {
   type ClassifierOptions,
   type ClassifyFn,
   type EventRules,
-  type Interaction,
+  Interaction,
   type ModelPrice,
   type ToolEventRule,
   type Trigger,
@@ -71,6 +71,7 @@ import { wrapGoogleGenAI } from '../src/google-genai/index.ts';
 import { trackedRun, trackedRunStreamed } from '../src/openai-agents/index.ts';
 import { wrapOpenAI } from '../src/openai/index.ts';
 import { setup } from './helpers.ts';
+import { expectUsageToMatch } from './interaction-helpers.ts';
 
 type Json = Record<string, unknown>;
 
@@ -1040,10 +1041,27 @@ describe('cross-SDK conformance fixture', () => {
     for (const [route, replies] of Object.entries(scenario.replies))
       llm.script(route as ScriptRoute, ...replies);
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const ended = new Map<string, Interaction>();
+    const end = Interaction.prototype.end;
+    const spy = vi.spyOn(Interaction.prototype, 'end').mockImplementation(function (
+      this: Interaction,
+      options,
+    ) {
+      const result = end.call(this, options);
+      if (this.ended) ended.set(this.id, this);
+      return result;
+    });
     try {
       await runSteps(scenario.steps, {});
     } finally {
+      spy.mockRestore();
       warn.mockRestore();
+    }
+    for (const { properties } of analytics.named('ai_response_received')) {
+      if (properties.response_status === 'paused') continue;
+      // The app, not the SDK, supplies `total_credits` here.
+      if (scenario.name === 'v04_review_extra_fallback') continue;
+      expectUsageToMatch(ended.get(String(properties.interaction_id))!, properties);
     }
     const actual = normalise(
       analytics.events as unknown as Json[],

@@ -190,6 +190,45 @@ export interface StartInteractionOptions extends InteractionOptions {
   attachmentTypes?: readonly string[] | undefined;
 }
 
+/** Usage and cost for the current interaction segment, or the final segment after end. */
+export interface InteractionUsage {
+  callCount: number;
+  inputTokens: number;
+  outputTokens: number;
+  reasoningTokens?: number;
+  totalTokens: number;
+  cachedInputTokens: number;
+  cacheWriteTokens: number;
+  costUsd?: number;
+  costSource?: CostSource;
+  credits?: number;
+  breakdown: InteractionUsageEntry[];
+}
+
+/** Usage for one agent, purpose, provider, model, requested model and service tier. */
+export interface InteractionUsageEntry {
+  agentName?: string;
+  callPurpose?: string;
+  provider: string | null;
+  model: string | null;
+  requestedModel?: string;
+  serviceTier?: ServiceTier;
+  callCount: number;
+  errorCount: number;
+  inputTokens: number;
+  outputTokens: number;
+  reasoningTokens?: number;
+  totalTokens: number;
+  cachedInputTokens: number;
+  cacheWriteTokens: number;
+  cacheWrite1hTokens?: number;
+  serverToolCallCount?: number;
+  serverToolCostUsd?: number;
+  costUsd?: number;
+  costSource?: CostSource;
+  credits?: number;
+}
+
 /** One model call (or several aggregated ones) reported into an interaction. */
 export interface LlmCall {
   /** @internal Span counting evidence, never exported. */
@@ -1518,6 +1557,31 @@ export class Interaction {
     return this.#callCount;
   }
 
+  /**
+   * Usage and cost of the model calls finished so far: what `ai_response_received` would report
+   * now. Covers the current segment, so a pause starts it again from zero. Sends and changes nothing.
+   */
+  usage(): InteractionUsage {
+    try {
+      // Calls past the cap wait for their credits; `end()` counts them as they are.
+      const waiting = this.#pricingOverflow.keys();
+      // `end()` already removed the redundant span calls.
+      if (this.ended || !this.#calls.some((call) => call.spanSource))
+        return this.#aggregateUsage([...this.#allCalls(), ...waiting]);
+      const stored = this.#calls.map((call) =>
+        call.spanSource ? { ...call, spanSource: { ...call.spanSource } } : call,
+      );
+      const skipped = this.#skippedSpanCalls(stored);
+      return this.#aggregateUsage([
+        ...stored.filter((call) => !skipped.has(call)),
+        ...this.#overflow.values(),
+        ...waiting,
+      ]);
+    } catch {
+      return this.#aggregateUsage([]);
+    }
+  }
+
   /** @internal Whether a call with this provider response ID was recorded here, by any provider. */
   hasResponse(responseId: string): boolean {
     // Keys are JSON `[provider, responseId]` pairs: the ID is always the last element.
@@ -2249,8 +2313,7 @@ export class Interaction {
   }
 
   /** Resolve non-model bridges before counting or serializing pending calls. */
-  #completeSpanAncestry(): void {
-    const calls = this.#calls;
+  #completeSpanAncestry(calls = this.#calls): void {
     const parents = new Map(this.#spanParents);
     for (const call of calls) {
       const s = call.spanSource;
@@ -2274,11 +2337,15 @@ export class Interaction {
     }
   }
 
+  #skippedSpanCalls(calls: RecordedCall[]): Set<RecordedCall> {
+    this.#completeSpanAncestry(calls);
+    return skippedSpanCalls(calls, Date.now());
+  }
+
   /** Idempotent segment filtering; retain answer/ancestry evidence until capture finishes. */
   #filterSpanCalls(): void {
-    this.#completeSpanAncestry();
     const calls = this.#calls;
-    const skipped = skippedSpanCalls(calls, Date.now());
+    const skipped = this.#skippedSpanCalls(calls);
     if (!skipped.size) return;
     const before = [...calls];
     const removedBefore = (n: number): number =>
@@ -3932,10 +3999,8 @@ export class Interaction {
       const firstToken = held < (this.#firstToken ?? Infinity) - 1 ? held : this.#firstToken;
       if (firstToken !== undefined)
         p.time_to_first_token_ms = Math.round(firstToken - this.#started);
-      const sum = (
-        k: 'callCount' | 'inputTokens' | 'outputTokens' | 'cachedInputTokens' | 'cacheWriteTokens',
-      ) => calls.reduce((a, c) => a + c[k], 0);
-      p.llm_call_count = sum('callCount');
+      const usage = this.#aggregateUsage(calls);
+      p.llm_call_count = usage.callCount;
       // Pending forced tools and tools the pause waits on stay in the snapshot; a later segment counts them.
       const tools = [...this.#tools, ...this.#toolOverflow.values()].filter(
         (tool) => status !== 'paused' || !this.#carried(tool),
@@ -3943,29 +4008,25 @@ export class Interaction {
       p.tool_call_count = tools.reduce((a, t) => a + t.calls, 0);
       // A cancelled turn with no recorded call has unknown usage: omit it rather than report a free turn.
       if (status !== 'cancelled' || this.#callCount > 0) {
-        p.total_input_tokens = sum('inputTokens');
-        p.total_output_tokens = sum('outputTokens');
-        if (calls.some((c) => c.reasoningTokens !== undefined))
-          p.total_reasoning_tokens = calls.reduce((a, c) => a + (c.reasoningTokens ?? 0), 0);
-        p.total_tokens = (p.total_input_tokens as number) + (p.total_output_tokens as number);
-        p.total_cached_input_tokens = sum('cachedInputTokens');
-        p.total_cache_write_tokens = sum('cacheWriteTokens');
+        p.total_input_tokens = usage.inputTokens;
+        p.total_output_tokens = usage.outputTokens;
+        if (usage.reasoningTokens !== undefined) p.total_reasoning_tokens = usage.reasoningTokens;
+        p.total_tokens = usage.totalTokens;
+        p.total_cached_input_tokens = usage.cachedInputTokens;
+        p.total_cache_write_tokens = usage.cacheWriteTokens;
       }
-      const total = pricedTotal(calls);
-      if (total !== undefined) {
-        p.total_cost_usd = total;
-        p.total_cost_source = leastCertainSource(calls);
+      if (usage.costUsd !== undefined) {
+        p.total_cost_usd = usage.costUsd;
+        p.total_cost_source = usage.costSource;
       }
-      const credits = creditedTotal(calls);
-      if (credits !== undefined) p.total_credits = credits;
+      if (usage.credits !== undefined) p.total_credits = usage.credits;
       if (this.#compactions) p.compaction_count = this.#compactions;
       if (lastOk?.finishReason) p.finish_reason = String(lastOk.finishReason);
       if (status !== 'success' && status !== 'blocked' && errorType) p.error_type = errorType;
       if (this.intent) p.intent = this.intent;
       if (this.outcome) p.outcome = this.outcome;
       if (this.confidence) p.confidence = this.confidence;
-      const breakdown = this.#breakdown();
-      if (breakdown.length) p.usage_breakdown = breakdown;
+      if (usage.breakdown.length) p.usage_breakdown = usage.breakdown.map(usageEntryProperties);
       if (this.toolBreakdown && tools.length) p.tool_breakdown = toolBreakdown(tools);
       if (text !== undefined) p.response_text = text;
       if (this.traceId) p.trace_id = this.traceId;
@@ -3982,81 +4043,86 @@ export class Interaction {
     return this.#overflow.size ? [...this.#calls, ...this.#overflow.values()] : this.#calls;
   }
 
-  #breakdown(): Array<Record<string, unknown>> {
-    const groups = new Map<
-      string,
-      { entry: Record<string, unknown> & UsageTotals; calls: RecordedCall[] }
-    >();
-    for (const c of this.#allCalls()) {
+  #aggregateUsage(calls: RecordedCall[]): InteractionUsage {
+    const sum = (
+      key: 'callCount' | 'inputTokens' | 'outputTokens' | 'cachedInputTokens' | 'cacheWriteTokens',
+    ) => calls.reduce((total, call) => total + call[key], 0);
+    const inputTokens = sum('inputTokens');
+    const outputTokens = sum('outputTokens');
+    const costUsd = pricedTotal(calls);
+    const credits = creditedTotal(calls);
+    return {
+      callCount: sum('callCount'),
+      inputTokens,
+      outputTokens,
+      ...(calls.some((call) => call.reasoningTokens !== undefined) && {
+        reasoningTokens: calls.reduce((total, call) => total + (call.reasoningTokens ?? 0), 0),
+      }),
+      totalTokens: inputTokens + outputTokens,
+      cachedInputTokens: sum('cachedInputTokens'),
+      cacheWriteTokens: sum('cacheWriteTokens'),
+      ...(costUsd !== undefined && { costUsd, costSource: leastCertainSource(calls) }),
+      ...(credits !== undefined && { credits }),
+      breakdown: this.#breakdown(calls),
+    };
+  }
+
+  #breakdown(calls: RecordedCall[]): InteractionUsageEntry[] {
+    const groups = new Map<string, { entry: InteractionUsageEntry; calls: RecordedCall[] }>();
+    for (const c of calls) {
       const key = breakdownKey(c);
       let g = groups.get(key);
       if (!g) {
-        const entry: Record<string, unknown> & UsageTotals = {
-          ...(c.agentName ? { agent_name: c.agentName } : {}),
-          ...(c.callPurpose ? { call_purpose: c.callPurpose } : {}),
+        const entry: InteractionUsageEntry = {
+          ...(c.agentName ? { agentName: c.agentName } : {}),
+          ...(c.callPurpose ? { callPurpose: c.callPurpose } : {}),
           provider: c.provider ?? null,
           model: c.model ?? null,
-          ...(c.requestedModel ? { requested_model: c.requestedModel } : {}),
-          call_count: 0,
-          input_tokens: 0,
-          output_tokens: 0,
-          cached_input_tokens: 0,
-          cache_write_tokens: 0,
-          cache_write_1h_tokens: 0,
-          server_tool_call_count: 0,
-          error_count: 0,
+          ...(c.requestedModel ? { requestedModel: c.requestedModel } : {}),
+          ...(c.serviceTier ? { serviceTier: c.serviceTier } : {}),
+          callCount: 0,
+          inputTokens: 0,
+          outputTokens: 0,
+          totalTokens: 0,
+          cachedInputTokens: 0,
+          cacheWriteTokens: 0,
+          errorCount: 0,
         };
         g = { entry, calls: [] };
         groups.set(key, g);
       }
-      g.entry.call_count += c.callCount;
-      g.entry.input_tokens += c.inputTokens;
-      g.entry.output_tokens += c.outputTokens;
+      g.entry.callCount += c.callCount;
+      g.entry.inputTokens += c.inputTokens;
+      g.entry.outputTokens += c.outputTokens;
       if (c.reasoningTokens !== undefined)
-        g.entry.reasoning_tokens = Number(g.entry.reasoning_tokens ?? 0) + c.reasoningTokens;
-      g.entry.cached_input_tokens += c.cachedInputTokens;
-      g.entry.cache_write_tokens += c.cacheWriteTokens;
-      g.entry.cache_write_1h_tokens += c.cacheWrite1hTokens;
-      g.entry.server_tool_call_count += c.serverToolCallCount;
-      g.entry.error_count += c.errorCount;
+        g.entry.reasoningTokens = (g.entry.reasoningTokens ?? 0) + c.reasoningTokens;
+      g.entry.cachedInputTokens += c.cachedInputTokens;
+      g.entry.cacheWriteTokens += c.cacheWriteTokens;
+      if (c.cacheWrite1hTokens)
+        g.entry.cacheWrite1hTokens = (g.entry.cacheWrite1hTokens ?? 0) + c.cacheWrite1hTokens;
+      if (c.serverToolCallCount)
+        g.entry.serverToolCallCount = (g.entry.serverToolCallCount ?? 0) + c.serverToolCallCount;
+      g.entry.errorCount += c.errorCount;
       g.calls.push(c);
     }
     return [...groups.values()].map(({ entry, calls }) => {
       const cost = pricedTotal(calls);
-      const {
-        cached_input_tokens,
-        cache_write_tokens,
-        cache_write_1h_tokens,
-        server_tool_call_count,
-        error_count,
-        ...rest
-      } = entry;
-      const out: Record<string, unknown> = {
-        ...rest,
-        total_tokens: entry.input_tokens + entry.output_tokens,
-        cached_input_tokens,
-        cache_write_tokens,
-      };
-      if (cache_write_1h_tokens) out.cache_write_1h_tokens = cache_write_1h_tokens;
-      const tier = calls[0]?.serviceTier;
-      if (tier) out.service_tier = tier;
-      if (server_tool_call_count) {
-        out.server_tool_call_count = server_tool_call_count;
+      entry.totalTokens = entry.inputTokens + entry.outputTokens;
+      if (entry.serverToolCallCount) {
         const fees = calls.filter((c) => c.serverToolCallCount);
         // Only when every call that used server tools had them priced.
         if (fees.every((c) => c.serverToolCostUsd !== undefined))
-          out.server_tool_cost_usd = round8(
+          entry.serverToolCostUsd = round8(
             fees.reduce((a, c) => a + (c.serverToolCostUsd ?? 0), 0),
           );
       }
-      out.error_count = error_count;
       if (cost !== undefined) {
-        out.cost_usd = cost;
-        out.cost_source = leastCertainSource(calls);
+        entry.costUsd = cost;
+        entry.costSource = leastCertainSource(calls);
       }
       const credits = creditedTotal(calls);
-      if (credits !== undefined) out.credits = credits;
-      return out;
+      if (credits !== undefined) entry.credits = credits;
+      return entry;
     });
   }
 
@@ -4606,16 +4672,15 @@ function toolBreakdown(tools: readonly RecordedTool[]): Array<Record<string, unk
     });
 }
 
-interface UsageTotals {
-  call_count: number;
-  input_tokens: number;
-  output_tokens: number;
-  cached_input_tokens: number;
-  cache_write_tokens: number;
-  cache_write_1h_tokens: number;
-  server_tool_call_count: number;
-  error_count: number;
-}
+const usageEntryProperties = (entry: InteractionUsageEntry): Record<string, unknown> =>
+  Object.fromEntries(
+    Object.entries(entry).map(([key, value]) => [
+      key === 'cacheWrite1hTokens'
+        ? 'cache_write_1h_tokens'
+        : key.replace(/[A-Z]/g, (letter) => `_${letter.toLowerCase()}`),
+      value,
+    ]),
+  );
 
 /**
  * Creates an interaction and, for user-triggered ones, emits `ai_user_prompt_created`

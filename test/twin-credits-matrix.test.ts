@@ -1,5 +1,5 @@
 import { expect, it, vi } from 'vitest';
-import { startInteraction, type LlmCall } from '../src/index.ts';
+import { startInteraction, type InteractionUsage, type LlmCall } from '../src/index.ts';
 import type { CreditCall } from '../src/core/pricing.ts';
 import { setup } from './helpers.ts';
 
@@ -160,11 +160,12 @@ it.each([7, undefined])(
   'folds the merged call when a span credits hook records its wrapper at the limit (explicit %s)',
   (explicitCredits) => {
     const base = { provider: 'openai', model: 'overflow-model', responseId: 'overflow-twin' };
+    let midHook: InteractionUsage | undefined;
     const analytics = setup({
       limits: { maxCallsPerInteraction: 1 },
       emitLlmCalls: true,
       credits: ({ inputTokens }) => {
-        if (inputTokens === 10)
+        if (inputTokens === 10) {
           interaction.recordCall({
             ...base,
             integration: 'openai',
@@ -172,6 +173,8 @@ it.each([7, undefined])(
             costUsd: 0.5,
             credits: explicitCredits,
           });
+          midHook = interaction.usage();
+        }
         return inputTokens;
       },
     });
@@ -180,6 +183,7 @@ it.each([7, undefined])(
     interaction.recordCall({ ...base, integration: 'tracing', inputTokens: 10 });
     interaction.end();
 
+    expect(midHook).toMatchObject({ callCount: 2, inputTokens: 100, costUsd: 0.5 });
     const credits = explicitCredits ?? 100;
     expect(analytics.response()).toMatchObject({
       llm_call_count: 2,
