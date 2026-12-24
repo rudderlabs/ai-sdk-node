@@ -139,7 +139,7 @@ export class PayloadRestrictions {
     object,
     { length?: number; earlierLength?: number; fields: Map<string, PayloadRestriction> }
   >();
-  readonly #texts: string[] = [];
+  readonly #texts: Array<[text: string, uri: boolean]> = [];
   readonly #objects: Array<WeakRef<object>> = [];
   readonly #strings = new Set<string>();
   #textBudget = MAX_NODES;
@@ -222,7 +222,7 @@ export class PayloadRestrictions {
         else if (value && typeof value === 'object' && !byteValue)
           this.#objects.push(new WeakRef(value));
       } else if (uri && typeof value === 'string') {
-        this.#recordString(value);
+        this.#recordString(value, true);
       }
     }
     if (stripped) {
@@ -238,9 +238,10 @@ export class PayloadRestrictions {
       }
   }
 
-  #recordPayload(value: unknown): void {
+  /** `uriValue`: the value may be sent whole, as its preview, so only its payload is recorded. */
+  #recordPayload(value: unknown, uriValue = false): void {
     if (typeof value === 'string') {
-      this.#strings.add(value);
+      if (!uriValue) this.#strings.add(value);
       const uri = dataUriRestriction(value);
       if (uri?.payload) this.#strings.add(uri.payload);
     } else if (
@@ -255,10 +256,10 @@ export class PayloadRestrictions {
     }
   }
 
-  #recordString(value: string): void {
+  #recordString(value: string, uri = false): void {
     if (value.length >= this.#textBudget) return;
     this.#textBudget -= value.length + 1;
-    this.#texts.push(value);
+    this.#texts.push([value, uri]);
   }
 
   #fields(owner: object, length?: number): Map<string, PayloadRestriction> {
@@ -290,7 +291,7 @@ export class PayloadRestrictions {
     if (value !== null && typeof value === 'object' && this.#payloadContainers.has(value))
       return { value: undefined };
     if (typeof value === 'string') {
-      for (const text of this.#texts.splice(0)) this.#recordPayload(text);
+      for (const [text, uri] of this.#texts.splice(0)) this.#recordPayload(text, uri);
       for (const source of this.#objects.splice(0)) this.#recordPayload(source.deref());
       if (this.#strings.has(value) && !unchanged()) return { value: undefined };
     }

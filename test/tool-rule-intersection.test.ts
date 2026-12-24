@@ -219,3 +219,22 @@ it.each(modes)(
     expect(properties?.picked).toEqual({ label: 'PUBLIC' });
   },
 );
+
+it.each(modes)('sends the preview of a directly selected data URI %j', async (mode) => {
+  const { properties } = await directToolReport({
+    ...mode,
+    args: { uri: 'data:image/png;base64,PRIVATE' },
+    result: {},
+    separateResult: true,
+    properties: (live) => ({
+      whole: live.uri,
+      nested: { list: [live.uri] },
+      payload: live.uri.slice(22),
+    }),
+  });
+  expect(properties).toMatchObject({
+    whole: 'data:image/png',
+    nested: { list: ['data:image/png'] },
+  });
+  expect(properties).not.toHaveProperty('payload');
+});
