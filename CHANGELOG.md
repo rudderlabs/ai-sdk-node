@@ -16,6 +16,18 @@
 - SDK-5992: per-event sampling with stable interaction draws and `sample_rate` on kept events; answers remain unsampled by default.
 - SDK-5991: repeated pause/resume segments, JSON snapshot restoration and optional `ai_task_started` for new background runs.
 
+## [0.23.0](https://github.com/rudderlabs/ai-sdk-node/compare/v0.22.0...v0.23.0) (2026-12-24)
+
+
+### Features
+
+* **core:** read an open interaction's usage and cost [SDK-7854] ([#255](https://github.com/rudderlabs/ai-sdk-node/issues/255)) ([c3fd764](https://github.com/rudderlabs/ai-sdk-node/commit/c3fd764ede3d150cb6f3c4f20bc0e90802017b4e))
+
+
+### Miscellaneous
+
+* **deps:** bump axios and es-toolkit for security advisories ([#253](https://github.com/rudderlabs/ai-sdk-node/issues/253)) ([448c43f](https://github.com/rudderlabs/ai-sdk-node/commit/448c43f128262987c9e39ed54b4713fd2d27b3bb))
+
 ## [0.22.0](https://github.com/rudderlabs/ai-sdk-node/compare/v0.21.1...v0.22.0) (2026-12-21)
 
 
