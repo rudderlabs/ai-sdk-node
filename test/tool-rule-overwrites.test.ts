@@ -429,7 +429,7 @@ it.each(
       edit: (input) => {
         input.list = [...bytes];
       },
-      expected: { list: [1, 2] },
+      expected: { list: [] },
     },
     {
       name: 'replace object',
@@ -445,7 +445,7 @@ it.each(
       edit: (input) => {
         input.s = [...bytes];
       },
-      expected: { s: 'PUBLIC' },
+      expected: {},
     },
     {
       name: 'append list and object',
@@ -477,7 +477,7 @@ it.each(
       edit: (input) => {
         (input.list as unknown[])[0] = { toJSON: serializer };
       },
-      expected: { list: [{ k: 'PUBLIC' }] },
+      expected: { list: [{}] },
     },
     {
       name: 'shift a mixed list',
@@ -510,6 +510,56 @@ it.each(
     expect(properties?.picked, name).toEqual({ ...expected, media: { type: 'image' } });
   }
   expect(serializer).not.toHaveBeenCalled();
+});
+
+it.each(
+  captures.flatMap((capture) =>
+    [false, true].flatMap((spans) =>
+      [false, true].flatMap((app) =>
+        [false, true].map((result) => ({ capture, spans, app, result })),
+      ),
+    ),
+  ),
+)('keeps live masks without restoring snapshot values %j', async (options) => {
+  const cases = [
+    { input: { u: { email: 'SECRET' } }, edit: { u: '[REDACTED]' }, expected: { u: '[REDACTED]' } },
+    { input: { u: ['SECRET'] }, edit: { u: false }, expected: { u: false } },
+    { input: { list: [1, 2] }, edit: { list: [0, 0] }, expected: { list: [] } },
+    { input: { list: [1, 2] }, edit: { list: [] }, expected: { list: [] } },
+    { input: { list: [1, 2] }, edit: { list: [3, 2, 4] }, expected: { list: [2] } },
+    {
+      input: { list: ['SECRET', { email: 'SECRET' }, 'SECRET', 4] },
+      edit: { list: [undefined, null, '***', 4] },
+      expected: { list: [null, '***', 4] },
+    },
+    {
+      input: { o: { email: 'SECRET', label: 'PUBLIC' } },
+      edit: { o: { email: '', label: 0 } },
+      expected: { o: { email: '', label: 0 } },
+    },
+  ];
+  for (const { input, edit, expected } of cases) {
+    const root = { ...input, media: { type: 'image', data: Buffer.from('PRIVATE') } };
+    const apply = () => Object.assign(root, edit);
+    const { properties } = await directToolReport({
+      ...options,
+      args: options.result ? {} : root,
+      result: options.result ? root : {},
+      separateResult: true,
+      beforeResult: () => {
+        if (options.app && !options.result) apply();
+      },
+      when: () => {
+        if (options.app && options.result) apply();
+        return true;
+      },
+      properties: () => {
+        if (!options.app) apply();
+        return { picked: root };
+      },
+    });
+    expect(properties?.picked).toEqual({ ...expected, media: { type: 'image' } });
+  }
 });
 
 it.each(captures.flatMap((capture) => [false, true].map((spans) => ({ capture, spans }))))(

@@ -80,6 +80,7 @@ const containerKind = (value: unknown): 'list' | 'object' | undefined =>
 interface RuleSnapshot {
   value: unknown;
   position: unknown;
+  indices?: number[];
 }
 
 function guardSnapshot(
@@ -91,19 +92,21 @@ function guardSnapshot(
   const kind = containerKind(value);
   const captured = kind && snapshots.get(value as object);
   if (captured && (prior === undefined || prior === captured.position)) prior = captured.value;
-  if (value === prior || isBytes(value)) return value;
-  if (prior !== undefined && kind !== containerKind(prior)) return prior;
+  if (!kind || value === prior || isBytes(value)) return value;
+  if (prior !== undefined && kind !== containerKind(prior)) return undefined;
   if (kind === 'list') {
     const list = value as unknown[];
     const previous = Array.isArray(prior) ? (prior as unknown[]) : undefined;
+    const indices = captured && captured.value === prior ? captured.indices : undefined;
     let next = 0;
     const kept: unknown[] = [];
-    for (const item of list) {
+    for (const [offset, item] of list.entries()) {
       if (!budget.take()) break;
       let old: unknown;
       if (previous) {
-        if (list.length === previous.length) {
-          old = previous[next++];
+        const indexAtCapture = indices?.[offset];
+        if (indexAtCapture !== undefined) {
+          old = previous[indexAtCapture];
         } else {
           const itemKind = containerKind(item);
           const known = itemKind && snapshots.get(item as object)?.value;
@@ -116,7 +119,7 @@ function guardSnapshot(
               (known === undefined ? itemKind === containerKind(entry) : known === entry));
           let index = next;
           while (index < previous.length && !matches(previous[index])) {
-            if (list.length > previous.length || !budget.take()) break;
+            if (!budget.take()) break;
             index++;
           }
           if (index === previous.length || !matches(previous[index])) continue;
@@ -124,26 +127,21 @@ function guardSnapshot(
           next = index + 1;
         }
       }
-      const entry =
-        previous && typeof item === 'number' && item !== old
-          ? old
-          : guardSnapshot(item, snapshots, budget, old);
+      if (previous && typeof item === 'number' && item !== old) continue;
+      const entry = guardSnapshot(item, snapshots, budget, old);
       if (entry !== undefined) kept.push(entry);
     }
-    return previous && list.length && kept.length === 0 ? previous : kept;
+    return kept;
   }
-  if (kind === 'object') {
-    const previous = prior as Record<string, unknown> | undefined;
-    const kept: Array<[string, unknown]> = [];
-    for (const [key, item] of Object.entries(value as object)) {
-      if (!budget.take()) break;
-      if (previous && !Object.hasOwn(previous, key)) continue;
-      const entry = guardSnapshot(item, snapshots, budget, previous?.[key]);
-      if (entry !== undefined) kept.push([key, entry]);
-    }
-    return Object.fromEntries(kept);
+  const previous = prior as Record<string, unknown> | undefined;
+  const kept: Array<[string, unknown]> = [];
+  for (const [key, item] of Object.entries(value as object)) {
+    if (!budget.take()) break;
+    if (previous && !Object.hasOwn(previous, key)) continue;
+    const entry = guardSnapshot(item, snapshots, budget, previous?.[key]);
+    if (entry !== undefined) kept.push([key, entry]);
   }
-  return value;
+  return Object.fromEntries(kept);
 }
 
 /** Values the provider responses a root's projections read may hold together (a test seam). */
@@ -656,9 +654,11 @@ export function captureValue<T = unknown>(
       position = undefined;
     } else if (
       position !== undefined &&
-      ((!prior && !seed) || containerKind(position) === undefined)
-    )
-      return { value: position, json: position };
+      position !== reported &&
+      containerKind(position) !== containerKind(value)
+    ) {
+      return { value: undefined, json: undefined, invalid: true };
+    }
     if (
       rule &&
       !prior &&
@@ -674,7 +674,7 @@ export function captureValue<T = unknown>(
       };
     if (seeded && types.isProxy(value) && !prior)
       return { value: undefined, json: undefined, invalid: true };
-    const snapshotBacked = !!(ruleSnapshots && (prior ?? seed));
+    const snapshotBacked = !!(ruleSnapshots && (position !== undefined || (prior ?? seed)));
     const plainValue = rule && plainRuleValue(value, snapshotBacked);
     const serializerMemo = dispatch && rule?.serializerMemo?.(value);
     const memoHit = !!rule && dispatch && dumped.has(value);
@@ -720,11 +720,15 @@ export function captureValue<T = unknown>(
         depth,
         plainValue === true || !!serializerMemo || typeof serializer === 'function',
       );
-    const place = (output: Resolved): Resolved => {
+    const place = (output: Resolved, indices?: number[]): Resolved => {
       const target = delivered?.sameCapture ? stripBinary(output.value) : delivered?.value;
       if (output.value !== null && typeof output.value === 'object') {
         if (snapshot !== undefined && ruleSnapshots)
-          ruleSnapshots.set(output.value, { value: snapshot, position });
+          ruleSnapshots.set(output.value, {
+            value: snapshot,
+            position,
+            ...(indices && { indices }),
+          });
         if (delivered || !rule?.sources?.has(output.value))
           rule?.sources?.set(
             output.value,
@@ -857,6 +861,7 @@ export function captureValue<T = unknown>(
       }
       let invalid = false;
       let output: Resolved;
+      let indices: number[] | undefined;
       let scalars: Map<string, unknown> | undefined;
       const trackScalar = (key: string, resolved: Resolved): void => {
         if (resolved.deliveredScalar)
@@ -868,6 +873,7 @@ export function captureValue<T = unknown>(
         const positions =
           Array.isArray(value) && Array.isArray(snapshot) ? (snapshot as unknown[]) : undefined;
         const sameLength = positions && Array.isArray(value) && value.length === positions.length;
+        if (sameLength) indices = [];
         const add = (item: unknown, index: number): void => {
           if (item === omittedGetterItem) return;
           const resolved = walk(
@@ -889,9 +895,14 @@ export function captureValue<T = unknown>(
           json.push(resolved.json ?? null);
           if (resolved.value !== undefined || !resolved.invalid)
             trackScalar(String(normal.length), resolved);
-          if (resolved.value !== undefined) normal.push(resolved.value);
           // JSON gives null for unsupported returns; only cycle and depth edges are omitted.
-          else if (!resolved.invalid) normal.push(null);
+          if (
+            resolved.value !== undefined ||
+            (!resolved.invalid && !(positions && item === undefined))
+          ) {
+            indices?.push(index);
+            normal.push(resolved.value ?? null);
+          }
         };
         // Read lazily: the budget is checked before each value is requested.
         if (Array.isArray(value)) {
@@ -992,7 +1003,7 @@ export function captureValue<T = unknown>(
           cut.has(value),
         );
       if (scalars) rule?.scalarSources?.set(output.value as object, scalars);
-      output = place(output);
+      output = place(output, indices);
       remember(value, output);
       return output;
     } finally {
