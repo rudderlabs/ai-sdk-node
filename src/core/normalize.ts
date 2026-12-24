@@ -136,7 +136,7 @@ export class PayloadRestrictions {
   ): void {
     const array = Array.isArray(captured);
     const entries = Object.entries(captured);
-    if (cut && !array) this.partialKeys.set(owner, new Set(entries.map(([key]) => key)));
+    if (cut) this.partialKeys.set(owner, new Set(array ? [] : entries.map(([key]) => key)));
     else this.partialKeys.delete(owner);
     const buffer = isBytes(captured);
     const media = isObject(captured) && (isMedia(captured) || buffer);

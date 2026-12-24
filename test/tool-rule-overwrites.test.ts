@@ -399,6 +399,141 @@ it.each(captures.flatMap((capture) => [false, true].map((spans) => ({ capture, s
 );
 
 it.each(
+  captures.flatMap((capture) =>
+    [false, true].flatMap((spans) =>
+      [false, true].flatMap((app) =>
+        [false, true].map((result) => ({ capture, spans, app, result })),
+      ),
+    ),
+  ),
+)('pairs edited containers with their parent snapshot %j', async (options) => {
+  const bytes = [...Buffer.from('PRIVATE')];
+  const serializer = vi.fn(() => ({ x: [...bytes] }));
+  const cases: Array<{
+    name: string;
+    input: Record<string, unknown>;
+    edit: (input: Record<string, unknown>) => void;
+    expected: Record<string, unknown>;
+  }> = [
+    {
+      name: 'replace list',
+      input: { list: ['PUBLIC'] },
+      edit: (input) => {
+        input.list = ['PUBLIC', ...bytes];
+      },
+      expected: { list: ['PUBLIC'] },
+    },
+    {
+      name: 'replace numeric list',
+      input: { list: [1, 2] },
+      edit: (input) => {
+        input.list = [...bytes];
+      },
+      expected: { list: [1, 2] },
+    },
+    {
+      name: 'replace object',
+      input: { o: { k: 'PUBLIC' } },
+      edit: (input) => {
+        input.o = { k: 'PUBLIC', x: [...bytes] };
+      },
+      expected: { o: { k: 'PUBLIC' } },
+    },
+    {
+      name: 'change scalar to list',
+      input: { s: 'PUBLIC' },
+      edit: (input) => {
+        input.s = [...bytes];
+      },
+      expected: { s: 'PUBLIC' },
+    },
+    {
+      name: 'append list and object',
+      input: { list: ['PUBLIC'] },
+      edit: (input) => {
+        (input.list as unknown[]).push([...bytes], { x: [...bytes] });
+      },
+      expected: { list: ['PUBLIC'] },
+    },
+    {
+      name: 'replace object inside list',
+      input: { list: [{ k: 'PUBLIC' }] },
+      edit: (input) => {
+        (input.list as unknown[])[0] = { k: 'PUBLIC', x: [...bytes] };
+      },
+      expected: { list: [{ k: 'PUBLIC' }] },
+    },
+    {
+      name: 'add serializer',
+      input: { o: { k: 'PUBLIC' } },
+      edit: (input) => {
+        Object.assign(input.o as object, { toJSON: serializer });
+      },
+      expected: { o: { k: 'PUBLIC' } },
+    },
+    {
+      name: 'replace list item with a serializer',
+      input: { list: [{ k: 'PUBLIC' }] },
+      edit: (input) => {
+        (input.list as unknown[])[0] = { toJSON: serializer };
+      },
+      expected: { list: [{ k: 'PUBLIC' }] },
+    },
+    {
+      name: 'shift a mixed list',
+      input: { list: [1, { a: 1 }, 'x'] },
+      edit: (input) => {
+        (input.list as unknown[]).shift();
+      },
+      expected: { list: [{ a: 1 }, 'x'] },
+    },
+  ];
+  for (const { name, input, edit, expected } of cases) {
+    Object.assign(input, { media: { type: 'image', data: Buffer.from('PRIVATE') } });
+    const { properties } = await directToolReport({
+      ...options,
+      args: options.result ? {} : input,
+      result: options.result ? input : {},
+      separateResult: true,
+      beforeResult: () => {
+        if (options.app && !options.result) edit(input);
+      },
+      when: () => {
+        if (options.app && options.result) edit(input);
+        return true;
+      },
+      properties: () => {
+        if (!options.app) edit(input);
+        return { picked: input };
+      },
+    });
+    expect(properties?.picked, name).toEqual({ ...expected, media: { type: 'image' } });
+  }
+  expect(serializer).not.toHaveBeenCalled();
+});
+
+it.each(captures.flatMap((capture) => [false, true].map((spans) => ({ capture, spans }))))(
+  'does not verify new bytes against an array cut by the capture budget %j',
+  async (options) => {
+    const args = {
+      media: { type: 'image', data: Buffer.from('PRIVATE') },
+      list: new Array<number | string>(100_000).fill('PUBLIC'),
+    };
+    const { properties } = await directToolReport({
+      ...options,
+      args,
+      result: {},
+      separateResult: true,
+      beforeResult: () => {
+        args.list.splice(0, args.list.length, ...args.media.data);
+      },
+      properties: (args) => ({ picked: args }),
+    });
+    expect(properties?.picked).toEqual({ media: { type: 'image' } });
+  },
+);
+
+it.each(
   [false, true].flatMap((spans) => ['buffer', 'typed-array'].map((shape) => ({ spans, shape }))),
 )('does not enumerate native byte arguments for a rejecting rule %j', async ({ spans, shape }) => {
   const data = shape === 'buffer' ? Buffer.alloc(1024 * 1024) : new Uint8Array(1024 * 1024);

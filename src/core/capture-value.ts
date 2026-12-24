@@ -2,6 +2,7 @@ import { types } from 'node:util';
 import {
   Budget,
   cutMedia,
+  dataUriRestriction,
   droppedReportedPayload,
   MAX_DEPTH,
   MAX_NODES,
@@ -58,6 +59,7 @@ const capturedNonSerializers = new WeakMap<
 >();
 const capturedDepthCuts = new WeakMap<WeakMap<object, unknown>, WeakSet<object>>();
 const omittedGetterItem = Symbol('omitted getter item');
+const unpairedListItem = Symbol('unpaired list item');
 
 function matchingEntry(snapshot: unknown, parent: object | undefined, key: string): unknown {
   return snapshot !== null &&
@@ -68,27 +70,80 @@ function matchingEntry(snapshot: unknown, parent: object | undefined, key: strin
     : undefined;
 }
 
-function verifiedList(live: unknown[], snapshot: unknown[], budget: Budget): unknown[] {
-  if (
-    !live.some((item) => typeof item === 'number') &&
-    !snapshot.some((item) => typeof item === 'number')
-  )
-    return live;
-  if (live.length === snapshot.length)
-    return live.filter((item, index) => typeof item !== 'number' || item === snapshot[index]);
-  const verified: unknown[] = [];
-  let start = 0;
-  for (const entry of snapshot) {
-    let index = start;
-    while (index < live.length && !Object.is(live[index], entry)) {
-      if (!budget.take()) return verified;
-      index++;
+const containerKind = (value: unknown): 'list' | 'object' | undefined =>
+  value !== null && typeof value === 'object'
+    ? Array.isArray(value)
+      ? 'list'
+      : 'object'
+    : undefined;
+
+interface RuleSnapshot {
+  value: unknown;
+  position: unknown;
+}
+
+function guardSnapshot(
+  value: unknown,
+  snapshots: WeakMap<object, RuleSnapshot>,
+  budget: Budget,
+  prior?: unknown,
+): unknown {
+  const kind = containerKind(value);
+  const captured = kind && snapshots.get(value as object);
+  if (captured && (prior === undefined || prior === captured.position)) prior = captured.value;
+  if (value === prior || isBytes(value)) return value;
+  if (prior !== undefined && kind !== containerKind(prior)) return prior;
+  if (kind === 'list') {
+    const list = value as unknown[];
+    const previous = Array.isArray(prior) ? (prior as unknown[]) : undefined;
+    let next = 0;
+    const kept: unknown[] = [];
+    for (const item of list) {
+      if (!budget.take()) break;
+      let old: unknown;
+      if (previous) {
+        if (list.length === previous.length) {
+          old = previous[next++];
+        } else {
+          const itemKind = containerKind(item);
+          const known = itemKind && snapshots.get(item as object)?.value;
+          const matches = (entry: unknown) =>
+            Object.is(item, entry) ||
+            (typeof item === 'string' &&
+              item.startsWith('data:') &&
+              dataUriRestriction(entry)?.preview === item) ||
+            (itemKind &&
+              (known === undefined ? itemKind === containerKind(entry) : known === entry));
+          let index = next;
+          while (index < previous.length && !matches(previous[index])) {
+            if (list.length > previous.length || !budget.take()) break;
+            index++;
+          }
+          if (index === previous.length || !matches(previous[index])) continue;
+          old = previous[index];
+          next = index + 1;
+        }
+      }
+      const entry =
+        previous && typeof item === 'number' && item !== old
+          ? old
+          : guardSnapshot(item, snapshots, budget, old);
+      if (entry !== undefined) kept.push(entry);
     }
-    if (index === live.length) continue;
-    verified.push(live[index]);
-    start = index + 1;
+    return previous && list.length && kept.length === 0 ? previous : kept;
   }
-  return verified;
+  if (kind === 'object') {
+    const previous = prior as Record<string, unknown> | undefined;
+    const kept: Array<[string, unknown]> = [];
+    for (const [key, item] of Object.entries(value as object)) {
+      if (!budget.take()) break;
+      if (previous && !Object.hasOwn(previous, key)) continue;
+      const entry = guardSnapshot(item, snapshots, budget, previous?.[key]);
+      if (entry !== undefined) kept.push([key, entry]);
+    }
+    return Object.fromEntries(kept);
+  }
+  return value;
 }
 
 /** Values the provider responses a root's projections read may hold together (a test seam). */
@@ -376,6 +431,7 @@ export function captureValue<T = unknown>(
   let detached: Map<object, unknown> | undefined;
   const path = new Set<object>();
   let rule: RuleWalk | undefined;
+  let ruleSnapshots: WeakMap<object, RuleSnapshot> | undefined;
   let readLive: ReadOnce | undefined;
   const live = new Map<object, Resolved>();
   const priorCosts = new WeakMap<object, number>();
@@ -528,7 +584,7 @@ export function captureValue<T = unknown>(
     parent?: object,
     seeded = false,
     ignoreAlias = false,
-    listSnapshot?: unknown[],
+    position?: unknown,
   ): Resolved => {
     if (rule) {
       const report = reportOf();
@@ -593,6 +649,16 @@ export function captureValue<T = unknown>(
       memo.get(value) ??
       (ignoreAlias ? undefined : alias) ??
       (saved && { value: saved.get(value), json: saved.get(value) });
+    const own = memo.get(value);
+    const reported = own ? own.value : seed ? seed.get(value) : prior?.value;
+    if (position === unpairedListItem) {
+      if (!prior && !seed) return { value: undefined, json: undefined, invalid: true };
+      position = undefined;
+    } else if (
+      position !== undefined &&
+      ((!prior && !seed) || containerKind(position) === undefined)
+    )
+      return { value: position, json: position };
     if (
       rule &&
       !prior &&
@@ -608,12 +674,14 @@ export function captureValue<T = unknown>(
       };
     if (seeded && types.isProxy(value) && !prior)
       return { value: undefined, json: undefined, invalid: true };
-    const plainValue = rule && plainRuleValue(value);
+    const snapshotBacked = !!(ruleSnapshots && (prior ?? seed));
+    const plainValue = rule && plainRuleValue(value, snapshotBacked);
     const serializerMemo = dispatch && rule?.serializerMemo?.(value);
     const memoHit = !!rule && dispatch && dumped.has(value);
     const capturedSerializer =
       prior?.serialized ?? (saved && serializedMemoEntries.get(saved)?.has(value));
-    const serializerIsLive = rule && !plainValue && dispatch && !capturedSerializer;
+    const serializerIsLive =
+      rule && !plainValue && dispatch && !capturedSerializer && !snapshotBacked;
     let serializer: unknown;
     if (serializerIsLive && !memoHit && serializerMemo !== 'only') {
       try {
@@ -627,19 +695,18 @@ export function captureValue<T = unknown>(
       (ignoreAlias || rule.useLive?.(value) !== false) &&
       !capturedSerializer &&
       plainValue;
-    // This report's own capture of the value is newer than a seed from an earlier report.
-    const own = memo.get(value);
-    const reported = own ? own.value : seed ? seed.get(value) : prior?.value;
     const earlierPayloads = report instanceof ToolRuleCapture ? report.payloads : undefined;
-    const verifySnapshot =
-      plain &&
-      !rule?.useLive &&
-      (payloads?.hasPayload === true || earlierPayloads?.hasPayload === true);
+    const snapshot =
+      ruleSnapshots &&
+      (own && position !== undefined && seed?.get(value) === position
+        ? reported
+        : (position ?? reported));
     const partialKeys =
-      verifySnapshot && !reported
+      ruleSnapshots && !reported
         ? (payloads?.partialKeys.get(value) ?? earlierPayloads?.partialKeys.get(value))
         : undefined;
-    const verified = verifySnapshot && (Array.isArray(reported) ? reported : listSnapshot);
+    if (partialKeys && Array.isArray(value))
+      return { value: undefined, json: undefined, invalid: true };
     if (rule && (seed || (prior && !rule.useLive)) && droppedReportedPayload(reported)) {
       if (prior) chargePrior(prior.value, before);
       return { value: undefined, json: undefined, invalid: true };
@@ -656,6 +723,8 @@ export function captureValue<T = unknown>(
     const place = (output: Resolved): Resolved => {
       const target = delivered?.sameCapture ? stripBinary(output.value) : delivered?.value;
       if (output.value !== null && typeof output.value === 'object') {
+        if (snapshot !== undefined && ruleSnapshots)
+          ruleSnapshots.set(output.value, { value: snapshot, position });
         if (delivered || !rule?.sources?.has(output.value))
           rule?.sources?.set(
             output.value,
@@ -796,6 +865,9 @@ export function captureValue<T = unknown>(
       if (Array.isArray(value) || value instanceof Set) {
         const json: unknown[] = [];
         const normal: unknown[] = [];
+        const positions =
+          Array.isArray(value) && Array.isArray(snapshot) ? (snapshot as unknown[]) : undefined;
+        const sameLength = positions && Array.isArray(value) && value.length === positions.length;
         const add = (item: unknown, index: number): void => {
           if (item === omittedGetterItem) return;
           const resolved = walk(
@@ -807,9 +879,7 @@ export function captureValue<T = unknown>(
             value,
             seeded || (plain && !!prior),
             ignoreAlias,
-            Array.isArray(item) && verified && Array.isArray(verified[index])
-              ? (verified[index] as unknown[])
-              : undefined,
+            sameLength ? positions[index] : positions && unpairedListItem,
           );
           const getter = !rule && getterReads?.get(value)?.get(index);
           if (getter)
@@ -847,14 +917,23 @@ export function captureValue<T = unknown>(
           }
         }
         output = {
-          value: verified ? verifiedList(normal, verified, budget) : normal,
+          value: normal,
           json: value instanceof Set ? {} : json,
           invalid: value instanceof Set ? false : invalid,
         };
       } else {
         const json: Array<[string, unknown]> = [];
         const normal: Array<[string, unknown]> = [];
+        const positions =
+          snapshot && typeof snapshot === 'object' && !Array.isArray(snapshot)
+            ? (snapshot as Record<string, unknown>)
+            : undefined;
         const visit = (key: string, read: () => unknown): void => {
+          if (
+            (positions && !Object.hasOwn(positions, key)) ||
+            (partialKeys && !partialKeys.has(key))
+          )
+            return;
           let item: unknown;
           try {
             item = read();
@@ -873,6 +952,7 @@ export function captureValue<T = unknown>(
             value,
             seeded || (plain && !!prior),
             ignoreAlias,
+            positions?.[key],
           );
           invalid ||= resolved.invalid === true;
           if (resolved.json !== undefined) json.push([key, resolved.json]);
@@ -889,8 +969,6 @@ export function captureValue<T = unknown>(
           }
         } else {
           for (const key of entries?.keys() ?? Object.keys(value)) {
-            if (verifySnapshot && reported && !Object.hasOwn(reported, key)) continue;
-            if (partialKeys && !partialKeys.has(key)) continue;
             if (spent()) {
               // A cut media object may have lost its marker: its payload goes too.
               normal.splice(0, normal.length, ...cutMedia(value, normal, () => read('type')));
@@ -935,8 +1013,15 @@ export function captureValue<T = unknown>(
   const resolveRule: ResolveRule = (value, options = {}, limit, depth) => {
     const previous = rule;
     const previousReads = readLive;
+    const previousSnapshots = ruleSnapshots;
     rule = options;
     readLive = undefined;
+    const report = reportOf();
+    ruleSnapshots =
+      !options.useLive &&
+      (payloads?.hasPayload || (report instanceof ToolRuleCapture && report.payloads.hasPayload))
+        ? new WeakMap()
+        : undefined;
     try {
       const output = limit
         ? root(() => {
@@ -944,11 +1029,12 @@ export function captureValue<T = unknown>(
             return walk(value, '', depth).value;
           })
         : resolve(value);
-      return output;
+      return ruleSnapshots ? guardSnapshot(output, ruleSnapshots, new Budget()) : output;
     } finally {
       live.clear();
       rule = previous;
       readLive = previousReads;
+      ruleSnapshots = previousSnapshots;
     }
   };
   // UTF-8 bytes of the memoised json as compact JSON. It shares sub-trees, so each place counts

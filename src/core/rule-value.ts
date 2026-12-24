@@ -12,7 +12,7 @@ export function ruleSerializer(value: object): PropertyDescriptor | undefined {
   return undefined;
 }
 
-export function plainRuleValue(value: unknown): value is object {
+export function plainRuleValue(value: unknown, ignoreSerializer = false): value is object {
   if (value === null || typeof value !== 'object' || types.isProxy(value)) return false;
   const array = Array.isArray(value);
   const prototype: object | null = Object.getPrototypeOf(value) as object | null;
@@ -26,6 +26,7 @@ export function plainRuleValue(value: unknown): value is object {
     types.isBoxedPrimitive(value)
   )
     return false;
+  if (ignoreSerializer) return true;
   const descriptor = ruleSerializer(value);
   return !descriptor || ('value' in descriptor && typeof descriptor.value !== 'function');
 }
