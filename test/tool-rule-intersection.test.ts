@@ -1,0 +1,221 @@
+import { createHash } from 'node:crypto';
+import { expect, it, vi } from 'vitest';
+import { directToolReport } from './tool-rule-properties-driver.ts';
+
+vi.mock('node:crypto', { spy: true });
+
+const modes = [false, true].flatMap((capture) =>
+  [false, true].map((spans) => ({ capture, spans })),
+);
+const media = () => ({ type: 'image', data: Buffer.from('PRIVATE') });
+
+const orderCases = [
+  { name: 'remove first', order: [1, 2] },
+  { name: 'remove middle', order: [0, 2] },
+  { name: 'swap', order: [1, 0, 2] },
+  { name: 'reverse', order: [2, 1, 0] },
+  { name: 'shallow copies', order: [2, 0], copy: 'shallow' },
+  { name: 'equal copies', order: [2, 0], copy: 'deep' },
+  { name: 'nested lists', order: [1, 2, 0], copy: 'lists' },
+  { name: 'swap and mask', order: [1, 0, 2], mask: true },
+];
+
+it.each(modes.flatMap((mode) => orderCases.map((entry) => ({ ...mode, ...entry }))))(
+  'A: keeps surviving rows in live order ($name, capture=$capture, spans=$spans)',
+  async ({ order, copy, mask, ...mode }) => {
+    const rows = [
+      { id: 'a', bbox: [10, 5, 90, 50] },
+      { id: 'b', bbox: [10, 20, 90, 120] },
+      { id: 'c', bbox: [1, 2, 3, 4] },
+    ];
+    const source: Array<number[] | (typeof rows)[number]> =
+      copy === 'lists' ? rows.map(({ bbox }) => bbox) : rows;
+    const args = { media: media(), rows: source };
+    const expected = order.map((index) =>
+      mask && index === 1 ? { bbox: rows[index]!.bbox } : structuredClone(source[index]),
+    );
+    const { properties } = await directToolReport({
+      ...mode,
+      args,
+      result: {},
+      separateResult: true,
+      properties: () => {
+        const reordered = order.map((index) => source[index]!);
+        if (mask) rows[1]!.id = '[REDACTED]';
+        args.rows =
+          copy === 'deep'
+            ? structuredClone(reordered)
+            : copy === 'shallow'
+              ? reordered.map((row) => (Array.isArray(row) ? row : { ...row }))
+              : reordered;
+        return { picked: args };
+      },
+    });
+    expect(properties?.picked).toEqual({ media: { type: 'image' }, rows: expected });
+  },
+);
+
+it.each(
+  modes.flatMap((mode) =>
+    [false, true].flatMap((payload) =>
+      ['[REDACTED]', null, 0, 'S***T', { whole: '[REDACTED]' }].map((mask) => ({
+        ...mode,
+        payload,
+        mask,
+      })),
+    ),
+  ),
+)('B/C: verifies masks only beside payloads %j', async ({ payload, mask, ...mode }) => {
+  const args = { ...(payload && { media: media() }), u: { email: 'SECRET', k: 1 } };
+  const edited = typeof mask === 'object' && mask ? mask.whole : { email: mask, k: 1 };
+  const { properties } = await directToolReport({
+    ...mode,
+    args,
+    result: {},
+    separateResult: true,
+    properties: (live) => {
+      live.u = edited;
+      return { picked: live };
+    },
+  });
+  expect(properties?.picked).toEqual(
+    payload
+      ? { media: { type: 'image' }, ...(typeof edited === 'object' && { u: { k: 1 } }) }
+      : { u: edited },
+  );
+});
+
+it.each(modes.flatMap((mode) => [false, true].map((reverse) => ({ ...mode, reverse }))))(
+  'D: serializes the direct selection independently of key order %j',
+  async ({ reverse, ...mode }) => {
+    const args = { media: media(), user: { field: 'PUBLIC' } };
+    const toJSON = vi.fn(() => 'MASKED');
+    const { properties } = await directToolReport({
+      ...mode,
+      args,
+      result: {},
+      separateResult: true,
+      properties: (live) => {
+        live.user = { field: 'PRIVATE', toJSON };
+        return reverse ? { user: live.user, picked: live } : { picked: live, user: live.user };
+      },
+    });
+    expect(properties?.user).toBe('MASKED');
+    expect(JSON.stringify(properties)).not.toContain('PRIVATE');
+    expect(toJSON).toHaveBeenCalledTimes(1);
+  },
+);
+
+it.each(modes.flatMap((mode) => [false, true].map((unchanged) => ({ ...mode, unchanged }))))(
+  'E: strips a payload beside an added marker before verification %j',
+  async ({ unchanged, ...mode }) => {
+    const { properties } = await directToolReport({
+      ...mode,
+      args: { media: { type: 'image', data: Buffer.from('OTHER') }, blob: { data: 'public-data' } },
+      result: {},
+      separateResult: true,
+      properties: (live) => {
+        Object.assign(
+          live.blob,
+          unchanged ? { mime_type: undefined } : { mime_type: 'image/png', data: 'REPLACED' },
+        );
+        return { picked: live };
+      },
+    });
+    expect(properties?.picked).toEqual({ media: { type: 'image' }, blob: {} });
+  },
+);
+
+it.each(modes)('F: rejects cloned numeric payload in a combined report %j', async (mode) => {
+  const { properties } = await directToolReport({
+    ...mode,
+    args: { media: { type: 'image', data: [...Buffer.from('PRIVATE')] } },
+    result: {},
+    properties: (live) => {
+      live.media = structuredClone({ data: live.media.data });
+      return { picked: live };
+    },
+  });
+  expect(properties?.picked).toEqual({ media: {} });
+});
+
+it.each(modes)('G: strips fresh media with a captured serialized marker %j', async (mode) => {
+  let format = 'image/png';
+  const toJSON = vi.fn(() => format);
+  const { properties } = await directToolReport({
+    ...mode,
+    args: { media: media(), fmt: { toJSON } },
+    result: {},
+    separateResult: true,
+    properties: (live) => {
+      format = 'image/jpeg';
+      return { fresh: { mime_type: live.fmt, data: 'UFJJVkFURQ==' } };
+    },
+  });
+  expect(properties?.fresh).not.toHaveProperty('data');
+});
+
+it.each(modes)('H: does not hash repeated payloads before rejecting a rule %j', async (mode) => {
+  const payload = { type: 'image', data: 'x'.repeat(1024 * 1024) };
+  const calls = vi.mocked(createHash);
+  calls.mockClear();
+  const when = vi.fn(() => false);
+  const properties = vi.fn();
+  await directToolReport({
+    ...mode,
+    args: { photos: Array.from({ length: 1024 }, () => payload) },
+    result: {},
+    separateResult: true,
+    when,
+    properties,
+  });
+  expect(when).toHaveBeenCalledOnce();
+  expect(calls).not.toHaveBeenCalled();
+  expect(properties).not.toHaveBeenCalled();
+});
+
+it.each(modes)('honors Map deletions without guarding the payload-free result %j', async (mode) => {
+  const row = new Map([
+    ['removed', 'SECRET'],
+    ['masked', 'SECRET'],
+    ['kept', 'PUBLIC'],
+  ]);
+  const result = { status: 'original' };
+  const { properties } = await directToolReport({
+    ...mode,
+    args: { media: media(), row, list: [null, 1] },
+    result,
+    separateResult: true,
+    properties: (args) => {
+      row.delete('removed');
+      row.set('masked', '[REDACTED]');
+      args.list = [undefined, 1];
+      result.status = 'changed';
+      return { picked: args, result_pick: result };
+    },
+  });
+  expect(properties?.picked).toEqual({
+    media: { type: 'image' },
+    row: { kept: 'PUBLIC' },
+    list: [1],
+  });
+  expect(properties?.result_pick).toEqual({ status: 'changed' });
+});
+
+it.each(modes)(
+  'verifies a root against its first snapshot when reported again %j',
+  async (mode) => {
+    const args = { photo: 'data:image/png;base64,PRIVATE', label: 'PUBLIC' };
+    const { properties } = await directToolReport({
+      ...mode,
+      args,
+      result: args,
+      separateResult: true,
+      beforeResult: () => {
+        args.photo = 'PRIVATE';
+      },
+      properties: (live) => ({ picked: live }),
+    });
+    expect(properties?.picked).toEqual({ label: 'PUBLIC' });
+  },
+);

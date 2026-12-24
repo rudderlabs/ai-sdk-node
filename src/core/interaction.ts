@@ -3639,8 +3639,9 @@ export class Interaction {
           if (extra && typeof extra === 'object' && !Array.isArray(extra))
             outcome.properties = resolve
               ? guardEventProperties(
-                  stripBinary(resolve(extra, { seeds: tool.capturedValues })) as
-                    Record<string, unknown> | undefined,
+                  stripBinary(
+                    resolve(extra, { seeds: tool.capturedValues, roots: [args, result] }),
+                  ) as Record<string, unknown> | undefined,
                   this.capture,
                   TOOL_EVENT_RESERVED,
                 )
@@ -3648,7 +3649,8 @@ export class Interaction {
                   undefined,
                   (_unused, _resolve, _size, _failed, _top, resolveRule) =>
                     guardEventProperties(
-                      resolveRule(extra) as Record<string, unknown> | undefined,
+                      resolveRule(extra, { roots: [args, result] }) as
+                        Record<string, unknown> | undefined,
                       this.capture,
                       TOOL_EVENT_RESERVED,
                     ),

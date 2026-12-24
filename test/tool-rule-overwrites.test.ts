@@ -159,8 +159,7 @@ it.each(captures)(
       properties: (input) => ({ picked: input, copied: { ...input }, extracted: input.photo }),
     });
     expect(properties?.picked).toEqual({
-      photo: 'data:image/png',
-      parts: ['data:audio/wav', 'PUBLIC'],
+      parts: ['PUBLIC'],
       label: 'PUBLIC',
     });
     expect(properties?.copied).toEqual({ parts: ['data:audio/wav', 'PUBLIC'], label: 'PUBLIC' });
@@ -194,7 +193,7 @@ it.each(
       return { picked, moved: { photo, bytes, label: 'PUBLIC' } };
     },
   });
-  expect(properties?.picked).toEqual({ photo: { label: 'PUBLIC' }, blob: {} });
+  expect(properties?.picked).toEqual({ photo: { label: 'PUBLIC' } });
   expect(properties?.moved).toEqual({ label: 'PUBLIC' });
 });
 
@@ -520,22 +519,22 @@ it.each(
       ),
     ),
   ),
-)('keeps live masks without restoring snapshot values %j', async (options) => {
+)('omits live masks without restoring snapshot values %j', async (options) => {
   const cases = [
-    { input: { u: { email: 'SECRET' } }, edit: { u: '[REDACTED]' }, expected: { u: '[REDACTED]' } },
-    { input: { u: ['SECRET'] }, edit: { u: false }, expected: { u: false } },
+    { input: { u: { email: 'SECRET' } }, edit: { u: '[REDACTED]' }, expected: {} },
+    { input: { u: ['SECRET'] }, edit: { u: false }, expected: {} },
     { input: { list: [1, 2] }, edit: { list: [0, 0] }, expected: { list: [] } },
     { input: { list: [1, 2] }, edit: { list: [] }, expected: { list: [] } },
     { input: { list: [1, 2] }, edit: { list: [3, 2, 4] }, expected: { list: [2] } },
     {
       input: { list: ['SECRET', { email: 'SECRET' }, 'SECRET', 4] },
       edit: { list: [undefined, null, '***', 4] },
-      expected: { list: [null, '***', 4] },
+      expected: { list: [4] },
     },
     {
       input: { o: { email: 'SECRET', label: 'PUBLIC' } },
       edit: { o: { email: '', label: 0 } },
-      expected: { o: { email: '', label: 0 } },
+      expected: { o: {} },
     },
   ];
   for (const { input, edit, expected } of cases) {

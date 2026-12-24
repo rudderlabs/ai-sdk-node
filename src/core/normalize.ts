@@ -1,4 +1,3 @@
-import { createHash } from 'node:crypto';
 import { types } from 'node:util';
 
 const isObject = (v: unknown): v is Record<string, unknown> =>
@@ -53,6 +52,7 @@ function stripNormal(
   value: unknown,
   shared?: Map<object, unknown>,
   origins?: WeakMap<object, object>,
+  layouts?: WeakMap<object, number[]>,
 ): unknown {
   if (typeof value === 'string') {
     const uri = DATA_URI.exec(value);
@@ -63,13 +63,30 @@ function stripNormal(
   const known = shared?.get(value);
   if (known !== undefined) return known;
   const media = !Array.isArray(value) && isMedia(value);
-  const out = Array.isArray(value)
-    ? value.filter((v) => !isBytes(v)).map((v) => stripNormal(v, shared, origins))
-    : Object.fromEntries(
-        Object.entries(value)
-          .filter(([k, v]) => !isBytes(v) && !(media && PAYLOAD_KEYS.has(k)))
-          .map(([k, v]) => [k, stripNormal(v, shared, origins)]),
-      );
+  let out: object;
+  if (Array.isArray(value)) {
+    const kept: unknown[] = [];
+    let indices: number[] | undefined;
+    for (const [index, item] of value.entries()) {
+      if (isBytes(item)) {
+        if (layouts && !indices) indices = Array.from({ length: index }, (_, slot) => slot);
+      } else {
+        indices?.push(index);
+        kept.push(stripNormal(item, shared, origins, layouts));
+      }
+    }
+    if (indices) {
+      indices.push(value.length);
+      layouts?.set(kept, indices);
+    }
+    out = kept;
+  } else {
+    out = Object.fromEntries(
+      Object.entries(value)
+        .filter(([k, v]) => !isBytes(v) && !(media && PAYLOAD_KEYS.has(k)))
+        .map(([k, v]) => [k, stripNormal(v, shared, origins, layouts)]),
+    );
+  }
   shared?.set(value, out);
   if (origins) origins.set(out, origins.get(value) ?? value);
   return out;
@@ -85,7 +102,7 @@ export function hasMediaMarker(keys: Iterable<string>, kind: unknown): boolean {
   return false;
 }
 
-const stripMarkedPayload = (
+export const stripMarkedPayload = (
   keys: Iterable<string>,
   kind: unknown,
   kept: Array<[string, unknown]>,
@@ -122,9 +139,14 @@ export class PayloadRestrictions {
     object,
     { length?: number; earlierLength?: number; fields: Map<string, PayloadRestriction> }
   >();
-  readonly #strings = new Map<number, Set<string>>();
+  readonly #texts: string[] = [];
+  readonly #objects: Array<WeakRef<object>> = [];
+  readonly #strings = new Set<string>();
+  #textBudget = MAX_NODES;
   readonly #payloadContainers = new WeakSet<object>();
   readonly #scannedPayloads = new WeakSet<object>();
+  readonly #capturedPayloads = new WeakSet<object>();
+  readonly affected = new WeakSet<object>();
   readonly partialKeys = new WeakMap<object, ReadonlySet<string>>();
   hasPayload = false;
 
@@ -133,9 +155,10 @@ export class PayloadRestrictions {
     captured: object,
     read: (key: string | number) => unknown,
     cut: boolean,
+    normalized: object,
   ): void {
     const array = Array.isArray(captured);
-    const entries = Object.entries(captured);
+    const entries: Array<[string, unknown]> = Object.entries(captured);
     if (cut) this.partialKeys.set(owner, new Set(array ? [] : entries.map(([key]) => key)));
     else this.partialKeys.delete(owner);
     const buffer = isBytes(captured);
@@ -147,7 +170,9 @@ export class PayloadRestrictions {
       position.length = captured.length;
     }
     let hasPayload = false;
+    let stripped = buffer;
     for (const [key, value] of entries) {
+      if (value && typeof value === 'object' && this.#capturedPayloads.has(value)) stripped = true;
       const prior = fields?.get(key);
       if (prior?.marker) {
         prior.value = typeof value === 'string' ? value : undefined;
@@ -155,7 +180,7 @@ export class PayloadRestrictions {
       }
       const byteValue = isBytes(value);
       const mediaPayload = media && PAYLOAD_KEYS.has(key);
-      const uri = mediaPayload ? undefined : dataUriRestriction(value);
+      const uri = !mediaPayload && typeof value === 'string' ? DATA_URI.exec(value) : null;
       const dropped = mediaPayload || byteValue;
       hasPayload ||= mediaPayload;
       const empty = !byteValue && isObject(value) && Object.keys(value).length === 0;
@@ -174,10 +199,15 @@ export class PayloadRestrictions {
       }
       if (!dropped && !uri && !blob && !prior) continue;
       this.hasPayload = true;
+      stripped ||= dropped || !!uri || blob;
       const positions = this.#fields(owner, array ? captured.length : undefined);
       const preview =
         !dropped && (!prior || prior.value !== undefined)
-          ? (uri?.preview ?? (blob ? {} : undefined))
+          ? uri
+            ? uriPreview(uri)
+            : blob
+              ? {}
+              : undefined
           : undefined;
       positions.set(key, {
         value: preview,
@@ -188,10 +218,17 @@ export class PayloadRestrictions {
       if (mediaPayload) {
         if (original !== null && typeof original === 'object')
           this.#payloadContainers.add(original);
-        this.#recordPayload(value);
-      } else if (uri?.payload) {
-        this.#recordString(uri.payload);
+        if (typeof value === 'string') this.#recordString(value);
+        else if (value && typeof value === 'object' && !byteValue)
+          this.#objects.push(new WeakRef(value));
+      } else if (uri && typeof value === 'string') {
+        this.#recordString(value);
       }
+    }
+    if (stripped) {
+      this.#capturedPayloads.add(captured);
+      this.#capturedPayloads.add(normalized);
+      this.affected.add(owner);
     }
     if (hasPayload && isObject(captured))
       for (const key of MEDIA_MARKERS) {
@@ -203,9 +240,9 @@ export class PayloadRestrictions {
 
   #recordPayload(value: unknown): void {
     if (typeof value === 'string') {
-      this.#recordString(value);
+      this.#strings.add(value);
       const uri = dataUriRestriction(value);
-      if (uri?.payload) this.#recordString(uri.payload);
+      if (uri?.payload) this.#strings.add(uri.payload);
     } else if (
       value !== null &&
       typeof value === 'object' &&
@@ -219,9 +256,9 @@ export class PayloadRestrictions {
   }
 
   #recordString(value: string): void {
-    let hashes = this.#strings.get(value.length);
-    if (!hashes) this.#strings.set(value.length, (hashes = new Set()));
-    hashes.add(payloadHash(value));
+    if (value.length >= this.#textBudget) return;
+    this.#textBudget -= value.length + 1;
+    this.#texts.push(value);
   }
 
   #fields(owner: object, length?: number): Map<string, PayloadRestriction> {
@@ -253,15 +290,13 @@ export class PayloadRestrictions {
     if (value !== null && typeof value === 'object' && this.#payloadContainers.has(value))
       return { value: undefined };
     if (typeof value === 'string') {
-      const hashes = this.#strings.get(value.length);
-      if (hashes && !unchanged() && hashes.has(payloadHash(value))) return { value: undefined };
+      for (const text of this.#texts.splice(0)) this.#recordPayload(text);
+      for (const source of this.#objects.splice(0)) this.#recordPayload(source.deref());
+      if (this.#strings.has(value) && !unchanged()) return { value: undefined };
     }
     return undefined;
   }
 }
-
-const payloadHash = (value: string): string =>
-  createHash('sha256').update(value, 'utf16le').digest('hex');
 
 /** A media or `Buffer`-typed object the budget cut: its marker may be among the values left out, so its payload goes too. */
 export const cutMedia = (
@@ -691,8 +726,13 @@ export function stripEntry(value: unknown, bag: object): { present: boolean; val
 }
 
 /** {@link stripBinary} of an already captured value, each distinct container stripped once (see `shared`). */
-export function stripShared(value: unknown, shared: Map<object, unknown>): unknown {
-  return isBytes(value) ? undefined : stripNormal(value, shared);
+export function stripShared(
+  value: unknown,
+  shared: Map<object, unknown>,
+  origins?: WeakMap<object, object>,
+  layouts?: WeakMap<object, number[]>,
+): unknown {
+  return isBytes(value) ? undefined : stripNormal(value, shared, origins, layouts);
 }
 
 /** {@link stripBinary} of each entry on its own, so each has its own budget; undefined entries go. */
