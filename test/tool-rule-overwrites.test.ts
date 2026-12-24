@@ -242,6 +242,78 @@ it.each(
   });
 });
 
+it.each(captures.flatMap((capture) => [false, true].map((spans) => ({ capture, spans }))))(
+  'keeps a fresh bbox whose adjacent pairs occur separately in the payload %j',
+  async (options) => {
+    const data = [10, 20, 0, 20, 90, 0, 90, 120];
+    for (const bytes of [data, Buffer.from(data)]) {
+      const { properties } = await directToolReport({
+        ...options,
+        args: { media: { type: 'image', data: bytes } },
+        result: {},
+        properties: (args) => {
+          const bbox = [10, 20, 90, 120];
+          args.bbox = bbox;
+          return { bbox, picked: args };
+        },
+      });
+      expect(properties?.bbox).toEqual([10, 20, 90, 120]);
+      expect(properties?.picked).toEqual({ media: { type: 'image' }, bbox: [10, 20, 90, 120] });
+    }
+  },
+);
+
+it.each(
+  captures.flatMap((capture) =>
+    [false, true].flatMap((spans) => [false, true].map((wrapped) => ({ capture, spans, wrapped }))),
+  ),
+)('withholds PRIVATE bytes appended after PUBLIC between tool reports %j', async (options) => {
+  const args = {
+    list: ['PUBLIC'] as (string | number)[],
+    media: { type: 'image', data: Buffer.from('PRIVATE') },
+  };
+  const { properties } = await directToolReport({
+    ...options,
+    args,
+    result: {},
+    separateResult: true,
+    beforeResult: () => {
+      args.list.push(...args.media.data);
+      Reflect.deleteProperty(args, 'media');
+    },
+    properties: (args) => ({ picked: options.wrapped ? { list: args.list } : args }),
+  });
+  expect(properties?.picked).toEqual({ list: ['PUBLIC'] });
+});
+
+it.each(captures.flatMap((capture) => [false, true].map((spans) => ({ capture, spans }))))(
+  'withholds copied byte runs after labels and inside nested lists %j',
+  async (options) => {
+    const args = { media: { type: 'image', data: Buffer.from('PRIVATE') }, label: 'PUBLIC' };
+    const { properties } = await directToolReport({
+      ...options,
+      args,
+      result: {},
+      separateResult: true,
+      beforeResult: () => {
+        const bytes = Array.from(args.media.data);
+        Object.assign(args, {
+          mixed: ['PUBLIC', 300, ...bytes.slice(1, -1), 301, 'PUBLIC'],
+          shortPadded: [250, ...bytes.slice(1, 2), 251],
+          nested: [
+            ['PUBLIC', 250, ...bytes.slice(1, -1), 251],
+            ['PUBLIC', ...bytes],
+          ],
+        });
+        args.media.data.fill(0);
+        Reflect.deleteProperty(args, 'media');
+      },
+      properties: (args) => ({ picked: args }),
+    });
+    expect(properties?.picked).toEqual({ label: 'PUBLIC' });
+  },
+);
+
 it.each(
   [false, true].flatMap((spans) => ['buffer', 'typed-array'].map((shape) => ({ spans, shape }))),
 )('does not enumerate native byte arguments for a rejecting rule %j', async ({ spans, shape }) => {

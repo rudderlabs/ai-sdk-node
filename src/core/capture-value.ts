@@ -544,7 +544,7 @@ export function captureValue<T = unknown>(
       ArrayBuffer.isView(value) ||
       (rule ? types.isArrayBuffer(value) : value instanceof ArrayBuffer)
     ) {
-      if (!rule) payloads?.recordNativeBytes();
+      if (!rule) payloads?.recordNativeBytes(value as ArrayBuffer | ArrayBufferView, budget);
       // Native bytes remain in the pass view only. Sizing converts them without toJSON.
       return { value, json: value };
     }
@@ -620,16 +620,20 @@ export function captureValue<T = unknown>(
         plainValue === true || !!serializerMemo || typeof serializer === 'function',
       );
     const keepSnapshotBytes = (output: Resolved): Resolved => {
-      if (rule && !rule.useLive && parent && output.value && typeof output.value === 'object') {
+      if (rule && !rule.useLive && output.value && typeof output.value === 'object') {
         const earlier = report instanceof ToolRuleCapture ? report : undefined;
-        const current = memo.get(parent);
-        if (current || earlier?.has(parent)) {
-          const snapshot = matchingEntry(current?.value ?? earlier?.get(parent), parent, key);
+        const current = parent && memo.get(parent);
+        const ownSnapshot =
+          Array.isArray(output.value) && Array.isArray(reported) ? reported : undefined;
+        if (ownSnapshot || (parent && (current || earlier?.has(parent)))) {
+          const snapshot =
+            ownSnapshot ??
+            matchingEntry(current?.value ?? (parent && earlier?.get(parent)), parent, key);
           const descend = !prior;
           let kept = output.value as unknown;
           if (payloads) kept = payloads.restrictByteCopies(kept, snapshot, budget, descend);
           if (earlier && earlier.payloads !== payloads)
-            kept = earlier.payloads.restrictByteCopies(kept, snapshot, budget, descend);
+            kept = earlier.payloads.restrictByteCopies(kept, snapshot, budget, descend, true);
           if (kept !== output.value)
             return { value: kept, json: kept, invalid: kept === undefined };
         }
@@ -889,6 +893,7 @@ export function captureValue<T = unknown>(
           value,
           (Array.isArray(value) ? output.json : output.value) as object,
           (key) => recall(value, key, () => undefined),
+          budget,
         );
       if (scalars) rule?.scalarSources?.set(output.value as object, scalars);
       output = place(output);
