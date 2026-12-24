@@ -68,6 +68,29 @@ function matchingEntry(snapshot: unknown, parent: object | undefined, key: strin
     : undefined;
 }
 
+function verifiedList(live: unknown[], snapshot: unknown[], budget: Budget): unknown[] {
+  if (
+    !live.some((item) => typeof item === 'number') &&
+    !snapshot.some((item) => typeof item === 'number')
+  )
+    return live;
+  if (live.length === snapshot.length)
+    return live.filter((item, index) => typeof item !== 'number' || item === snapshot[index]);
+  const verified: unknown[] = [];
+  let start = 0;
+  for (const entry of snapshot) {
+    let index = start;
+    while (index < live.length && !Object.is(live[index], entry)) {
+      if (!budget.take()) return verified;
+      index++;
+    }
+    if (index === live.length) continue;
+    verified.push(live[index]);
+    start = index + 1;
+  }
+  return verified;
+}
+
 /** Values the provider responses a root's projections read may hold together (a test seam). */
 export const sourceLimit = { nodes: MAX_NODES * MAX_DEPTH, visits: MAX_NODES * 64 };
 
@@ -505,6 +528,7 @@ export function captureValue<T = unknown>(
     parent?: object,
     seeded = false,
     ignoreAlias = false,
+    listSnapshot?: unknown[],
   ): Resolved => {
     if (rule) {
       const report = reportOf();
@@ -544,7 +568,7 @@ export function captureValue<T = unknown>(
       ArrayBuffer.isView(value) ||
       (rule ? types.isArrayBuffer(value) : value instanceof ArrayBuffer)
     ) {
-      if (!rule) payloads?.recordNativeBytes(value as ArrayBuffer | ArrayBufferView, budget);
+      if (!rule && payloads) payloads.hasPayload = true;
       // Native bytes remain in the pass view only. Sizing converts them without toJSON.
       return { value, json: value };
     }
@@ -606,6 +630,16 @@ export function captureValue<T = unknown>(
     // This report's own capture of the value is newer than a seed from an earlier report.
     const own = memo.get(value);
     const reported = own ? own.value : seed ? seed.get(value) : prior?.value;
+    const earlierPayloads = report instanceof ToolRuleCapture ? report.payloads : undefined;
+    const verifySnapshot =
+      plain &&
+      !rule?.useLive &&
+      (payloads?.hasPayload === true || earlierPayloads?.hasPayload === true);
+    const partialKeys =
+      verifySnapshot && !reported
+        ? (payloads?.partialKeys.get(value) ?? earlierPayloads?.partialKeys.get(value))
+        : undefined;
+    const verified = verifySnapshot && (Array.isArray(reported) ? reported : listSnapshot);
     if (rule && (seed || (prior && !rule.useLive)) && droppedReportedPayload(reported)) {
       if (prior) chargePrior(prior.value, before);
       return { value: undefined, json: undefined, invalid: true };
@@ -619,27 +653,6 @@ export function captureValue<T = unknown>(
         depth,
         plainValue === true || !!serializerMemo || typeof serializer === 'function',
       );
-    const keepSnapshotBytes = (output: Resolved): Resolved => {
-      if (rule && !rule.useLive && output.value && typeof output.value === 'object') {
-        const earlier = report instanceof ToolRuleCapture ? report : undefined;
-        const current = parent && memo.get(parent);
-        const ownSnapshot =
-          Array.isArray(output.value) && Array.isArray(reported) ? reported : undefined;
-        if (ownSnapshot || (parent && (current || earlier?.has(parent)))) {
-          const snapshot =
-            ownSnapshot ??
-            matchingEntry(current?.value ?? (parent && earlier?.get(parent)), parent, key);
-          const descend = !prior;
-          let kept = output.value as unknown;
-          if (payloads) kept = payloads.restrictByteCopies(kept, snapshot, budget, descend);
-          if (earlier && earlier.payloads !== payloads)
-            kept = earlier.payloads.restrictByteCopies(kept, snapshot, budget, descend, true);
-          if (kept !== output.value)
-            return { value: kept, json: kept, invalid: kept === undefined };
-        }
-      }
-      return output;
-    };
     const place = (output: Resolved): Resolved => {
       const target = delivered?.sameCapture ? stripBinary(output.value) : delivered?.value;
       if (output.value !== null && typeof output.value === 'object') {
@@ -657,7 +670,7 @@ export function captureValue<T = unknown>(
     if (previous) {
       if ((plain || delivered) && prior) chargePrior(prior.value, before);
       if (deliveredBudget) budget.left = Math.min(budget.left, deliveredBudget.left);
-      return keepSnapshotBytes(delivered ? place(previous) : previous);
+      return delivered ? place(previous) : previous;
     }
     const entries = plain ? rule?.entries?.(value) : undefined;
     const reuseGetters = rule !== undefined && (plain === true || !rule.useLive);
@@ -755,7 +768,7 @@ export function captureValue<T = unknown>(
         }
         const serialized = place({ ...output, serialized: true });
         remember(value, serialized);
-        return keepSnapshotBytes(serialized);
+        return serialized;
       }
       // JSON unboxes these after toJSON, including nested wrappers.
       if (value instanceof Number || value instanceof String || value instanceof Boolean) {
@@ -794,6 +807,9 @@ export function captureValue<T = unknown>(
             value,
             seeded || (plain && !!prior),
             ignoreAlias,
+            Array.isArray(item) && verified && Array.isArray(verified[index])
+              ? (verified[index] as unknown[])
+              : undefined,
           );
           const getter = !rule && getterReads?.get(value)?.get(index);
           if (getter)
@@ -831,7 +847,7 @@ export function captureValue<T = unknown>(
           }
         }
         output = {
-          value: normal,
+          value: verified ? verifiedList(normal, verified, budget) : normal,
           json: value instanceof Set ? {} : json,
           invalid: value instanceof Set ? false : invalid,
         };
@@ -873,6 +889,8 @@ export function captureValue<T = unknown>(
           }
         } else {
           for (const key of entries?.keys() ?? Object.keys(value)) {
+            if (verifySnapshot && reported && !Object.hasOwn(reported, key)) continue;
+            if (partialKeys && !partialKeys.has(key)) continue;
             if (spent()) {
               // A cut media object may have lost its marker: its payload goes too.
               normal.splice(0, normal.length, ...cutMedia(value, normal, () => read('type')));
@@ -893,12 +911,12 @@ export function captureValue<T = unknown>(
           value,
           (Array.isArray(value) ? output.json : output.value) as object,
           (key) => recall(value, key, () => undefined),
-          budget,
+          cut.has(value),
         );
       if (scalars) rule?.scalarSources?.set(output.value as object, scalars);
       output = place(output);
       remember(value, output);
-      return keepSnapshotBytes(output);
+      return output;
     } finally {
       if ((plain || delivered) && prior) chargePrior(prior.value, before);
       if (ignoreAlias && alias) chargePrior(alias.value, before);

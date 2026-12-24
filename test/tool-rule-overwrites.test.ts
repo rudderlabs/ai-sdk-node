@@ -258,7 +258,7 @@ it.each(captures.flatMap((capture) => [false, true].map((spans) => ({ capture, s
         },
       });
       expect(properties?.bbox).toEqual([10, 20, 90, 120]);
-      expect(properties?.picked).toEqual({ media: { type: 'image' }, bbox: [10, 20, 90, 120] });
+      expect(properties?.picked).toEqual({ media: { type: 'image' } });
     }
   },
 );
@@ -311,6 +311,90 @@ it.each(captures.flatMap((capture) => [false, true].map((spans) => ({ capture, s
       properties: (args) => ({ picked: args }),
     });
     expect(properties?.picked).toEqual({ label: 'PUBLIC' });
+  },
+);
+
+it.each(captures.flatMap((capture) => [false, true].map((spans) => ({ capture, spans }))))(
+  'keeps ordinary lists beside a seeded 20,000-byte image and withholds late payload additions %j',
+  async (options) => {
+    const data = Buffer.alloc(20_000);
+    let seed = 0x713ffa99;
+    for (let index = 0; index < data.length; index++) {
+      seed ^= seed << 13;
+      seed ^= seed >>> 17;
+      seed ^= seed << 5;
+      data[index] = seed & 255;
+    }
+    for (const append of [false, true]) {
+      const args = {
+        bbox: [10, 20, 90, 120],
+        list: ['PUBLIC'] as (number | string)[],
+        media: { type: 'image', data },
+      };
+      const { properties } = await directToolReport({
+        ...options,
+        args,
+        result: {},
+        separateResult: true,
+        beforeResult: () => {
+          if (append) args.list.push(...data.subarray(0, 7));
+        },
+        properties: (args) => ({ bbox: args.bbox, rgb: [255, 255, 255], picked: args }),
+      });
+      expect(properties?.bbox).toEqual([10, 20, 90, 120]);
+      expect(properties?.rgb).toEqual([255, 255, 255]);
+      expect(properties?.picked).toEqual({
+        bbox: [10, 20, 90, 120],
+        list: ['PUBLIC'],
+        media: { type: 'image' },
+      });
+    }
+  },
+);
+
+it.each(captures.flatMap((capture) => [false, true].map((spans) => ({ capture, spans }))))(
+  'uses the snapshot for attached lists but sends lists selected separately %j',
+  async (options) => {
+    const args = { media: { type: 'image', data: Buffer.from('PRIVATE') }, nested: { id: 1 } };
+    const { properties } = await directToolReport({
+      ...options,
+      args,
+      result: {},
+      properties: () => {
+        const list = [...args.media.data];
+        const rgb = [255, 255, 255];
+        const nested = Object.assign(args.nested, { list, rgb });
+        Object.assign(args, { list, rgb });
+        return { picked: args, nested, shallow: { ...nested }, list, rgb };
+      },
+    });
+    const numbers = [80, 82, 73, 86, 65, 84, 69];
+    expect(properties?.picked).toEqual({ media: { type: 'image' }, nested: { id: 1 } });
+    expect(properties?.nested).toEqual({ id: 1 });
+    expect(properties?.shallow).toEqual({ id: 1, list: numbers, rgb: [255, 255, 255] });
+    expect(properties?.list).toEqual(numbers);
+    expect(properties?.rgb).toEqual([255, 255, 255]);
+  },
+);
+
+it.each(captures.flatMap((capture) => [false, true].map((spans) => ({ capture, spans }))))(
+  'omits late fields and list entries beside stripped base64 and data URIs %j',
+  async (options) => {
+    for (const data of [CANARY, `data:image/png;base64,${CANARY}`]) {
+      const args = { media: { type: 'image', data }, list: ['PUBLIC'] as Array<string | number> };
+      const { properties } = await directToolReport({
+        ...options,
+        args,
+        result: {},
+        separateResult: true,
+        beforeResult: () => {
+          Object.assign(args, { label: 'PUBLIC' });
+          args.list.push(212, 223);
+        },
+        properties: (args) => ({ picked: args }),
+      });
+      expect(properties?.picked).toEqual({ media: { type: 'image' }, list: ['PUBLIC'] });
+    }
   },
 );
 

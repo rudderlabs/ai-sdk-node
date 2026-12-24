@@ -1,4 +1,4 @@
-import { createHash, createHmac, randomBytes } from 'node:crypto';
+import { createHash } from 'node:crypto';
 import { types } from 'node:util';
 
 const isObject = (v: unknown): v is Record<string, unknown> =>
@@ -117,21 +117,6 @@ interface PayloadRestriction {
   marker?: true;
 }
 
-const MAX_FINGERPRINTED_BYTES = 64;
-const MAX_BYTE_WINDOWS = 8192;
-const BYTE_WINDOW = 3;
-const typedArrayFields = Object.getOwnPropertyDescriptors(
-  Object.getPrototypeOf(Uint8Array.prototype),
-);
-const dataViewFields = Object.getOwnPropertyDescriptors(DataView.prototype);
-const bufferLength = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, 'byteLength');
-let byteKey: Buffer | undefined;
-const byteHash = (bytes: Uint8Array): bigint =>
-  createHmac('sha256', (byteKey ??= randomBytes(32)))
-    .update(bytes)
-    .digest()
-    .readBigUInt64LE();
-
 export class PayloadRestrictions {
   readonly #positions = new WeakMap<
     object,
@@ -140,41 +125,19 @@ export class PayloadRestrictions {
   readonly #strings = new Map<number, Set<string>>();
   readonly #payloadContainers = new WeakSet<object>();
   readonly #scannedPayloads = new WeakSet<object>();
-  readonly #byteWindows = new Set<bigint>();
-  readonly #shortPayloads = new Set<bigint>();
-  #byteWindowCount = 0;
-  #unverifiedBytes = false;
-
-  recordNativeBytes(value: ArrayBuffer | ArrayBufferView, budget: Budget): void {
-    if (this.#unverifiedBytes || this.#scannedPayloads.has(value)) return;
-    this.#scannedPayloads.add(value);
-    try {
-      const view = ArrayBuffer.isView(value);
-      const fields = types.isDataView(value) ? dataViewFields : typedArrayFields;
-      const length: unknown = (view ? fields.byteLength : bufferLength)?.get?.call(value);
-      if (typeof length !== 'number' || length > MAX_FINGERPRINTED_BYTES) {
-        this.#unverifiedBytes = true;
-        return;
-      }
-      const buffer: unknown = view ? fields.buffer?.get?.call(value) : value;
-      const offset: unknown = view ? fields.byteOffset?.get?.call(value) : 0;
-      if (!types.isArrayBuffer(buffer) || typeof offset !== 'number') {
-        this.#unverifiedBytes = true;
-        return;
-      }
-      this.#recordByteWindows(new Uint8Array(buffer, offset, length), budget);
-    } catch {
-      this.#unverifiedBytes = true;
-    }
-  }
+  readonly partialKeys = new WeakMap<object, ReadonlySet<string>>();
+  hasPayload = false;
 
   record(
     owner: object,
     captured: object,
     read: (key: string | number) => unknown,
-    budget: Budget,
+    cut: boolean,
   ): void {
     const array = Array.isArray(captured);
+    const entries = Object.entries(captured);
+    if (cut && !array) this.partialKeys.set(owner, new Set(entries.map(([key]) => key)));
+    else this.partialKeys.delete(owner);
     const buffer = isBytes(captured);
     const media = isObject(captured) && (isMedia(captured) || buffer);
     const position = this.#positions.get(owner);
@@ -184,7 +147,7 @@ export class PayloadRestrictions {
       position.length = captured.length;
     }
     let hasPayload = false;
-    for (const [key, value] of Object.entries(captured)) {
+    for (const [key, value] of entries) {
       const prior = fields?.get(key);
       if (prior?.marker) {
         prior.value = typeof value === 'string' ? value : undefined;
@@ -210,6 +173,7 @@ export class PayloadRestrictions {
         continue;
       }
       if (!dropped && !uri && !blob && !prior) continue;
+      this.hasPayload = true;
       const positions = this.#fields(owner, array ? captured.length : undefined);
       const preview =
         !dropped && (!prior || prior.value !== undefined)
@@ -224,7 +188,7 @@ export class PayloadRestrictions {
       if (mediaPayload) {
         if (original !== null && typeof original === 'object')
           this.#payloadContainers.add(original);
-        this.#recordPayload(value, budget, original);
+        this.#recordPayload(value);
       } else if (uri?.payload) {
         this.#recordString(uri.payload);
       }
@@ -237,7 +201,7 @@ export class PayloadRestrictions {
       }
   }
 
-  #recordPayload(value: unknown, budget: Budget, original?: unknown): void {
+  #recordPayload(value: unknown): void {
     if (typeof value === 'string') {
       this.#recordString(value);
       const uri = dataUriRestriction(value);
@@ -250,130 +214,8 @@ export class PayloadRestrictions {
       !this.#scannedPayloads.has(value)
     ) {
       this.#scannedPayloads.add(value);
-      if (Array.isArray(value) && value.length && value.every(isByte)) {
-        if (
-          value.length > MAX_FINGERPRINTED_BYTES ||
-          (Array.isArray(original) && (types.isProxy(original) || original.length !== value.length))
-        )
-          this.#unverifiedBytes = true;
-        else this.#recordByteWindows(Uint8Array.from(value), budget);
-      } else {
-        for (const child of Object.values(value)) this.#recordPayload(child, budget);
-      }
+      for (const child of Object.values(value)) this.#recordPayload(child);
     }
-  }
-
-  #recordByteWindows(bytes: Uint8Array, budget: Budget): void {
-    if (this.#unverifiedBytes || !bytes.length) return;
-    const cost = bytes.length * BYTE_WINDOW;
-    if (this.#byteWindowCount + cost > MAX_BYTE_WINDOWS || budget.left < cost) {
-      this.#unverifiedBytes = true;
-      return;
-    }
-    this.#byteWindowCount += cost;
-    budget.left -= cost;
-    if (bytes.length < BYTE_WINDOW) this.#shortPayloads.add(byteHash(bytes));
-    for (let start = 0; start < bytes.length; start++)
-      for (let end = start + 1; end <= Math.min(start + BYTE_WINDOW, bytes.length); end++)
-        this.#byteWindows.add(byteHash(bytes.subarray(start, end)));
-  }
-
-  restrictByteCopies(
-    value: unknown,
-    snapshot: unknown,
-    budget: Budget,
-    descend: boolean,
-    earlierReport = false,
-  ): unknown {
-    if (!this.#unverifiedBytes && !this.#byteWindows.size) return value;
-    if (Array.isArray(value)) {
-      const prior = Array.isArray(snapshot) ? snapshot : undefined;
-      const kept = this.#restrictRuns(value, prior, budget, earlierReport);
-      if (kept !== value) return kept;
-    }
-    if (!descend || value === null || typeof value !== 'object') return value;
-    if (isBytes(value)) return snapshot === undefined ? undefined : value;
-    const entries: Array<[string, unknown]> = [];
-    let changed = false;
-    for (const [key, child] of Object.entries(value)) {
-      if (budget.left <= 0) return undefined;
-      budget.left--;
-      const prior =
-        snapshot !== null && typeof snapshot === 'object' && Object.hasOwn(snapshot, key)
-          ? (snapshot as Record<string, unknown>)[key]
-          : undefined;
-      const kept = this.restrictByteCopies(child, prior, budget, true, earlierReport);
-      changed ||= kept !== child;
-      if (kept !== undefined) entries.push([key, kept]);
-    }
-    if (!changed) return value;
-    if (!entries.length) return undefined;
-    return Array.isArray(value) ? entries.map(([, child]) => child) : Object.fromEntries(entries);
-  }
-
-  #restrictRuns(
-    value: unknown[],
-    snapshot: unknown[] | undefined,
-    budget: Budget,
-    earlierReport: boolean,
-  ): unknown[] | undefined {
-    const cautious =
-      earlierReport || snapshot !== undefined || value.some((item) => typeof item !== 'number');
-    for (let start = 0; start < value.length;) {
-      if (!budget.take()) return undefined;
-      if (!isByte(value[start])) {
-        start++;
-        continue;
-      }
-      let end = start;
-      let unchanged = true;
-      do {
-        unchanged &&= Object.is(snapshot?.[end], value[end]);
-        end++;
-        if (!budget.take()) return undefined;
-      } while (end < value.length && isByte(value[end]));
-      if (!unchanged && this.#matchesRun(value, start, end, budget, cautious)) {
-        if (!snapshot) return undefined;
-        let matched = 0;
-        for (const item of value) {
-          if (matched === snapshot.length) break;
-          if (!budget.take()) return undefined;
-          if (Object.is(item, snapshot[matched])) matched++;
-        }
-        return matched === snapshot.length ? snapshot : undefined;
-      }
-      start = end;
-    }
-    return value;
-  }
-
-  #matchesRun(
-    value: unknown[],
-    start: number,
-    end: number,
-    budget: Budget,
-    cautious: boolean,
-  ): boolean {
-    if (this.#unverifiedBytes) return true;
-    const length = end - start;
-    const bytes = new Uint8Array(BYTE_WINDOW);
-    const short = cautious ? this.#byteWindows : this.#shortPayloads;
-    for (let index = start; index < end; index++) {
-      if (!budget.take()) return true;
-      const window = Math.min(BYTE_WINDOW, end - index);
-      for (let offset = 0; offset < window; offset++)
-        bytes[offset] = value[index + offset] as number;
-      if (
-        (window === BYTE_WINDOW || window === length) &&
-        this.#byteWindows.has(byteHash(bytes.subarray(0, window)))
-      )
-        return true;
-      if (!short.size) continue;
-      for (let size = 1; size < BYTE_WINDOW && size <= window; size++) {
-        if (short.has(byteHash(bytes.subarray(0, size)))) return true;
-      }
-    }
-    return false;
   }
 
   #recordString(value: string): void {
