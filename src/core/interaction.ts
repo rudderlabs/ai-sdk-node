@@ -1563,9 +1563,11 @@ export class Interaction {
    */
   usage(): InteractionUsage {
     try {
+      // Calls past the cap wait for their credits; `end()` counts them as they are.
+      const waiting = this.#pricingOverflow.keys();
       // `end()` already removed the redundant span calls.
       if (this.ended || !this.#calls.some((call) => call.spanSource))
-        return this.#aggregateUsage(this.#allCalls());
+        return this.#aggregateUsage([...this.#allCalls(), ...waiting]);
       const stored = this.#calls.map((call) =>
         call.spanSource ? { ...call, spanSource: { ...call.spanSource } } : call,
       );
@@ -1573,6 +1575,7 @@ export class Interaction {
       return this.#aggregateUsage([
         ...stored.filter((call) => !skipped.has(call)),
         ...this.#overflow.values(),
+        ...waiting,
       ]);
     } catch {
       return this.#aggregateUsage([]);

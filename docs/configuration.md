@@ -165,7 +165,7 @@ if (costUsd !== undefined && costUsd >= budgetUsd) stopTheAgent();
 `usage()` returns the tokens, cost and per-model `breakdown` that `ai_response_received` would report now, without sending anything. After `end()` it returns the final numbers.
 
 - `costUsd` is absent when a successful call has no price ([Cost](#cost)).
-- Calls still running are not counted. The OpenAI Agents and Claude Agent SDK adapters add a run's calls only when the run finishes, so `usage()` can't stop that run partway.
+- Calls still running are not counted. The Claude Agent SDK adapter adds a run's calls only when the run finishes; the OpenAI Agents adapter does too when tracing is disabled.
 - A pause starts the numbers again from zero, as it does for the event.
 - To tell the agent's own calls from calls made inside tools, label them with `agentName` or `callPurpose`: each label gets its own `breakdown` entry.
 - The event may drop `breakdown` entries to fit the size limit; `usage()` keeps them all.
