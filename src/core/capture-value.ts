@@ -47,6 +47,8 @@ export class ToolRuleCapture extends WeakMap<object, unknown> {
   readonly payloads = new PayloadRestrictions();
   readonly layouts = new WeakMap<object, number[]>();
   readonly earlier = new WeakMap<object, unknown>();
+  /** Objects captured inside a snapshot that held a stripped payload. */
+  readonly held = new WeakSet<object>();
 
   snapshot(value: object): unknown {
     return this.earlier.has(value) ? this.earlier.get(value) : this.get(value);
@@ -85,7 +87,6 @@ const containerKind = (value: unknown): 'list' | 'object' | undefined =>
 
 interface RuleSnapshot {
   value: unknown;
-  root?: boolean;
   indices?: number[];
   length?: number;
 }
@@ -129,11 +130,11 @@ function guardSnapshot(
       : undefined;
 
   const verify = (live: unknown, previous?: unknown, strict = false): unknown => {
+    // A captured object is checked against its own snapshot wherever the rule puts it.
     const own = captured(live);
-    if (!strict && previous === undefined && own) {
-      if (own.root === false) return live;
+    if (own && previous === undefined) {
       previous = own.value;
-      strict = own.root === true;
+      strict = true;
     }
     if (live === previous) return live;
     const kind = containerKind(live);
@@ -144,7 +145,7 @@ function guardSnapshot(
       if (!list.length) return list;
       if (!Array.isArray(previous))
         return list.flatMap((item) => {
-          const entry = budget.take() ? verify(item) : undefined;
+          const entry = budget.take() ? verify(item, undefined, strict) : undefined;
           return entry === undefined ? [] : [entry];
         });
       const old = previous as unknown[];
@@ -191,7 +192,7 @@ function guardSnapshot(
       for (const [index, item] of list.entries()) {
         if (!budget.take()) break;
         let paired = pairs[index];
-        if (paired === undefined && matched && sameLength && (!strict || containerKind(item))) {
+        if (paired === undefined && matched && sameLength && containerKind(item)) {
           const offset = liveLayout?.[index] ?? index;
           const slot = own?.indices?.[offset] ?? offset;
           const fallback = oldIndices ? oldIndices.get(slot) : slot;
@@ -201,9 +202,7 @@ function guardSnapshot(
           }
         }
         if (paired === undefined) continue;
-        const prior = old[paired];
-        if (!strict && typeof item === 'number' && !Object.is(item, prior)) continue;
-        const entry = verify(item, prior, strict);
+        const entry = verify(item, old[paired], strict);
         if (entry !== undefined) kept.push(entry);
       }
       return kept;
@@ -213,8 +212,7 @@ function guardSnapshot(
     for (const [key, item] of Object.entries(live as object)) {
       if (!budget.take()) break;
       if (record && !Object.hasOwn(record, key)) continue;
-      const prior = record ? record[key] : strict ? captured(item)?.value : undefined;
-      const entry = verify(item, prior, strict);
+      const entry = verify(item, record?.[key], strict);
       if (entry !== undefined) kept.push([key, entry]);
     }
     return Object.fromEntries(kept);
@@ -560,18 +558,37 @@ export function captureValue<T = unknown>(
   const reportOf = () => rule?.seeds ?? (captured instanceof WeakMap ? captured : undefined);
   const payloads = remembered instanceof ToolRuleCapture ? remembered.payloads : undefined;
   const payloadRecords = payloads ? new Array<[object, Resolved, boolean]>() : undefined;
+  const originals = payloads && new Map<object, object>();
+  const visited = payloads && new Set<object>();
+  // Marks every object in a captured copy; one inside a stripped payload is never sent.
+  const hold = (copy: unknown, inPayload = false): void => {
+    const original = originals?.get(copy as object);
+    if (!original || visited?.has(copy as object)) return;
+    visited?.add(copy as object);
+    if (inPayload) payloads?.omit(original);
+    else (remembered as ToolRuleCapture).held.add(original);
+    const entries: Array<[string, unknown]> = Object.entries(copy as object);
+    const { type } = copy as { type?: unknown };
+    const sent = stripMarkedPayload(Object.keys(copy as object), type, entries);
+    const kept = sent !== entries && new Set(sent);
+    for (const entry of entries) hold(entry[1], inPayload || (!!kept && !kept.has(entry)));
+  };
   const recordPayloads = (): void => {
     if (!payloads || !payloadRecords) return;
     for (const [value, output, cut] of payloadRecords) {
-      if (types.isProxy(value)) continue;
-      payloads.record(
-        value,
-        (Array.isArray(value) ? output.json : output.value) as object,
-        (key) => recall(value, key, () => undefined),
-        cut,
-        output.value as object,
-      );
+      originals?.set(output.value as object, value);
+      if (!types.isProxy(value))
+        payloads.record(
+          value,
+          (Array.isArray(value) ? output.json : output.value) as object,
+          (key) => recall(value, key, () => undefined),
+          cut,
+          output.value as object,
+        );
     }
+    // Parents were recorded after their children: from the end, a payload claims its contents first.
+    for (const [value, output] of payloadRecords.reverse())
+      if (payloads.affected.has(value)) hold(output.value);
     payloadRecords.length = 0;
   };
   let failedSerializers: WeakSet<object> | undefined;
@@ -686,11 +703,12 @@ export function captureValue<T = unknown>(
   ): Resolved => {
     const report = rule && reportOf();
     const earlier = report instanceof ToolRuleCapture ? report.payloads : undefined;
-    const root =
-      projection && rule?.roots?.includes(value) && value && typeof value === 'object'
-        ? payloads?.affected.has(value) === true || earlier?.affected.has(value) === true
-        : undefined;
-    checked ||= root === true;
+    const held =
+      !!projection &&
+      [report, remembered].some(
+        (tool) => tool instanceof ToolRuleCapture && tool.held.has(value as object),
+      );
+    checked ||= held;
     if (rule && !checked) {
       const latest = parent && memo.get(parent);
       const atParent = (prior: unknown): unknown => matchingEntry(prior, parent, key);
@@ -821,14 +839,11 @@ export function captureValue<T = unknown>(
     const place = (output: Resolved, indices?: number[], length?: number): Resolved => {
       const target = delivered?.sameCapture ? stripBinary(output.value) : delivered?.value;
       if (output.value !== null && typeof output.value === 'object') {
-        if (projection)
+        if (projection && held)
           projection.snapshots.set(output.value, {
             value: callSnapshot
               ? callSnapshot.snapshot(value)
-              : own
-                ? stripShared(own.value, projection.copies, undefined, projection.layouts)
-                : reported,
-            ...(root !== undefined && { root }),
+              : own && stripShared(own.value, projection.copies, undefined, projection.layouts),
             ...(indices && { indices }),
             ...(length !== undefined && { length }),
           });
@@ -1251,7 +1266,7 @@ export function captureValue<T = unknown>(
       let serialized = serializedMemoEntries.get(remembered);
       const save = (output: Resolved, key: object): void => {
         const tool = remembered instanceof ToolRuleCapture ? remembered : undefined;
-        if (tool?.payloads.affected.has(key) && tool.has(key) && !tool.earlier.has(key))
+        if (tool?.held.has(key) && tool.has(key) && !tool.earlier.has(key))
           tool.earlier.set(key, tool.get(key));
         remembered.set(key, stripShared(output.value, shared, undefined, tool?.layouts));
         if (output.serialized) {

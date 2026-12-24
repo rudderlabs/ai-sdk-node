@@ -170,9 +170,11 @@ export class PayloadRestrictions {
       position.length = captured.length;
     }
     let hasPayload = false;
-    let stripped = buffer;
+    // A list's `captured` holds JSON copies, so its marked children show in `normalized` alone.
+    let stripped =
+      buffer ||
+      Object.values(normalized).some((value) => this.#capturedPayloads.has(value as object));
     for (const [key, value] of entries) {
-      if (value && typeof value === 'object' && this.#capturedPayloads.has(value)) stripped = true;
       const prior = fields?.get(key);
       if (prior?.marker) {
         prior.value = typeof value === 'string' ? value : undefined;
@@ -269,6 +271,11 @@ export class PayloadRestrictions {
       this.#positions.set(owner, position);
     }
     return position.fields;
+  }
+
+  /** An object inside a stripped payload. */
+  omit(value: object): void {
+    this.#payloadContainers.add(value);
   }
 
   earlierArrayLength(owner: object): number | undefined {

@@ -1,5 +1,8 @@
+/* eslint-disable @typescript-eslint/no-explicit-any -- rules reshape live values */
 import { createHash } from 'node:crypto';
 import { expect, it, vi } from 'vitest';
+import { aiInteraction } from '../src/index.ts';
+import { setup } from './helpers.ts';
 import { directToolReport } from './tool-rule-properties-driver.ts';
 
 vi.mock('node:crypto', { spy: true });
@@ -237,4 +240,172 @@ it.each(modes)('sends the preview of a directly selected data URI %j', async (mo
     nested: { list: ['data:image/png'] },
   });
   expect(properties).not.toHaveProperty('payload');
+});
+
+const SECRET = 'PRIVATE_PAYLOAD';
+const values = [
+  { value: 'payload', write: (data: string) => data },
+  { value: 'clone', write: (data: string) => Buffer.from(data).toString() },
+  { value: 'fragment', write: (data: string) => data.slice(2) },
+  { value: 'mask', write: () => '***' },
+  { value: 'number', write: (data: string) => data.length },
+];
+const row = () => ({ label: 'PUBLIC', keep: 1 });
+const image = (data = SECRET) => ({ type: 'image', data });
+const marker = { type: 'image' };
+const shapes = [
+  {
+    shape: 'object',
+    make: () => ({ user: row() }),
+    at: (a: any) => a.user,
+    pick: (a: any) => a.user,
+    sent: (kept: object) => kept,
+  },
+  {
+    shape: 'list',
+    make: () => ({ tags: ['PUBLIC', 'KEEP'] }),
+    at: (a: any) => a.tags,
+    pick: (a: any) => a.tags,
+    sent: () => ['KEEP'],
+  },
+  {
+    shape: 'row in a list',
+    make: () => ({ rows: [row(), row()] }),
+    at: (a: any) => a.rows[1],
+    pick: (a: any) => a.rows[1],
+    sent: (kept: object) => kept,
+  },
+  {
+    shape: 'fresh container',
+    make: () => ({ user: row() }),
+    at: (a: any) => a.user,
+    pick: (a: any) => ({ inner: a.user }),
+    sent: (kept: object) => ({ inner: kept }),
+  },
+  {
+    shape: 'sliced list',
+    make: () => ({ rows: [row(), row()] }),
+    at: (a: any) => a.rows[1],
+    pick: (a: any) => a.rows.slice(1),
+    sent: (kept: object) => [kept],
+  },
+];
+const places = ['none', 'elsewhere', 'same object', 'after a large image'];
+
+it.each(
+  modes.flatMap((mode) =>
+    shapes.flatMap((entry) =>
+      values.flatMap((edited) =>
+        places.flatMap((place) =>
+          ['app', 'rule'].flatMap((who) =>
+            ['args', 'result'].map((route) => ({
+              ...mode,
+              ...entry,
+              ...edited,
+              place,
+              who,
+              route,
+            })),
+          ),
+        ),
+      ),
+    ),
+  ),
+)(
+  'N: intersects a nested selection ($shape, $value, $place, $who, $route, capture=$capture, spans=$spans)',
+  async ({ shape, make, at, pick, sent, place, who, route, capture, spans, ...entry }) => {
+    const data: any = {
+      ...(place === 'after a large image' && { first: image('X'.repeat(99_999)) }),
+      ...make(),
+      ...(place !== 'none' && place !== 'same object' && { media: image() }),
+    };
+    if (place === 'same object') {
+      const target = at(data);
+      if (Array.isArray(target)) target.push(image());
+      else target.media = image();
+    }
+    const value = entry.write(SECRET);
+    const edit = () => {
+      const target = at(data);
+      if (Array.isArray(target)) target[0] = value;
+      else {
+        target.label = value;
+        delete target.keep;
+      }
+    };
+    const { properties } = await directToolReport({
+      capture,
+      spans,
+      args: route === 'args' ? data : {},
+      result: route === 'result' ? data : {},
+      separateResult: true,
+      beforeResult: () => {
+        if (who === 'app' && route === 'args') edit();
+      },
+      when: () => {
+        if (who === 'app' && route === 'result') edit();
+        return true;
+      },
+      properties: (args, result) => {
+        if (who === 'rule') edit();
+        return { picked: pick(route === 'args' ? args : result) };
+      },
+    });
+    const same = place === 'same object';
+    const kept = same ? { media: marker } : {};
+    let expected: unknown = sent(kept);
+    if (shape === 'list' && same) expected = ['KEEP', marker];
+    if (place === 'none') {
+      // No payload: the live values are sent, edits included.
+      const live = structuredClone(data);
+      expected = pick(live);
+    }
+    expect(properties?.picked).toEqual(expected);
+  },
+);
+
+it.each(modes)('O: verifies a nested selection after collection %j', async (mode) => {
+  const a = setup({
+    captureContent: { default: mode.capture, spans: mode.spans },
+    eventRules: {
+      tools: { lookup: { event: 'looked_up', properties: (args: any) => ({ picked: args.row }) } },
+    },
+  });
+  const data = { row: { label: 'PUBLIC' }, media: image({ secret: SECRET } as never) };
+  await aiInteraction({ userId: 'u' }, async (interaction) => {
+    interaction.recordToolCall(1, [{ id: 't', name: 'lookup', args: data }]);
+    data.row.label = (data.media.data as unknown as { secret: string }).secret;
+    data.media = image();
+    // A turn between the reports, so a weakly held payload can be collected.
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    global.gc!();
+    interaction.recordToolResult('t', { result: {}, error: false });
+  });
+  expect(a.named('looked_up')[0]?.properties.picked).toEqual({});
+});
+
+it.each(modes)('P: never sends a container from inside a payload %j', async (mode) => {
+  const { properties } = await directToolReport({
+    ...mode,
+    args: { media: image({ inner: { secret: SECRET }, list: [SECRET] } as never) },
+    result: {},
+    separateResult: true,
+    properties: (args) => ({ a: args.media.data.inner, b: args.media.data.list }),
+  });
+  expect(JSON.stringify(properties)).not.toContain(SECRET);
+});
+
+it.each(modes)('Q: verifies a shared container against the arguments %j', async (mode) => {
+  const shared = { label: 'PUBLIC' };
+  const { properties } = await directToolReport({
+    ...mode,
+    args: { shared, media: image() },
+    result: { shared },
+    separateResult: true,
+    beforeResult: () => {
+      shared.label = SECRET.slice(2);
+    },
+    properties: (_args, result) => ({ picked: result.shared }),
+  });
+  expect(properties?.picked).toEqual({});
 });

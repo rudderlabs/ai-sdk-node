@@ -162,7 +162,7 @@ it.each(captures)(
       parts: ['PUBLIC'],
       label: 'PUBLIC',
     });
-    expect(properties?.copied).toEqual({ parts: ['data:audio/wav', 'PUBLIC'], label: 'PUBLIC' });
+    expect(properties?.copied).toEqual({ parts: ['PUBLIC'], label: 'PUBLIC' });
     expect(properties).not.toHaveProperty('extracted');
   },
 );
@@ -894,7 +894,7 @@ it.each(directOutcomes)(
       },
     });
     expect(properties?.tool_status).toBe(outcome.status);
-    expect(properties?.row).toEqual({ id: 7, other: 9 });
+    expect(properties?.row).toEqual({ id: 7 });
     expect(properties?.list).toEqual([7]);
     expect(read).toHaveBeenCalledTimes(2);
     expect(readBytes).toHaveBeenCalledOnce();
