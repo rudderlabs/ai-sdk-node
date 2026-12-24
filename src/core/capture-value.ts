@@ -49,11 +49,8 @@ export class ToolRuleCapture extends WeakMap<object, unknown> {
   readonly earlier = new WeakMap<object, unknown>();
   /** Objects captured inside a snapshot that held a stripped payload. */
   readonly held = new WeakSet<object>();
-  /** Objects a capture walk reached, and whether one stopped short of the rest. */
-  readonly seen = new WeakSet<object>();
-  truncated = false;
-  /** Objects no walk reached, each with the roots that still hold it. */
-  readonly unseen = new WeakMap<object, unknown[]>();
+  /** A depth or size limit left something out of a snapshot; it stays set. */
+  cut = false;
 
   snapshot(value: object): unknown {
     return this.earlier.has(value) ? this.earlier.get(value) : this.get(value);
@@ -101,6 +98,8 @@ function guardSnapshot(
   snapshots: WeakMap<object, RuleSnapshot>,
   origins: WeakMap<object, object>,
   layouts: WeakMap<object, number[]>,
+  /** After a cut, the copies that have a saved snapshot: any other object keeps no scalars. */
+  saved?: WeakSet<object>,
 ): unknown {
   const budget = new Budget();
   const pairingBudget = new Budget(4 * MAX_NODES);
@@ -134,7 +133,7 @@ function guardSnapshot(
       ? snapshots.get(origins.get(item) ?? item)
       : undefined;
 
-  const verify = (live: unknown, previous?: unknown, strict = false): unknown => {
+  const verify = (live: unknown, previous?: unknown, strict = false, top = false): unknown => {
     // A captured object is checked against its own snapshot wherever the rule puts it.
     const own = captured(live);
     if (own && previous === undefined) {
@@ -144,15 +143,25 @@ function guardSnapshot(
     if (live === previous) return live;
     const kind = containerKind(live);
     if (!kind) return strict ? undefined : live;
+    let unmatched = false;
+    if (saved && previous === undefined) {
+      const copy = live as object;
+      unmatched = !saved.has(origins.get(copy) ?? copy);
+      // The rule's own properties map keeps its scalars.
+      strict = !!own || (unmatched && !top);
+    }
+    const nothing = unmatched && !top;
     if (previous !== undefined && kind !== containerKind(previous)) return undefined;
     if (kind === 'list') {
       const list = live as unknown[];
-      if (!list.length) return list;
-      if (!Array.isArray(previous))
-        return list.flatMap((item) => {
+      if (!list.length) return nothing ? undefined : list;
+      if (!Array.isArray(previous)) {
+        const entries = list.flatMap((item) => {
           const entry = budget.take() ? verify(item, undefined, strict) : undefined;
           return entry === undefined ? [] : [entry];
         });
+        return nothing && !entries.length ? undefined : entries;
+      }
       const old = previous as unknown[];
       const pairs = new Array<number | undefined>(list.length);
       const used = new Set<number>();
@@ -220,43 +229,9 @@ function guardSnapshot(
       const entry = verify(item, record?.[key], strict);
       if (entry !== undefined) kept.push([key, entry]);
     }
-    return Object.fromEntries(kept);
+    return nothing && !kept.length ? undefined : Object.fromEntries(kept);
   };
-  return verify(value);
-}
-
-/** Finds what a truncated snapshot's roots hold beyond it, reading data properties only. */
-export function markUncaptured(
-  capture: WeakMap<object, unknown> | undefined,
-  roots: readonly unknown[],
-): void {
-  if (!(capture instanceof ToolRuleCapture) || !capture.truncated) return;
-  let left = sourceLimit.visits;
-  for (const root of roots) {
-    const visited = new Set<unknown>([root]);
-    const stack: unknown[] = [root];
-    const visit = (child: unknown): void => {
-      if (left-- <= 0 || child === null || typeof child !== 'object' || visited.has(child)) return;
-      visited.add(child);
-      // Leaves of a capture: they are never recorded as reached.
-      if (ArrayBuffer.isView(child) || types.isArrayBuffer(child)) return;
-      if (types.isDate(child) || types.isBoxedPrimitive(child)) return;
-      if (!capture.seen.has(child))
-        capture.unseen.set(child, [...(capture.unseen.get(child) ?? []), root]);
-      stack.push(child);
-    };
-    while (stack.length && left > 0) {
-      const value = stack.pop();
-      if (value === null || typeof value !== 'object' || types.isProxy(value)) continue;
-      if (types.isMap(value)) Map.prototype.forEach.call(value, visit);
-      else if (types.isSet(value)) Set.prototype.forEach.call(value, visit);
-      else
-        for (const key of Object.keys(value)) {
-          if (left <= 0) break;
-          visit(Object.getOwnPropertyDescriptor(value, key)?.value);
-        }
-    }
-  }
+  return verify(value, undefined, false, true);
 }
 
 /** Values the provider responses a root's projections read may hold together (a test seam). */
@@ -550,6 +525,7 @@ export function captureValue<T = unknown>(
         snapshots: WeakMap<object, RuleSnapshot>;
         layouts: WeakMap<object, number[]>;
         copies: Map<object, unknown>;
+        saved?: WeakSet<object>;
       }
     | undefined;
   let readLive: ReadOnce | undefined;
@@ -699,7 +675,7 @@ export function captureValue<T = unknown>(
   };
   const spent = (): boolean => {
     if (budget.take()) return false;
-    if (!rule && recording) recording.truncated = true;
+    if (!rule && recording) recording.cut = true;
     for (const open of path) {
       cut.add(open);
       rule?.cuts?.add(open);
@@ -750,13 +726,6 @@ export function captureValue<T = unknown>(
         (tool) => tool instanceof ToolRuleCapture && tool.held.has(value as object),
       );
     checked ||= held;
-    // Beyond a truncated snapshot nothing can be verified.
-    if (
-      projection &&
-      report instanceof ToolRuleCapture &&
-      report.unseen.get(value as object)?.some((root) => report.held.has(root as object))
-    )
-      return { value: undefined, json: undefined, invalid: true };
     if (rule && !checked) {
       const latest = parent && memo.get(parent);
       const atParent = (prior: unknown): unknown => matchingEntry(prior, parent, key);
@@ -798,11 +767,10 @@ export function captureValue<T = unknown>(
       return { value, json: value };
     }
     if (running.has(value)) return { value: null, json: null };
-    if (!rule) recording?.seen.add(value);
     if (path.has(value) || depth >= MAX_DEPTH) {
       if (!rule && depth >= MAX_DEPTH) {
         depthCuts?.add(value);
-        if (recording) recording.truncated = true;
+        if (recording) recording.cut = true;
       }
       if (rule?.cuts) for (const open of path) rule.cuts.add(open);
       return { value: undefined, json: undefined, invalid: true };
@@ -891,6 +859,7 @@ export function captureValue<T = unknown>(
     const place = (output: Resolved, indices?: number[], length?: number): Resolved => {
       const target = delivered?.sameCapture ? stripBinary(output.value) : delivered?.value;
       if (output.value !== null && typeof output.value === 'object') {
+        if (own || report?.has(value)) projection?.saved?.add(output.value);
         if (projection && held)
           projection.snapshots.set(output.value, {
             value: callSnapshot
@@ -913,6 +882,9 @@ export function captureValue<T = unknown>(
     if (previous) {
       if ((plain || delivered) && prior) chargePrior(prior.value, before);
       if (deliveredBudget) budget.left = Math.min(budget.left, deliveredBudget.left);
+      // A reused snapshot is its own proof.
+      if (previous === prior && prior.value && typeof prior.value === 'object')
+        projection?.snapshots.set(prior.value, { value: prior.value });
       return delivered ? place(previous) : previous;
     }
     const entries = plain ? rule?.entries?.(value) : undefined;
@@ -1196,6 +1168,11 @@ export function captureValue<T = unknown>(
             snapshots: new WeakMap(),
             layouts: report instanceof ToolRuleCapture ? report.layouts : new WeakMap(),
             copies: new Map(),
+            ...([report, remembered].some(
+              (tool) => tool instanceof ToolRuleCapture && tool.cut,
+            ) && {
+              saved: new WeakSet<object>(),
+            }),
           }
         : undefined;
     try {
@@ -1208,7 +1185,8 @@ export function captureValue<T = unknown>(
       if (!projection) return output;
       const origins = new WeakMap<object, object>();
       const stripped = stripShared(output, new Map(), origins, projection.layouts);
-      return guardSnapshot(stripped, projection.snapshots, origins, projection.layouts);
+      const { snapshots, layouts, saved } = projection;
+      return guardSnapshot(stripped, snapshots, origins, layouts, saved);
     } finally {
       live.clear();
       checkedLive.clear();

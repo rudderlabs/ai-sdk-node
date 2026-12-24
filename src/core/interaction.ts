@@ -1,6 +1,5 @@
 import {
   captureValue,
-  markUncaptured,
   serializerRunning,
   ToolRuleCapture,
   type ResolveRule,
@@ -3636,8 +3635,6 @@ export class Interaction {
       }
       if (rule?.properties) {
         try {
-          // Before the rule can move what lies beyond a truncated snapshot.
-          markUncaptured(tool.capturedValues, [args, result]);
           const extra = rule.properties(args, result);
           if (extra && typeof extra === 'object' && !Array.isArray(extra))
             outcome.properties = resolve

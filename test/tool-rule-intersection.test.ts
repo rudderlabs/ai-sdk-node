@@ -471,42 +471,52 @@ const deep = (value: unknown, levels: number): unknown =>
 const dig = (value: any, levels: number): any => (levels ? dig(value.next, levels - 1) : value);
 const big = () => Array<string>(100_000).fill('p');
 const cuts = [
-  { cut: 'the depth limit', make: (v: unknown) => deep(v, 63), open: (a: any) => dig(a.tree, 63) },
+  { cut: 'depth', make: (v: unknown) => deep(v, 70), open: (t: any) => dig(t, 70) },
+  { cut: 'the depth edge', make: (v: unknown) => deep(v, 63), open: (t: any) => dig(t, 63) },
   {
-    cut: 'past the depth limit',
-    make: (v: unknown) => deep(v, 70),
-    open: (a: any) => dig(a.tree, 70),
-  },
-  {
-    cut: 'the budget',
+    cut: 'node limit',
     make: (v: unknown) => ({ big: big(), tail: { v } }),
-    open: (a: any) => a.tree.tail.v,
+    open: (t: any) => t.tail.v,
   },
   {
-    cut: 'the budget, in a Map',
+    cut: 'node limit, in a Map',
     make: (v: unknown) => ({ big: big(), tail: new Map([['v', v]]) }),
-    open: (a: any) => a.tree.tail.get('v'),
+    open: (t: any) => t.tail.get('v'),
+  },
+  {
+    cut: 'node limit, behind a Proxy',
+    make: (v: unknown) => ({ big: big(), tail: new Proxy({ v }, {}) }),
+    open: (t: any) => t.tail.v,
+  },
+  {
+    cut: 'node limit, behind an accessor',
+    make: (v: unknown) => ({
+      big: big(),
+      get tail() {
+        return v;
+      },
+    }),
+    open: (t: any) => t.tail,
   },
 ];
 
 it.each(
   modes.flatMap((mode) =>
     cuts.flatMap((entry) =>
-      ['app', 'rule'].flatMap((who) =>
-        ['args', 'result'].flatMap((route) =>
-          [false, true].map((moved) => ({ ...mode, ...entry, who, route, moved })),
-        ),
+      ['app', 'rule', 'detached in when'].flatMap((who) =>
+        ['args', 'result'].map((route) => ({ ...mode, ...entry, who, route })),
       ),
     ),
   ),
 )(
-  'S: omits a container cut from the snapshot ($cut, $who, $route, moved=$moved, capture=$capture, spans=$spans)',
-  async ({ make, open, who, route, moved, capture, spans }) => {
+  'S: omits a container cut from the snapshot ($cut, $who, $route, capture=$capture, spans=$spans)',
+  async ({ make, open, who, route, capture, spans }) => {
     const inner = row();
     const data: any = { media: image(), tree: make(inner) };
     const edit = () => {
       inner.label = SECRET;
     };
+    let found: unknown;
     const { properties } = await directToolReport({
       capture,
       spans,
@@ -516,19 +526,89 @@ it.each(
       beforeResult: () => {
         if (who === 'app' && route === 'args') edit();
       },
-      when: () => {
+      when: (args, result) => {
         if (who === 'app' && route === 'result') edit();
+        if (who === 'detached in when') {
+          const live = route === 'args' ? args : result;
+          found = open(live.tree);
+          delete live.tree;
+          edit();
+        }
         return true;
       },
       properties: (args, result) => {
-        const live = route === 'args' ? args : result;
-        const found = open(live);
+        const value = found ?? open((route === 'args' ? args : result).tree);
         if (who === 'rule') edit();
-        if (moved) delete live.tree;
-        return { picked: found, wrapped: { found } };
+        return { picked: value, wrapped: { value, note: 'x' }, scalar: 1 };
       },
     });
-    expect(properties?.picked).toBeUndefined();
-    expect(properties?.wrapped).toEqual({});
+    expect(properties?.scalar).toBe(1);
+    expect(properties).not.toHaveProperty('picked');
+    expect(properties).not.toHaveProperty('wrapped');
+  },
+);
+
+it.each(modes)('T: keeps verified containers after a cut %j', async (mode) => {
+  const args = { media: image(), user: row(), big: big(), tail: row() };
+  const { properties } = await directToolReport({
+    ...mode,
+    args,
+    result: {},
+    separateResult: true,
+    properties: (live) => ({
+      user: live.user,
+      built: { note: 'x', user: live.user, list: [live.user, 'x'] },
+    }),
+  });
+  expect(properties?.user).toEqual(row());
+  expect(properties?.built).toEqual({ user: row(), list: [row()] });
+});
+
+it.each(modes)('U: keeps rule-built values after a large image without a cut %j', async (mode) => {
+  const args = { first: image('X'.repeat(99_999)), media: image(), user: row() };
+  const { properties } = await directToolReport({
+    ...mode,
+    args,
+    result: {},
+    separateResult: true,
+    properties: (live) => {
+      live.user.label = SECRET;
+      return { built: { note: 'x', user: live.user } };
+    },
+  });
+  expect(properties?.built).toEqual({ note: 'x', user: { keep: 1 } });
+});
+
+const typed = [
+  {
+    type: 'class instance',
+    make: () =>
+      new (class Box {
+        label = 'PUBLIC';
+        keep = 1;
+      })(),
+  },
+  { type: 'Map', make: () => new Map(Object.entries(row())) },
+  { type: 'null prototype', make: () => Object.assign(Object.create(null) as object, row()) },
+];
+
+it.each(modes.flatMap((mode) => typed.map((entry) => ({ ...mode, ...entry }))))(
+  'V: never sends payload text written into a typed object ($type, capture=$capture, spans=$spans)',
+  async ({ make, capture, spans }) => {
+    const box: any = make();
+    const { properties } = await directToolReport({
+      capture,
+      spans,
+      args: { media: image(), box },
+      result: {},
+      separateResult: true,
+      beforeResult: () => {
+        if (box instanceof Map) box.set('label', SECRET);
+        else box.label = SECRET;
+      },
+      properties: (args) => ({ picked: args.box }),
+    });
+    expect(JSON.stringify(properties)).not.toContain(SECRET);
+    expect(properties?.picked).toMatchObject({ keep: 1 });
   },
 );
