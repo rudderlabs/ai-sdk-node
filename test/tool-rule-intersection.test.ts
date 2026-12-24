@@ -409,3 +409,126 @@ it.each(modes)('Q: verifies a shared container against the arguments %j', async 
   });
   expect(properties?.picked).toEqual({});
 });
+
+const holders = [
+  {
+    holder: 'class instance',
+    wrap: (v: unknown) =>
+      new (class Box {
+        inner = v;
+      })(),
+    open: (h: any) => h.inner,
+  },
+  {
+    holder: 'Map',
+    wrap: (v: unknown) => new Map([['inner', v]]),
+    open: (h: any) => h.get('inner'),
+  },
+  {
+    holder: 'null prototype',
+    wrap: (v: unknown) => Object.assign(Object.create(null) as object, { inner: v }),
+    open: (h: any) => h.inner,
+  },
+  {
+    holder: 'toJSON object',
+    wrap: (v: unknown) => ({ inner: v, toJSON: () => ({ shown: v }) }),
+    open: (h: any) => h.inner,
+  },
+];
+
+it.each(
+  modes.flatMap((mode) =>
+    holders.flatMap((entry) =>
+      ['args', 'result', 'both'].map((payload) => ({ ...mode, ...entry, payload })),
+    ),
+  ),
+)(
+  'R: verifies a container inside a typed holder ($holder, payload in $payload, capture=$capture, spans=$spans)',
+  async ({ wrap, open, payload, capture, spans }) => {
+    const inner = row();
+    const box = wrap(inner);
+    const { properties } = await directToolReport({
+      capture,
+      spans,
+      args: { box, ...(payload !== 'result' && { media: image() }) },
+      result: { box, ...(payload !== 'args' && { media: image() }) },
+      separateResult: true,
+      beforeResult: () => {
+        inner.label = SECRET;
+      },
+      properties: (args, result) => ({
+        fromArgs: open(args.box),
+        fromResult: open(result.box),
+      }),
+    });
+    expect(properties?.fromArgs).toEqual({ keep: 1 });
+    expect(properties?.fromResult).toEqual({ keep: 1 });
+  },
+);
+
+const deep = (value: unknown, levels: number): unknown =>
+  levels ? { next: deep(value, levels - 1) } : value;
+const dig = (value: any, levels: number): any => (levels ? dig(value.next, levels - 1) : value);
+const big = () => Array<string>(100_000).fill('p');
+const cuts = [
+  { cut: 'the depth limit', make: (v: unknown) => deep(v, 63), open: (a: any) => dig(a.tree, 63) },
+  {
+    cut: 'past the depth limit',
+    make: (v: unknown) => deep(v, 70),
+    open: (a: any) => dig(a.tree, 70),
+  },
+  {
+    cut: 'the budget',
+    make: (v: unknown) => ({ big: big(), tail: { v } }),
+    open: (a: any) => a.tree.tail.v,
+  },
+  {
+    cut: 'the budget, in a Map',
+    make: (v: unknown) => ({ big: big(), tail: new Map([['v', v]]) }),
+    open: (a: any) => a.tree.tail.get('v'),
+  },
+];
+
+it.each(
+  modes.flatMap((mode) =>
+    cuts.flatMap((entry) =>
+      ['app', 'rule'].flatMap((who) =>
+        ['args', 'result'].flatMap((route) =>
+          [false, true].map((moved) => ({ ...mode, ...entry, who, route, moved })),
+        ),
+      ),
+    ),
+  ),
+)(
+  'S: omits a container cut from the snapshot ($cut, $who, $route, moved=$moved, capture=$capture, spans=$spans)',
+  async ({ make, open, who, route, moved, capture, spans }) => {
+    const inner = row();
+    const data: any = { media: image(), tree: make(inner) };
+    const edit = () => {
+      inner.label = SECRET;
+    };
+    const { properties } = await directToolReport({
+      capture,
+      spans,
+      args: route === 'args' ? data : {},
+      result: route === 'result' ? data : {},
+      separateResult: true,
+      beforeResult: () => {
+        if (who === 'app' && route === 'args') edit();
+      },
+      when: () => {
+        if (who === 'app' && route === 'result') edit();
+        return true;
+      },
+      properties: (args, result) => {
+        const live = route === 'args' ? args : result;
+        const found = open(live);
+        if (who === 'rule') edit();
+        if (moved) delete live.tree;
+        return { picked: found, wrapped: { found } };
+      },
+    });
+    expect(properties?.picked).toBeUndefined();
+    expect(properties?.wrapped).toEqual({});
+  },
+);

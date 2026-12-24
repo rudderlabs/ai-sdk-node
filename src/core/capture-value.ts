@@ -49,6 +49,11 @@ export class ToolRuleCapture extends WeakMap<object, unknown> {
   readonly earlier = new WeakMap<object, unknown>();
   /** Objects captured inside a snapshot that held a stripped payload. */
   readonly held = new WeakSet<object>();
+  /** Objects a capture walk reached, and whether one stopped short of the rest. */
+  readonly seen = new WeakSet<object>();
+  truncated = false;
+  /** Objects no walk reached, each with the roots that still hold it. */
+  readonly unseen = new WeakMap<object, unknown[]>();
 
   snapshot(value: object): unknown {
     return this.earlier.has(value) ? this.earlier.get(value) : this.get(value);
@@ -218,6 +223,40 @@ function guardSnapshot(
     return Object.fromEntries(kept);
   };
   return verify(value);
+}
+
+/** Finds what a truncated snapshot's roots hold beyond it, reading data properties only. */
+export function markUncaptured(
+  capture: WeakMap<object, unknown> | undefined,
+  roots: readonly unknown[],
+): void {
+  if (!(capture instanceof ToolRuleCapture) || !capture.truncated) return;
+  let left = sourceLimit.visits;
+  for (const root of roots) {
+    const visited = new Set<unknown>([root]);
+    const stack: unknown[] = [root];
+    const visit = (child: unknown): void => {
+      if (left-- <= 0 || child === null || typeof child !== 'object' || visited.has(child)) return;
+      visited.add(child);
+      // Leaves of a capture: they are never recorded as reached.
+      if (ArrayBuffer.isView(child) || types.isArrayBuffer(child)) return;
+      if (types.isDate(child) || types.isBoxedPrimitive(child)) return;
+      if (!capture.seen.has(child))
+        capture.unseen.set(child, [...(capture.unseen.get(child) ?? []), root]);
+      stack.push(child);
+    };
+    while (stack.length && left > 0) {
+      const value = stack.pop();
+      if (value === null || typeof value !== 'object' || types.isProxy(value)) continue;
+      if (types.isMap(value)) Map.prototype.forEach.call(value, visit);
+      else if (types.isSet(value)) Set.prototype.forEach.call(value, visit);
+      else
+        for (const key of Object.keys(value)) {
+          if (left <= 0) break;
+          visit(Object.getOwnPropertyDescriptor(value, key)?.value);
+        }
+    }
+  }
 }
 
 /** Values the provider responses a root's projections read may hold together (a test seam). */
@@ -499,6 +538,7 @@ export function captureValue<T = unknown>(
       : undefined;
   const memo = new Map<object, Resolved>();
   const depthCuts = remembered && new Set<object>();
+  const recording = remembered instanceof ToolRuleCapture ? remembered : undefined;
   const getterReads = remembered && new Map<object, GetterReads>();
   const getterCopies = getterReads && new Map<object, unknown>();
   const nonSerializers = remembered && new Map<object, GetterRead['get']>();
@@ -659,6 +699,7 @@ export function captureValue<T = unknown>(
   };
   const spent = (): boolean => {
     if (budget.take()) return false;
+    if (!rule && recording) recording.truncated = true;
     for (const open of path) {
       cut.add(open);
       rule?.cuts?.add(open);
@@ -709,6 +750,13 @@ export function captureValue<T = unknown>(
         (tool) => tool instanceof ToolRuleCapture && tool.held.has(value as object),
       );
     checked ||= held;
+    // Beyond a truncated snapshot nothing can be verified.
+    if (
+      projection &&
+      report instanceof ToolRuleCapture &&
+      report.unseen.get(value as object)?.some((root) => report.held.has(root as object))
+    )
+      return { value: undefined, json: undefined, invalid: true };
     if (rule && !checked) {
       const latest = parent && memo.get(parent);
       const atParent = (prior: unknown): unknown => matchingEntry(prior, parent, key);
@@ -750,8 +798,12 @@ export function captureValue<T = unknown>(
       return { value, json: value };
     }
     if (running.has(value)) return { value: null, json: null };
+    if (!rule) recording?.seen.add(value);
     if (path.has(value) || depth >= MAX_DEPTH) {
-      if (!rule && depth >= MAX_DEPTH) depthCuts?.add(value);
+      if (!rule && depth >= MAX_DEPTH) {
+        depthCuts?.add(value);
+        if (recording) recording.truncated = true;
+      }
       if (rule?.cuts) for (const open of path) rule.cuts.add(open);
       return { value: undefined, json: undefined, invalid: true };
     }
