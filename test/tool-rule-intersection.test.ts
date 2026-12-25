@@ -711,3 +711,115 @@ it.each(modes)('X: leaves out a Proxy whose traps throw %j', async (mode) => {
   });
   expect(properties?.picked).toEqual({ keep: 1 });
 });
+
+/** `photo` and `lookup` reported in one batch, in either order. */
+async function batch(o: {
+  capture: boolean;
+  spans: boolean;
+  reverse: boolean;
+  separate: boolean;
+  photo: unknown;
+  lookup: unknown;
+  properties: (args: any) => any;
+}) {
+  const a = setup({
+    captureContent: { default: o.capture, spans: o.spans },
+    eventRules: {
+      tools: {
+        photo: { event: 'photographed', when: () => false },
+        lookup: { event: 'looked_up', properties: o.properties },
+      },
+    },
+  });
+  const outcome = { result: {}, error: false };
+  const calls = [
+    { id: 'p', name: 'photo', args: o.photo, ...(!o.separate && outcome) },
+    { id: 'l', name: 'lookup', args: o.lookup, ...(!o.separate && outcome) },
+  ];
+  if (o.reverse) calls.reverse();
+  await aiInteraction({ userId: 'u' }, (interaction) => {
+    interaction.recordToolCall(2, calls);
+    if (o.separate) for (const { id } of calls) interaction.recordToolResult(id, outcome);
+  });
+  return a.named('looked_up')[0]?.properties;
+}
+const batches = modes.flatMap((mode) =>
+  [false, true].flatMap((reverse) =>
+    [false, true].map((separate) => ({ ...mode, reverse, separate })),
+  ),
+);
+
+it.each(
+  batches.flatMap((mode) =>
+    ['depth', 'size'].flatMap((cut) => [false, true].map((own) => ({ ...mode, cut, own }))),
+  ),
+)("Y: ignores another call's cut in the same batch %j", async ({ cut, own, ...mode }) => {
+  const properties = await batch({
+    ...mode,
+    photo: { media: image(), tree: cut === 'depth' ? deep({ a: 1 }, 70) : big() },
+    lookup: own ? { media: image('OTHER') } : {},
+    properties: () => ({ info: { count: 2 }, tags: ['public'], count: 2 }),
+  });
+  expect(properties).toMatchObject({ info: { count: 2 }, tags: ['public'], count: 2 });
+});
+
+it.each(batches)('Y: applies a cut inside an object two calls share %j', async (mode) => {
+  const tree = deep({ a: 1 }, 70);
+  const properties = await batch({
+    ...mode,
+    photo: { tree },
+    lookup: { media: image(), tree },
+    properties: (args) => {
+      const cut = dig(args.tree, 70);
+      cut.a = args.media.data.slice(2);
+      return { cut, scalar: 1 };
+    },
+  });
+  expect(properties?.scalar).toBe(1);
+  expect(properties).not.toHaveProperty('cut');
+});
+
+it.each(batches)("Z: sends a call's own edits beside another call's payload %j", async (mode) => {
+  const properties = await batch({
+    ...mode,
+    photo: { media: image() },
+    lookup: { list: [null, 1], user: { field: 'PUBLIC' } },
+    properties: (args) => {
+      args.list[0] = undefined;
+      args.user.field = 'UNMASKED';
+      args.user.toJSON = () => 'MASKED';
+      return { picked: args };
+    },
+  });
+  expect(properties?.picked).toEqual({ list: [null, 1], user: 'MASKED' });
+});
+
+it.each(modes)('Z: runs an added serializer in a payload-free result %j', async (mode) => {
+  const { properties } = await directToolReport({
+    ...mode,
+    args: { media: image() },
+    result: { user: { field: 'PUBLIC' } },
+    properties: (_args, result) => {
+      result.user.field = 'UNMASKED';
+      result.user.toJSON = () => 'MASKED';
+      return { picked: result };
+    },
+  });
+  expect(properties?.picked).toEqual({ user: 'MASKED' });
+});
+
+it.each(
+  modes.flatMap((mode) => [false, true].map((separateResult) => ({ ...mode, separateResult }))),
+)('sends argument edits outside a container shared with an image result %j', async (mode) => {
+  const shared = row();
+  const { properties } = await directToolReport({
+    ...mode,
+    args: { label: 'public', shared },
+    result: { shared, media: image() },
+    properties: (args) => {
+      args.label = 'new';
+      return { picked: args };
+    },
+  });
+  expect(properties?.picked).toEqual({ label: 'new', shared: row() });
+});

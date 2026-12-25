@@ -49,8 +49,8 @@ export class ToolRuleCapture extends WeakMap<object, unknown> {
   readonly earlier = new WeakMap<object, unknown>();
   /** Objects captured inside a snapshot that held a stripped payload. */
   readonly held = new WeakSet<object>();
-  /** A depth or size limit left something out of a snapshot; it stays set. */
-  cut = false;
+  /** Containers a depth or size limit left something out of: calls of a batch share this capture. */
+  readonly cuts = new WeakSet<object>();
 
   snapshot(value: object): unknown {
     return this.earlier.has(value) ? this.earlier.get(value) : this.get(value);
@@ -674,9 +674,12 @@ export function captureValue<T = unknown>(
       getterCopies?.set(value, output.value);
     if (!cut.has(value)) (rule ? (checked ? checkedLive : live) : memo).set(value, output);
   };
+  const recordCut = (): void => {
+    if (!rule && recording) for (const open of path) recording.cuts.add(open);
+  };
   const spent = (): boolean => {
     if (budget.take()) return false;
-    if (!rule && recording) recording.cut = true;
+    recordCut();
     for (const open of path) {
       cut.add(open);
       rule?.cuts?.add(open);
@@ -771,13 +774,16 @@ export function captureValue<T = unknown>(
     if (path.has(value) || depth >= MAX_DEPTH) {
       if (!rule && depth >= MAX_DEPTH) {
         depthCuts?.add(value);
-        if (recording) recording.cut = true;
+        recordCut();
       }
       if (rule?.cuts) for (const open of path) rule.cuts.add(open);
       return { value: undefined, json: undefined, invalid: true };
     }
     const own = memo.get(value);
-    if (!rule && own) return own;
+    if (!rule && own) {
+      if (recording?.cuts.has(value)) recordCut();
+      return own;
+    }
     const before = budget.left;
     ignoreAlias ||= !!(parent && rule?.changedEntry?.(parent, key));
     const alias = aliases?.get(value);
@@ -810,11 +816,10 @@ export function captureValue<T = unknown>(
       };
     if (seeded && types.isProxy(value) && !prior)
       return { value: undefined, json: undefined, invalid: true };
-    const snapshotBacked = !!(projection && (prior ?? seed));
+    const snapshotBacked = held && !!(prior ?? seed);
     const plainValue =
       rule &&
-      (plainRuleValue(value, checked || snapshotBacked) ||
-        (checked && (types.isMap(value) || types.isSet(value))));
+      (plainRuleValue(value, checked) || (checked && (types.isMap(value) || types.isSet(value))));
     const serializerMemo = dispatch && rule?.serializerMemo?.(value);
     const capturedSerializer =
       prior?.serialized ?? (saved && serializedMemoEntries.get(saved)?.has(value));
@@ -1172,7 +1177,9 @@ export function captureValue<T = unknown>(
             layouts: report instanceof ToolRuleCapture ? report.layouts : new WeakMap(),
             copies: new Map(),
             ...([report, remembered].some(
-              (tool) => tool instanceof ToolRuleCapture && tool.cut,
+              (tool) =>
+                tool instanceof ToolRuleCapture &&
+                options.roots?.some((value) => tool.cuts.has(value as object)),
             ) && {
               saved: new WeakSet<object>(),
             }),
