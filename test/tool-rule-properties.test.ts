@@ -719,7 +719,7 @@ describe('delivered-copy regressions', () => {
     },
   );
 
-  it('preserves list edits even when capture removes a byte item', async () => {
+  it('sends the saved copy of a list with a byte item', async () => {
     const kept = { ssn: 'kept' };
     const other = { ssn: 'other' };
     const { properties } = await directToolReport({
@@ -731,7 +731,7 @@ describe('delivered-copy regressions', () => {
         return { list };
       },
     });
-    expect(properties?.list).toEqual([{}]);
+    expect(properties?.list).toEqual([{ ssn: 'kept' }, { ssn: 'other' }]);
   });
 
   it('does not enumerate named array properties during direct deletion', async () => {
@@ -835,7 +835,7 @@ describe('direct reports', () => {
           return { pick: row };
         },
       });
-      expect(properties?.pick).toEqual({ id: 1 });
+      expect(properties?.pick).toEqual({ id: 1, mime_type: 'image/png' });
     },
   );
 

@@ -140,7 +140,7 @@ it.each([false, true])(
 );
 
 it.each(captures)(
-  'keeps data URIs restricted when the app removes their prefixes before the result (capture=%s)',
+  'sends data URI previews when the app removes their prefixes before the result (capture=%s)',
   async (capture) => {
     const args = {
       photo: `data:image/png;base64,${CANARY}`,
@@ -156,14 +156,13 @@ it.each(captures)(
         args.photo = CANARY;
         args.parts[1] = CANARY;
       },
-      properties: (input) => ({ picked: input, copied: { ...input }, extracted: input.photo }),
+      properties: (input) => ({ picked: input }),
     });
     expect(properties?.picked).toEqual({
-      parts: ['PUBLIC'],
+      photo: 'data:image/png',
+      parts: ['data:audio/wav', 'PUBLIC'],
       label: 'PUBLIC',
     });
-    expect(properties?.copied).toEqual({ parts: ['PUBLIC'], label: 'PUBLIC' });
-    expect(properties).not.toHaveProperty('extracted');
   },
 );
 
@@ -183,18 +182,16 @@ it.each(
     properties: (args, result) => {
       const picked = fromResult ? result : args;
       const photo = picked.photo.data;
-      const bytes = picked.bytes.data;
       picked.photo.sibling = photo;
       delete picked.photo.data;
       delete picked.photo.type;
       delete picked.bytes.type;
       picked.native = CANARY;
       picked.blob = CANARY;
-      return { picked, moved: { photo, bytes, label: 'PUBLIC' } };
+      return { picked };
     },
   });
-  expect(properties?.picked).toEqual({ photo: { label: 'PUBLIC' } });
-  expect(properties?.moved).toEqual({ label: 'PUBLIC' });
+  expect(properties?.picked).toEqual({ photo: { type: 'image', label: 'PUBLIC' }, blob: {} });
 });
 
 it.each(
@@ -282,7 +279,10 @@ it.each(
     },
     properties: (args) => ({ picked: options.wrapped ? { list: args.list } : args }),
   });
-  expect(properties?.picked).toEqual({ list: ['PUBLIC'] });
+  expect(properties?.picked).toEqual({
+    list: ['PUBLIC'],
+    ...(!options.wrapped && { media: { type: 'image' } }),
+  });
 });
 
 it.each(captures.flatMap((capture) => [false, true].map((spans) => ({ capture, spans }))))(
@@ -309,7 +309,7 @@ it.each(captures.flatMap((capture) => [false, true].map((spans) => ({ capture, s
       },
       properties: (args) => ({ picked: args }),
     });
-    expect(properties?.picked).toEqual({ label: 'PUBLIC' });
+    expect(properties?.picked).toEqual({ media: { type: 'image' }, label: 'PUBLIC' });
   },
 );
 
@@ -405,14 +405,13 @@ it.each(
       ),
     ),
   ),
-)('pairs edited containers with their parent snapshot %j', async (options) => {
+)('sends the saved copy of containers edited beside a payload %j', async (options) => {
   const bytes = [...Buffer.from('PRIVATE')];
   const serializer = vi.fn(() => ({ x: [...bytes] }));
   const cases: Array<{
     name: string;
     input: Record<string, unknown>;
     edit: (input: Record<string, unknown>) => void;
-    expected: Record<string, unknown>;
   }> = [
     {
       name: 'replace list',
@@ -420,7 +419,6 @@ it.each(
       edit: (input) => {
         input.list = ['PUBLIC', ...bytes];
       },
-      expected: { list: ['PUBLIC'] },
     },
     {
       name: 'replace numeric list',
@@ -428,7 +426,6 @@ it.each(
       edit: (input) => {
         input.list = [...bytes];
       },
-      expected: { list: [] },
     },
     {
       name: 'replace object',
@@ -436,7 +433,6 @@ it.each(
       edit: (input) => {
         input.o = { k: 'PUBLIC', x: [...bytes] };
       },
-      expected: { o: { k: 'PUBLIC' } },
     },
     {
       name: 'change scalar to list',
@@ -444,7 +440,6 @@ it.each(
       edit: (input) => {
         input.s = [...bytes];
       },
-      expected: {},
     },
     {
       name: 'append list and object',
@@ -452,7 +447,6 @@ it.each(
       edit: (input) => {
         (input.list as unknown[]).push([...bytes], { x: [...bytes] });
       },
-      expected: { list: ['PUBLIC'] },
     },
     {
       name: 'replace object inside list',
@@ -460,7 +454,6 @@ it.each(
       edit: (input) => {
         (input.list as unknown[])[0] = { k: 'PUBLIC', x: [...bytes] };
       },
-      expected: { list: [{ k: 'PUBLIC' }] },
     },
     {
       name: 'add serializer',
@@ -468,7 +461,6 @@ it.each(
       edit: (input) => {
         Object.assign(input.o as object, { toJSON: serializer });
       },
-      expected: { o: { k: 'PUBLIC' } },
     },
     {
       name: 'replace list item with a serializer',
@@ -476,7 +468,6 @@ it.each(
       edit: (input) => {
         (input.list as unknown[])[0] = { toJSON: serializer };
       },
-      expected: { list: [{}] },
     },
     {
       name: 'shift a mixed list',
@@ -484,10 +475,10 @@ it.each(
       edit: (input) => {
         (input.list as unknown[]).shift();
       },
-      expected: { list: [{ a: 1 }, 'x'] },
     },
   ];
-  for (const { name, input, edit, expected } of cases) {
+  for (const { name, input, edit } of cases) {
+    const saved = structuredClone(input);
     Object.assign(input, { media: { type: 'image', data: Buffer.from('PRIVATE') } });
     const { properties } = await directToolReport({
       ...options,
@@ -506,81 +497,10 @@ it.each(
         return { picked: input };
       },
     });
-    expect(properties?.picked, name).toEqual({ ...expected, media: { type: 'image' } });
+    expect(properties?.picked, name).toEqual({ ...saved, media: { type: 'image' } });
   }
   expect(serializer).not.toHaveBeenCalled();
 });
-
-it.each(
-  captures.flatMap((capture) =>
-    [false, true].flatMap((spans) =>
-      [false, true].flatMap((app) =>
-        [false, true].map((result) => ({ capture, spans, app, result })),
-      ),
-    ),
-  ),
-)('omits live masks without restoring snapshot values %j', async (options) => {
-  const cases = [
-    { input: { u: { email: 'SECRET' } }, edit: { u: '[REDACTED]' }, expected: {} },
-    { input: { u: ['SECRET'] }, edit: { u: false }, expected: {} },
-    { input: { list: [1, 2] }, edit: { list: [0, 0] }, expected: { list: [] } },
-    { input: { list: [1, 2] }, edit: { list: [] }, expected: { list: [] } },
-    { input: { list: [1, 2] }, edit: { list: [3, 2, 4] }, expected: { list: [2] } },
-    {
-      input: { list: ['SECRET', { email: 'SECRET' }, 'SECRET', 4] },
-      edit: { list: [undefined, null, '***', 4] },
-      expected: { list: [4] },
-    },
-    {
-      input: { o: { email: 'SECRET', label: 'PUBLIC' } },
-      edit: { o: { email: '', label: 0 } },
-      expected: { o: {} },
-    },
-  ];
-  for (const { input, edit, expected } of cases) {
-    const root = { ...input, media: { type: 'image', data: Buffer.from('PRIVATE') } };
-    const apply = () => Object.assign(root, edit);
-    const { properties } = await directToolReport({
-      ...options,
-      args: options.result ? {} : root,
-      result: options.result ? root : {},
-      separateResult: true,
-      beforeResult: () => {
-        if (options.app && !options.result) apply();
-      },
-      when: () => {
-        if (options.app && options.result) apply();
-        return true;
-      },
-      properties: () => {
-        if (!options.app) apply();
-        return { picked: root };
-      },
-    });
-    expect(properties?.picked).toEqual({ ...expected, media: { type: 'image' } });
-  }
-});
-
-it.each(captures.flatMap((capture) => [false, true].map((spans) => ({ capture, spans }))))(
-  'does not verify new bytes against an array cut by the capture budget %j',
-  async (options) => {
-    const args = {
-      media: { type: 'image', data: Buffer.from('PRIVATE') },
-      list: new Array<number | string>(100_000).fill('PUBLIC'),
-    };
-    const { properties } = await directToolReport({
-      ...options,
-      args,
-      result: {},
-      separateResult: true,
-      beforeResult: () => {
-        args.list.splice(0, args.list.length, ...args.media.data);
-      },
-      properties: (args) => ({ picked: args }),
-    });
-    expect(properties?.picked).toEqual({ media: { type: 'image' } });
-  },
-);
 
 it.each(
   [false, true].flatMap((spans) => ['buffer', 'typed-array'].map((shape) => ({ spans, shape }))),
@@ -605,25 +525,6 @@ it.each(
   expect(enumerated).toBe(false);
 });
 
-it.each(captures)(
-  'omits a previously restricted field if a newer tool report captured it without its marker (capture=%s)',
-  async (captureContent) => {
-    const analytics = setup({
-      captureContent,
-      eventRules: {
-        tools: { lookup: { event: 'looked_up', properties: (args) => ({ picked: args }) } },
-      },
-    });
-    const shared = { photo: `data:image/png;base64,${CANARY}`, label: 'PUBLIC' };
-    await aiInteraction({ userId: 'u' }, (interaction) => {
-      interaction.recordToolCall(1, [{ id: 't', name: 'lookup', args: shared }]);
-      shared.photo = CANARY;
-      interaction.recordToolCall(1, [{ id: 't', result: shared }]);
-    });
-    expect(analytics.named('looked_up')[0]?.properties.picked).toEqual({ label: 'PUBLIC' });
-  },
-);
-
 it.each(captures.flatMap((capture) => [false, true].map((spans) => ({ capture, spans }))))(
   'withholds unpaired payloads and new positions in a resized captured array %j',
   async ({ capture, spans }) => {
@@ -641,7 +542,9 @@ it.each(captures.flatMap((capture) => [false, true].map((spans) => ({ capture, s
       shared.push('PUBLIC');
       interaction.recordToolResult('t', { result: shared });
     });
-    expect(analytics.one('looked_up').properties.picked).toEqual({ shared: ['PUBLIC'] });
+    expect(analytics.one('looked_up').properties.picked).toEqual({
+      shared: ['data:image/png', 'PUBLIC'],
+    });
   },
 );
 
@@ -669,10 +572,7 @@ it.each(
               delete args.data;
               args.moved = moved;
               args.secret = nested.secret;
-              return {
-                picked: args,
-                fresh: { contents: [moved, nested.uri.split(',')[1], 'PUBLIC'] },
-              };
+              return { picked: args };
             },
           },
         },
@@ -685,7 +585,6 @@ it.each(
     });
     const properties = analytics.one('looked_up').properties;
     expect(properties.picked).toEqual({ type: 'image', label: 'PUBLIC' });
-    expect(properties.fresh).toEqual({ contents: ['PUBLIC'] });
     expect(JSON.stringify(analytics.events)).not.toMatch(/PRIVATE(?:_CANARY)?/);
   },
 );
@@ -864,7 +763,7 @@ it.each(directOutcomes)(
   'reuses unchanged argument getters without ignoring replacements %j',
   async (outcome) => {
     const read = vi.fn(() => 7);
-    const readBytes = vi.fn(() => Buffer.from(CANARY));
+    const readText = vi.fn(() => 'text');
     const throws = vi.fn(() => {
       throw new Error('unreadable');
     });
@@ -882,7 +781,7 @@ it.each(directOutcomes)(
       },
     };
     const list = Object.defineProperties([0, 0], {
-      0: { get: readBytes, enumerable: true },
+      0: { get: readText, enumerable: true },
       1: { get: read, enumerable: true },
     });
     const { a, properties } = await directToolReport({
@@ -894,10 +793,10 @@ it.each(directOutcomes)(
       },
     });
     expect(properties?.tool_status).toBe(outcome.status);
-    expect(properties?.row).toEqual({ id: 7 });
-    expect(properties?.list).toEqual([7]);
+    expect(properties?.row).toEqual({ id: 7, other: 9 });
+    expect(properties?.list).toEqual(['text', 7]);
     expect(read).toHaveBeenCalledTimes(2);
-    expect(readBytes).toHaveBeenCalledOnce();
+    expect(readText).toHaveBeenCalledOnce();
     expect(original).toHaveBeenCalledOnce();
     expect(replace).toHaveBeenCalledOnce();
     expect(throws).toHaveBeenCalledOnce();
@@ -1040,7 +939,10 @@ it.each(captures)(
       value.mime_type = 'image/png';
       interaction.recordToolCall(1, [{ id: 't', name: 'lookup', result: value }]);
     });
-    expect(analytics.named('looked_up')[0]?.properties.pick).toEqual({ id: 1 });
+    expect(analytics.named('looked_up')[0]?.properties.pick).toEqual({
+      id: 1,
+      mime_type: 'image/png',
+    });
   },
 );
 

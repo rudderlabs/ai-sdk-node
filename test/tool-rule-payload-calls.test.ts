@@ -1,0 +1,601 @@
+/* eslint-disable @typescript-eslint/no-explicit-any -- rules reshape live values */
+import { expect, it, vi } from 'vitest';
+import { aiInteraction } from '../src/index.ts';
+import { setup } from './helpers.ts';
+import { directToolReport } from './tool-rule-properties-driver.ts';
+
+const modes = [false, true].flatMap((capture) =>
+  [false, true].map((spans) => ({ capture, spans })),
+);
+const SECRET = 'PRIVATE_PAYLOAD';
+const row = () => ({ label: 'PUBLIC', keep: 1 });
+const image = (data: any = SECRET) => ({ type: 'image', data });
+const marker = { type: 'image' };
+const deep = (value: unknown, levels: number): unknown =>
+  levels ? { next: deep(value, levels - 1) } : value;
+const big = () => Array<string>(100_000).fill('p');
+
+const payloads = [
+  { payload: 'image', make: () => image(), sent: marker },
+  { payload: 'object data', make: () => image({ inner: SECRET }), sent: marker },
+  { payload: 'bytes', make: () => ({ raw: Buffer.from(SECRET) }), sent: {} },
+  { payload: 'typed array', make: () => [new Uint8Array(2), 1], sent: [1] },
+  { payload: 'JSON buffer', make: () => ({ b: { type: 'Buffer', data: [1, 2] } }), sent: {} },
+  { payload: 'data URI', make: () => `data:image/png;base64,${SECRET}`, sent: 'data:image/png' },
+  { payload: 'blob', make: () => new Blob([SECRET]), sent: {} },
+  { payload: 'image in a Map', make: () => new Map([['m', image()]]), sent: { m: marker } },
+  { payload: 'image in a Set', make: () => new Set([image()]), sent: [marker] },
+  { payload: 'image from toJSON', make: () => ({ toJSON: () => image() }), sent: marker },
+  { payload: 'no payload', make: () => 'plain', sent: 'plain' },
+];
+const edits: Record<string, (data: any) => void> = {
+  mask: (data) => (data.user.label = '[REDACTED]'),
+  delete: (data) => delete data.user.label,
+  replace: (data) => (data.user = '[REDACTED]'),
+  reorder: (data) => data.rows.reverse(),
+  'drop an item': (data) => data.rows.shift(),
+  add: (data) => (data.extra = 1),
+  'add toJSON': (data) => (data.user.toJSON = () => 'MASKED'),
+};
+
+it.each(
+  modes.flatMap((mode) =>
+    payloads.flatMap((entry) =>
+      Object.keys(edits).flatMap((edit) =>
+        ['args', 'result'].flatMap((payloadIn) =>
+          ['args', 'result'].flatMap((edited) =>
+            [false, true].map((separateResult) => ({
+              ...mode,
+              ...entry,
+              edit,
+              payloadIn,
+              edited,
+              separateResult,
+            })),
+          ),
+        ),
+      ),
+    ),
+  ),
+)(
+  'sends saved copies when either field held a payload ($payload in $payloadIn, $edit in $edited, separate=$separateResult, capture=$capture, spans=$spans)',
+  async ({ payload, make, sent, edit, payloadIn, edited, ...mode }) => {
+    const fields = () => ({ user: row(), rows: [row(), { id: 2 }] });
+    const data: any = { args: fields(), result: fields() };
+    data[payloadIn].media = make();
+    const { properties } = await directToolReport({
+      ...mode,
+      args: data.args,
+      result: data.result,
+      properties: (args, result) => {
+        const live = edited === 'args' ? args : result;
+        edits[edit]!(live);
+        return { picked: live, user: live.user, built: { rows: live.rows } };
+      },
+    });
+    const expected: any = { ...fields(), ...(payloadIn === edited && { media: sent }) };
+    if (payload === 'no payload') {
+      edits[edit]!(expected);
+      if (edit === 'add toJSON') expected.user = 'MASKED';
+    }
+    expect(properties?.picked).toEqual(expected);
+    // Replacing `user` leaves a string of the rule's own.
+    expect(properties?.user).toEqual(edit === 'replace' ? '[REDACTED]' : expected.user);
+    expect(properties?.built).toEqual({ rows: expected.rows });
+    expect(JSON.stringify(properties)).not.toContain(SECRET);
+  },
+);
+
+it.each(modes)('keeps a payload out of a media object cut by the size limit %j', async (mode) => {
+  const media: any = { data: SECRET };
+  for (let i = 0; i < 100_000; i++) media[`k${i}`] = 0;
+  media.type = 'image';
+  const { properties } = await directToolReport({
+    ...mode,
+    args: { user: row(), media },
+    result: {},
+    separateResult: true,
+    properties: (args) => {
+      args.user.label = '***';
+      delete args.media.type;
+      return { user: args.user, leaked: args.media.data === undefined };
+    },
+  });
+  expect(properties).toMatchObject({ user: row(), leaked: false });
+});
+
+const latePhotos = [
+  { shape: 'field', make: (photo: string): any => ({ photo, label: 'PUBLIC' }), key: 'photo' },
+  { shape: 'list', make: (photo: string): any => [photo, 'PUBLIC'], key: 0 },
+  {
+    shape: 'nested list',
+    make: (photo: string): any => ({ photo: [photo] }),
+    key: 0,
+    at: (value: any) => value.photo,
+  },
+];
+it.each(
+  modes.flatMap((mode) =>
+    latePhotos.flatMap((entry) =>
+      ['trim', 'none'].flatMap((act) =>
+        ['args', 'result'].map((pick) => ({ ...mode, ...entry, act, pick })),
+      ),
+    ),
+  ),
+)(
+  'sends the saved preview of a payload the result first shows ($shape, $act, $pick, capture=$capture, spans=$spans)',
+  async ({ make, key, at = (value: any) => value, act, pick, ...mode }) => {
+    const args = make(SECRET);
+    const { properties } = await directToolReport({
+      ...mode,
+      args,
+      result: args,
+      separateResult: true,
+      beforeResult: () => {
+        at(args)[key] = `data:image/png;base64,${SECRET}`;
+      },
+      properties: (live, result) => {
+        if (act === 'trim') at(live)[key] = at(live)[key].slice(22);
+        return { picked: pick === 'args' ? live : result };
+      },
+    });
+    expect(properties?.picked).toEqual(make('data:image/png'));
+  },
+);
+
+it.each(modes)('masks beside a payload in new objects and own properties %j', async (mode) => {
+  const { properties } = await directToolReport({
+    ...mode,
+    args: { media: image(), user: { email: 'a@b.test', name: 'Ada', ssn: '1' }, rows: [row()] },
+    result: { ok: true },
+    properties: ({ user, ...rest }) => ({
+      user: { name: user.name, email: '***' },
+      email: '***',
+      rebuilt: { ...rest, user: { ...user, email: '***', ssn: undefined } },
+    }),
+  });
+  expect(properties).toMatchObject({ user: { name: 'Ada', email: '***' }, email: '***' });
+  expect(properties?.rebuilt).toEqual({
+    media: marker,
+    rows: [row()],
+    user: { email: '***', name: 'Ada' },
+  });
+});
+
+it.each(modes)('sends the preview of a directly selected data URI %j', async (mode) => {
+  const { properties } = await directToolReport({
+    ...mode,
+    args: { uri: `data:image/png;base64,${SECRET}` },
+    result: {},
+    separateResult: true,
+    properties: (live) => ({ whole: live.uri, nested: { list: [live.uri] } }),
+  });
+  expect(properties).toMatchObject({
+    whole: 'data:image/png',
+    nested: { list: ['data:image/png'] },
+  });
+});
+
+it.each(modes)('runs no serializer a rule adds beside a payload %j', async (mode) => {
+  const toJSON = vi.fn(() => 'MASKED');
+  const { properties } = await directToolReport({
+    ...mode,
+    args: { media: image(), user: row() },
+    result: {},
+    properties: (args) => {
+      args.user.toJSON = toJSON;
+      return { user: args.user };
+    },
+  });
+  expect(properties?.user).toEqual(row());
+  expect(toJSON).not.toHaveBeenCalled();
+});
+
+it.each(modes)('strips a payload whose marker comes from a serializer %j', async (mode) => {
+  const { properties } = await directToolReport({
+    ...mode,
+    args: { media: image(), fmt: { toJSON: () => 'image/png' } },
+    result: {},
+    separateResult: true,
+    properties: (live) => ({ fresh: { mime_type: live.fmt, data: SECRET } }),
+  });
+  expect(properties?.fresh).toEqual({ mime_type: 'image/png' });
+});
+
+const limits: Record<string, () => unknown> = {
+  depth: () => deep({ a: 1 }, 70),
+  size: () => big(),
+};
+it.each(modes.flatMap((mode) => Object.keys(limits).map((cut) => ({ ...mode, cut }))))(
+  'sends edits past a cut, and saved copies beside a payload %j',
+  async ({ cut, ...mode }) => {
+    for (const media of [undefined, image()]) {
+      const { properties } = await directToolReport({
+        ...mode,
+        args: { ...(media && { media }), user: row(), tree: limits[cut]!() },
+        result: {},
+        properties: (live) => {
+          live.user.label = '***';
+          return { user: live.user, info: { count: 2 }, tags: ['public'] };
+        },
+      });
+      expect(properties).toMatchObject({
+        user: media ? row() : { label: '***', keep: 1 },
+        info: { count: 2 },
+        tags: ['public'],
+      });
+    }
+  },
+);
+
+const typed = [
+  {
+    type: 'class instance',
+    make: () =>
+      new (class Box {
+        label = 'PUBLIC';
+        keep = 1;
+      })(),
+  },
+  { type: 'Map', make: () => new Map(Object.entries(row())) },
+  { type: 'null prototype', make: () => Object.assign(Object.create(null) as object, row()) },
+];
+
+it.each(modes.flatMap((mode) => typed.map((entry) => ({ ...mode, ...entry }))))(
+  'never sends payload text written into a typed object ($type, capture=$capture, spans=$spans)',
+  async ({ make, capture, spans }) => {
+    const box: any = make();
+    const { properties } = await directToolReport({
+      capture,
+      spans,
+      args: { media: image(), box },
+      result: {},
+      separateResult: true,
+      beforeResult: () => {
+        if (box instanceof Map) box.set('label', SECRET);
+        else box.label = SECRET;
+      },
+      properties: (args) => ({ picked: args.box }),
+    });
+    expect(JSON.stringify(properties)).not.toContain(SECRET);
+    expect(properties?.picked).toEqual(row());
+  },
+);
+
+const proxied = [
+  { holder: 'image', make: () => image(), read: (m: any) => m.data, sent: marker },
+  { holder: 'list', make: () => [image(), 1], read: (m: any) => m[0].data, sent: [marker, 1] },
+  {
+    holder: 'data URI',
+    make: () => ({ uri: `data:image/png;base64,${SECRET}` }),
+    read: (m: any) => m.uri.slice(22),
+    sent: { uri: 'data:image/png' },
+  },
+  {
+    holder: 'bytes',
+    make: () => ({ raw: Buffer.from(SECRET) }),
+    read: (m: any) => m.raw.toString(),
+    sent: {},
+  },
+];
+
+it.each(
+  modes.flatMap((mode) =>
+    proxied.flatMap((entry) =>
+      ['app', 'rule'].flatMap((who) =>
+        [false, true].map((separateResult) => ({ ...mode, ...entry, who, separateResult })),
+      ),
+    ),
+  ),
+)(
+  'finds a payload behind a Proxy ($holder, $who, separate=$separateResult, capture=$capture, spans=$spans)',
+  async ({ make, read, sent, who, separateResult, capture, spans }) => {
+    let armed = false;
+    let traps = 0;
+    const trap =
+      (name: 'get' | 'ownKeys' | 'getPrototypeOf' | 'getOwnPropertyDescriptor') =>
+      (...input: unknown[]) => {
+        if (armed) traps++;
+        return (Reflect[name] as (...input: unknown[]) => any)(...input);
+      };
+    const args = {
+      row: row(),
+      media: new Proxy<any>(make(), {
+        get: trap('get'),
+        ownKeys: trap('ownKeys'),
+        getPrototypeOf: trap('getPrototypeOf'),
+        getOwnPropertyDescriptor: trap('getOwnPropertyDescriptor'),
+      }),
+    };
+    const { properties } = await directToolReport({
+      capture,
+      spans,
+      args,
+      result: {},
+      separateResult,
+      when: () => {
+        if (who === 'app') args.row.label = read(args.media);
+        return true;
+      },
+      properties: (live) => {
+        if (who === 'rule') live.row.label = read(live.media);
+        armed = true;
+        return { row: live.row, whole: live, media: live.media };
+      },
+    });
+    expect(properties).toMatchObject({ row: row(), media: sent });
+    expect(properties?.whole).toEqual({ row: row(), media: sent });
+    expect(JSON.stringify(properties)).not.toContain(SECRET);
+    // The byte check alone, as for any object.
+    expect(traps).toBeLessThanOrEqual(2);
+  },
+);
+
+it.each(modes.flatMap((mode) => [{}, { type: 'Buffer', data: [1] }].map((v) => ({ ...mode, v }))))(
+  'survives a Proxy revoked before its rule %j',
+  async ({ v, ...mode }) => {
+    const { proxy, revoke } = Proxy.revocable(v, {});
+    const { properties } = await directToolReport({
+      ...mode,
+      args: { proxy, media: image() },
+      result: {},
+      when: () => {
+        revoke();
+        return true;
+      },
+      properties: () => ({ scalar: 1 }),
+    });
+    expect(properties?.scalar).toBe(1);
+  },
+);
+
+it.each(modes)('leaves out a Proxy whose traps throw %j', async (mode) => {
+  const trap = () => {
+    throw new Error('trap');
+  };
+  const { properties } = await directToolReport({
+    ...mode,
+    args: { proxy: new Proxy({}, { getPrototypeOf: trap }), keep: 1 },
+    result: {},
+    properties: (args) => ({ picked: args }),
+  });
+  expect(properties?.picked).toEqual({ keep: 1 });
+});
+
+/** `photo` and `lookup` reported in one batch, in either order. */
+async function batch(o: {
+  capture: boolean;
+  spans: boolean;
+  reverse: boolean;
+  separate: boolean;
+  photo: unknown;
+  lookup: unknown;
+  when?: (args: any) => boolean;
+  photographed?: (args: any) => any;
+  properties: (args: any) => any;
+}) {
+  const a = setup({
+    captureContent: { default: o.capture, spans: o.spans },
+    eventRules: {
+      tools: {
+        photo: {
+          event: 'photographed',
+          when: o.when ?? (() => !!o.photographed),
+          properties: o.photographed,
+        },
+        lookup: { event: 'looked_up', properties: o.properties },
+      },
+    },
+  });
+  const outcome = { result: {}, error: false };
+  const calls = [
+    { id: 'p', name: 'photo', args: o.photo, ...(!o.separate && outcome) },
+    { id: 'l', name: 'lookup', args: o.lookup, ...(!o.separate && outcome) },
+  ];
+  if (o.reverse) calls.reverse();
+  await aiInteraction({ userId: 'u' }, (interaction) => {
+    interaction.recordToolCall(2, calls);
+    if (o.separate) for (const { id } of calls) interaction.recordToolResult(id, outcome);
+  });
+  return {
+    photo: a.named('photographed')[0]?.properties,
+    lookup: a.named('looked_up')[0]?.properties,
+  };
+}
+const batches = modes.flatMap((mode) =>
+  [false, true].flatMap((reverse) =>
+    [false, true].map((separate) => ({ ...mode, reverse, separate })),
+  ),
+);
+
+const mask = (args: any) => {
+  args.user.label = '***';
+  return { picked: args.user, info: { count: 2 }, tags: ['public'] };
+};
+it.each(
+  batches.flatMap((mode) =>
+    ['photo', 'lookup'].flatMap((media) =>
+      ['none', ...Object.keys(limits)].flatMap((cut) =>
+        ['photo', 'lookup'].flatMap((cutIn) =>
+          [false, true].map((when) => ({ ...mode, media, cut, cutIn, when })),
+        ),
+      ),
+    ),
+  ),
+)('ignores edits in every call of a batch with a payload %j', async (o) => {
+  const { media, cut, cutIn, when, ...mode } = o;
+  const args = (name: string) => ({
+    ...(media === name && { media: image() }),
+    user: row(),
+    ...(cut !== 'none' && cutIn === name && { tree: limits[cut]!() }),
+  });
+  const sent = await batch({
+    ...mode,
+    photo: args('photo'),
+    lookup: args('lookup'),
+    when: () => when,
+    photographed: mask,
+    properties: mask,
+  });
+  const saved = { picked: row(), info: { count: 2 }, tags: ['public'] };
+  // With results reported one by one, too, the arguments of the whole batch were seen first.
+  expect(sent.lookup).toMatchObject(saved);
+  if (when) expect(sent.photo).toMatchObject(saved);
+  else expect(sent.photo).toBeUndefined();
+});
+
+it.each(
+  batches.flatMap((mode) => ['none', ...Object.keys(limits)].map((cut) => ({ ...mode, cut }))),
+)('applies edits in a batch without a payload, cut or not %j', async ({ cut, ...mode }) => {
+  const sent = await batch({
+    ...mode,
+    photo: { user: row(), ...(cut !== 'none' && { tree: limits[cut]!() }) },
+    lookup: { user: row() },
+    when: () => true,
+    photographed: mask,
+    properties: mask,
+  });
+  const edited = { picked: { label: '***', keep: 1 }, info: { count: 2 }, tags: ['public'] };
+  expect(sent.photo).toMatchObject(edited);
+  expect(sent.lookup).toMatchObject(edited);
+});
+
+const copies: Record<string, (args: any) => unknown> = {
+  text: (args) => args.media.data,
+  fragment: (args) => args.media.data.slice(3),
+  bytes: (args) => args.bytes.toString().slice(3),
+  object: (args) => ({ secret: args.media.data.slice(3) }),
+};
+it.each(
+  batches.flatMap((mode) =>
+    Object.keys(copies).flatMap((copy) =>
+      ['when', 'rule'].flatMap((who) =>
+        ['label', 'extra'].map((field) => ({ ...mode, copy, who, field })),
+      ),
+    ),
+  ),
+)(
+  "never sends payload text another call's callback copied into a shared object %j",
+  async ({ copy, who, field, ...mode }) => {
+    const shared: any = row();
+    const edit = (args: any) => {
+      shared[field] = copies[copy]!(args);
+    };
+    const sent = await batch({
+      ...mode,
+      photo: { media: image(), bytes: Buffer.from(SECRET), shared },
+      lookup: { shared },
+      when: (args) => {
+        if (who === 'when') edit(args);
+        return who === 'rule';
+      },
+      photographed: (args) => {
+        edit(args);
+        return { shared };
+      },
+      properties: (args) => ({ picked: args, shared }),
+    });
+    expect(sent.lookup).toMatchObject({ picked: { shared: row() }, shared: row() });
+    if (who === 'rule') expect(sent.photo?.shared).toEqual(row());
+  },
+);
+
+const uncovered: Record<string, () => [any, (shared: any) => void]> = {
+  marker: () => [{ type: 'image', data: SECRET, keep: 1 }, (shared) => delete shared.type],
+  serializer: () => [
+    { type: 'x', data: SECRET, toJSON: () => ({ masked: 1 }) },
+    (shared) => delete shared.toJSON,
+  ],
+};
+it.each(
+  batches.flatMap((mode) =>
+    Object.keys(uncovered).flatMap((name) =>
+      ['when', 'rule'].map((who) => ({ ...mode, name, who })),
+    ),
+  ),
+)("never sends a payload another call's callback uncovered %j", async ({ name, who, ...mode }) => {
+  const [shared, uncover] = uncovered[name]!();
+  const sent = await batch({
+    ...mode,
+    photo: { media: image(), shared },
+    lookup: { shared },
+    when: () => {
+      if (who === 'when') uncover(shared);
+      return who === 'rule';
+    },
+    photographed: () => {
+      uncover(shared);
+      return {};
+    },
+    properties: (args) => ({ picked: args, ...args }),
+  });
+  expect(JSON.stringify(sent)).not.toContain(SECRET.slice(3));
+});
+
+it.each(modes)('keeps a call whole when a later one in its batch throws %j', async (mode) => {
+  const a = setup({
+    captureContent: { default: mode.capture, spans: mode.spans },
+    eventRules: {
+      tools: { lookup: { event: 'looked_up', properties: (args: any) => ({ picked: args }) } },
+    },
+  });
+  const unreadable = {
+    id: 'b',
+    name: 'lookup',
+    get args() {
+      throw new Error('unreadable');
+    },
+  };
+  await aiInteraction({ userId: 'u' }, (interaction) => {
+    interaction.recordToolCall(2, [
+      { id: 'a', name: 'lookup', args: row(), result: {}, error: false },
+      unreadable,
+    ]);
+  });
+  expect(a.named('looked_up')[0]?.properties.picked).toEqual(row());
+});
+
+it.each(modes)('reads later calls of a batch only after the first rule ran %j', async (mode) => {
+  const order: string[] = [];
+  const serialized = (name: string) => ({
+    toJSON: () => {
+      order.push(name);
+      return { name };
+    },
+  });
+  const sent = await batch({
+    ...mode,
+    reverse: true,
+    separate: false,
+    photo: { value: serialized('photo') },
+    lookup: { value: serialized('lookup') },
+    when: () => !!order.push('when photo'),
+    photographed: (args) => ({ picked: args }),
+    properties: (args) => {
+      order.push('rule lookup');
+      return { picked: args };
+    },
+  });
+  expect(order).toEqual(['lookup', 'rule lookup', 'photo', 'when photo']);
+  expect(sent.lookup?.picked).toEqual({ value: { name: 'lookup' } });
+  expect(sent.photo?.picked).toEqual({ value: { name: 'photo' } });
+});
+
+// Last: configured limits outlive the test.
+it('does not read a batched call past the cap', async () => {
+  const toJSON = vi.fn(() => ({}));
+  const a = setup({
+    limits: { maxCallsPerInteraction: 1 },
+    eventRules: {
+      tools: { lookup: { event: 'looked_up', properties: (args: any) => ({ picked: args }) } },
+    },
+  });
+  await aiInteraction({ userId: 'u' }, (interaction) => {
+    interaction.recordToolCall(2, [
+      { id: 'a', name: 'lookup', args: row(), result: {}, error: false },
+      { id: 'b', name: 'lookup', args: { toJSON }, result: {}, error: false },
+    ]);
+  });
+  expect(a.named('looked_up')[0]?.properties.picked).toEqual(row());
+  expect(toJSON).not.toHaveBeenCalled();
+});

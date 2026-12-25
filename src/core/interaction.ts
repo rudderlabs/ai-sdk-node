@@ -1,9 +1,4 @@
-import {
-  captureValue,
-  serializerRunning,
-  ToolRuleCapture,
-  type ResolveRule,
-} from './capture-value.js';
+import { captureValue, serializerRunning, type ResolveRule } from './capture-value.js';
 import { BoundedMap, BoundedSet } from './bounded.js';
 import { skippedSpanCalls, validSpanSource, type SpanSource } from './span-call-rules.js';
 import { finishWrapperSpan, newTraceId, type WrapperSpan } from './span.js';
@@ -52,7 +47,7 @@ import {
 } from './emit.js';
 import { samplingProperties } from './sample.js';
 import { answerEnd, normalizeToolErrorType, statusForErrorType } from './errors.js';
-import { appValues, mergeAppMaps, ownCopy, stripBinary } from './normalize.js';
+import { appValues, holdsPayload, mergeAppMaps, ownCopy, stripBinary } from './normalize.js';
 import { creditsOf, priceCall, round8, type CostSource } from './pricing.js';
 import {
   canonicalModel,
@@ -504,6 +499,9 @@ interface RuleOutcome {
   result_size_bytes?: number | undefined;
 }
 
+/** What one report's tool calls captured; `payload` when stripping took one out: rule edits are then ignored. */
+type ToolCapture = WeakMap<object, unknown> & { payload?: boolean };
+
 interface RecordedTool {
   structuredCandidate?: boolean;
   resultSeen?: boolean;
@@ -526,7 +524,7 @@ interface RecordedTool {
   args?: unknown;
   result?: unknown;
   resultSize?: number | undefined;
-  capturedValues?: WeakMap<object, unknown> | undefined;
+  capturedValues?: ToolCapture | undefined;
   agentName?: string | undefined;
   /** Its outcome or output was seen: a declared tool event can be sent. */
   settled?: boolean;
@@ -2446,11 +2444,47 @@ export class Interaction {
       if (calls && !this.#addTool(tool)) this.#foldTool(tool);
       return;
     }
-    const capturedValues = state.config.toolRules.size ? new ToolRuleCapture() : new WeakMap();
+    const capturedValues: ToolCapture = new WeakMap();
     captureValue(
       undefined,
       (_unused, resolve, size, _failed, _top, resolveRule) => {
-        for (const item of toolCalls) {
+        const note = (captured: unknown): void => {
+          if (holdsPayload(captured)) capturedValues.payload = true;
+        };
+        const noteArgs = (call: ToolCall): void =>
+          note(Object.hasOwn(call, 'capturedArgs') ? call.capturedArgs : resolve(call.args));
+        let current = 0;
+        let next = 0;
+        const resolveCall: ResolveRule = (extra, options) => {
+          // A later call's payload covers this one too. Its values are first read here, after this
+          // call's rule ran, so no rule sees a capture it would not have seen.
+          for (; next < toolCalls.length && !capturedValues.payload; next++) {
+            const call = toolCalls[next];
+            if (call === null || typeof call !== 'object') continue;
+            try {
+              const id = nonEmpty(call.id) ?? '';
+              const known = this.#toolsById.get(id);
+              if (!known && (this.#countedToolIds.has(id) || this.#foldedById.has(id))) continue;
+              // It may join a call already recorded, or fall past the cap: its values may never be read.
+              const unsure =
+                !known &&
+                ((call.span === true && !id) ||
+                  this.#tools.length + next - current > state.config.limits.maxCallsPerInteraction);
+              if (unsure || known?.capturedValues?.payload) capturedValues.payload = true;
+              if (unsure) continue;
+              const ruled = state.config.toolRules.has(known?.rawName ?? call.name ?? '');
+              if (!ruled || known?.fired || known?.capped) continue;
+              if (known?.args === undefined) noteArgs(call);
+              if (known?.result === undefined) note(resolve(call.result));
+            } catch {
+              capturedValues.payload = true; // Unreadable: it may hold one.
+            }
+          }
+          return capturedValues.payload ? resolve(extra) : resolveRule(extra, options);
+        };
+        for (const [index, item] of toolCalls.entries()) {
+          current = index;
+          next = Math.max(next, index + 1);
           const call: ToolCall = item !== null && typeof item === 'object' ? item : { id: item };
           const id = nonEmpty(call.id);
           // An earlier item's callback may have paused the run.
@@ -2527,18 +2561,20 @@ export class Interaction {
           const spans =
             this.capturesSpanContent && currentCallDetails()?.captureResolved !== undefined;
           if (!tool.fired && !tool.ruleOutcome) tool.capturedValues ??= capturedValues;
+          if (tool.capturedValues?.payload) capturedValues.payload = true;
           if (tool.args === undefined) {
-            if (ruled && !Object.hasOwn(call, 'capturedArgs')) resolve(call.args);
+            if (ruled) noteArgs(call);
             // Rules get the app's original objects until the call settles, as before this series.
             if (ruled) tool.args = call.args;
           }
           if (ruled && tool.result === undefined && call.result !== undefined) {
-            resolve(call.result);
+            note(resolve(call.result));
             tool.resultSize = size(call.result, true);
           }
           if (ruled || spans) currentCallDetails()?.captureResolved?.(resolve);
           mergeToolResult(tool, call);
-          this.#toolEvent(tool, false, resolveRule);
+          this.#toolEvent(tool, false, resolveCall);
+          if (capturedValues.payload && tool.capturedValues) tool.capturedValues.payload = true;
         }
       },
       [],
@@ -2652,13 +2688,15 @@ export class Interaction {
             ruled ? result.result : undefined,
             (resolved, resolve, size) => {
               currentCallDetails()?.captureResolved?.(resolve);
-              if (ruled) tool.resultSize = size(result.result, true);
+              if (ruled) {
+                if (tool.capturedValues && holdsPayload(resolved))
+                  tool.capturedValues.payload = true;
+                tool.resultSize = size(result.result, true);
+              }
               return resolved;
             },
             [],
-            tool.fired || tool.ruleOutcome
-              ? undefined
-              : (tool.capturedValues ??= ruled ? new ToolRuleCapture() : new WeakMap()),
+            tool.fired || tool.ruleOutcome ? undefined : (tool.capturedValues ??= new WeakMap()),
           );
         mergeToolResult(tool, result);
         this.#toolEvent(tool);
@@ -3639,17 +3677,16 @@ export class Interaction {
           if (extra && typeof extra === 'object' && !Array.isArray(extra))
             outcome.properties = resolve
               ? guardEventProperties(
-                  stripBinary(
-                    resolve(extra, { seeds: tool.capturedValues, roots: [args, result] }),
-                  ) as Record<string, unknown> | undefined,
+                  stripBinary(resolve(extra, { seeds: tool.capturedValues })) as
+                    Record<string, unknown> | undefined,
                   this.capture,
                   TOOL_EVENT_RESERVED,
                 )
               : captureValue(
                   undefined,
-                  (_unused, _resolve, _size, _failed, _top, resolveRule) =>
+                  (_unused, resolveSaved, _size, _failed, _top, resolveRule) =>
                     guardEventProperties(
-                      resolveRule(extra, { roots: [args, result] }) as
+                      (tool.capturedValues?.payload ? resolveSaved : resolveRule)(extra) as
                         Record<string, unknown> | undefined,
                       this.capture,
                       TOOL_EVENT_RESERVED,
