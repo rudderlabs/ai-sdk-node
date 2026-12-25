@@ -1,4 +1,9 @@
-import { captureValue, serializerRunning } from './capture-value.js';
+import {
+  captureValue,
+  serializerRunning,
+  ToolRuleCapture,
+  type ResolveRule,
+} from './capture-value.js';
 import { BoundedMap, BoundedSet } from './bounded.js';
 import { skippedSpanCalls, validSpanSource, type SpanSource } from './span-call-rules.js';
 import { finishWrapperSpan, newTraceId, type WrapperSpan } from './span.js';
@@ -560,7 +565,7 @@ interface RecordedTool {
   args?: unknown;
   result?: unknown;
   resultSize?: number | undefined;
-  capturedValues?: WeakMap<object, unknown>;
+  capturedValues?: WeakMap<object, unknown> | undefined;
   agentName?: string | undefined;
   /** Its outcome or output was seen: a declared tool event can be sent. */
   settled?: boolean;
@@ -2508,10 +2513,10 @@ export class Interaction {
       if (calls && !this.#addTool(tool)) this.#foldTool(tool);
       return;
     }
-    const capturedValues = new WeakMap<object, unknown>();
+    const capturedValues = state.config.toolRules.size ? new ToolRuleCapture() : new WeakMap();
     captureValue(
       undefined,
-      (_unused, resolve, size) => {
+      (_unused, resolve, size, _failed, _top, resolveRule) => {
         for (const item of toolCalls) {
           const call: ToolCall = item !== null && typeof item === 'object' ? item : { id: item };
           const id = nonEmpty(call.id);
@@ -2588,7 +2593,7 @@ export class Interaction {
           // A span captures only the attributes it keeps; only rules need the call's own values.
           const spans =
             this.capturesSpanContent && currentCallDetails()?.captureResolved !== undefined;
-          tool.capturedValues ??= capturedValues;
+          if (!tool.fired && !tool.ruleOutcome) tool.capturedValues ??= capturedValues;
           if (tool.args === undefined) {
             if (ruled && !Object.hasOwn(call, 'capturedArgs')) resolve(call.args);
             // Rules get the app's original objects until the call settles, as before this series.
@@ -2600,7 +2605,7 @@ export class Interaction {
           }
           if (ruled || spans) currentCallDetails()?.captureResolved?.(resolve);
           mergeToolResult(tool, call);
-          this.#toolEvent(tool, false, resolve);
+          this.#toolEvent(tool, false, resolveRule);
         }
       },
       [],
@@ -2718,7 +2723,9 @@ export class Interaction {
               return resolved;
             },
             [],
-            (tool.capturedValues ??= new WeakMap()),
+            tool.fired || tool.ruleOutcome
+              ? undefined
+              : (tool.capturedValues ??= ruled ? new ToolRuleCapture() : new WeakMap()),
           );
         mergeToolResult(tool, result);
         this.#toolEvent(tool);
@@ -3672,11 +3679,11 @@ export class Interaction {
       const rule = state.config.toolRules.get(tool.rawName ?? tool.name);
       if (!rule) continue;
       tool.ruleOutcome = this.#toolRuleOutcome(tool);
-      tool.args = tool.result = undefined;
+      tool.args = tool.result = tool.capturedValues = undefined;
     }
   }
 
-  #toolRuleOutcome(tool: RecordedTool, resolve?: (value: unknown) => unknown): RuleOutcome {
+  #toolRuleOutcome(tool: RecordedTool, resolve?: ResolveRule): RuleOutcome {
     return this.#callback(() => {
       const rule = state.config.toolRules.get(tool.rawName ?? tool.name ?? '');
       const outcome: RuleOutcome = { suppressed: false, properties: {} };
@@ -3699,15 +3706,18 @@ export class Interaction {
           if (extra && typeof extra === 'object' && !Array.isArray(extra))
             outcome.properties = resolve
               ? guardEventProperties(
-                  stripBinary(resolve(extra)) as Record<string, unknown> | undefined,
+                  stripBinary(
+                    resolve(extra, { seeds: tool.capturedValues, roots: [args, result] }),
+                  ) as Record<string, unknown> | undefined,
                   this.capture,
                   TOOL_EVENT_RESERVED,
                 )
               : captureValue(
-                  extra,
-                  (resolved) =>
+                  undefined,
+                  (_unused, _resolve, _size, _failed, _top, resolveRule) =>
                     guardEventProperties(
-                      resolved as Record<string, unknown> | undefined,
+                      resolveRule(extra, { roots: [args, result] }) as
+                        Record<string, unknown> | undefined,
                       this.capture,
                       TOOL_EVENT_RESERVED,
                     ),
@@ -3749,7 +3759,7 @@ export class Interaction {
   }
 
   /** Sends the declared tool event of a settled call (any call when `final`), once. */
-  #toolEvent(tool: RecordedTool, final = false, resolve?: (value: unknown) => unknown): void {
+  #toolEvent(tool: RecordedTool, final = false, resolve?: ResolveRule): void {
     return this.#callback(() => {
       if (
         this.ended ||
@@ -3766,7 +3776,7 @@ export class Interaction {
       safe(() => {
         const outcome = tool.ruleOutcome ?? this.#toolRuleOutcome(tool, resolve);
         // Fired: the originals are no longer needed.
-        tool.args = tool.result = undefined;
+        tool.args = tool.result = tool.capturedValues = undefined;
         if (outcome.suppressed) return;
         const custom = outcome.properties;
         const p = guardEventProperties(custom, this.capture, TOOL_EVENT_RESERVED);
