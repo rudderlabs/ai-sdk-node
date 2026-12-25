@@ -718,15 +718,23 @@ async function batch(o: {
   spans: boolean;
   reverse: boolean;
   separate: boolean;
+  /** Reported with one `recordToolCall` each, as the reference. */
+  alone?: boolean;
   photo: unknown;
   lookup: unknown;
+  when?: (args: any) => boolean;
+  photographed?: (args: any) => any;
   properties: (args: any) => any;
 }) {
   const a = setup({
     captureContent: { default: o.capture, spans: o.spans },
     eventRules: {
       tools: {
-        photo: { event: 'photographed', when: () => false },
+        photo: {
+          event: 'photographed',
+          when: o.when ?? (() => !!o.photographed),
+          properties: o.photographed,
+        },
         lookup: { event: 'looked_up', properties: o.properties },
       },
     },
@@ -738,7 +746,8 @@ async function batch(o: {
   ];
   if (o.reverse) calls.reverse();
   await aiInteraction({ userId: 'u' }, (interaction) => {
-    interaction.recordToolCall(2, calls);
+    if (o.alone) for (const call of calls) interaction.recordToolCall(1, [call]);
+    else interaction.recordToolCall(2, calls);
     if (o.separate) for (const { id } of calls) interaction.recordToolResult(id, outcome);
   });
   return a.named('looked_up')[0]?.properties;
@@ -823,3 +832,287 @@ it.each(
   });
   expect(properties?.picked).toEqual({ label: 'new', shared: row() });
 });
+
+const whole = (args: any) => ({ picked: args, ...args });
+const alike: Record<string, () => { photo: any; lookup: any; properties: (a: any) => any }> = {
+  'same payload text': () => ({
+    photo: { media: image('https://x.test/y.png') },
+    lookup: { url: 'https://x.test/y.png', list: ['https://x.test/y.png'] },
+    properties: whole,
+  }),
+  'a value the rule derives': () => ({
+    photo: { media: image('cat') },
+    lookup: { q: 'my cat' },
+    properties: (args) => ({ picked: args.q.slice(3) }),
+  }),
+  'masked shared object': () => {
+    const ctx = { email: 'a@b.test', keep: 1, at: new Date(0) };
+    return {
+      photo: { media: image(), ctx },
+      lookup: { ctx },
+      properties: (args) => {
+        args.ctx.email = '***';
+        return whole(args);
+      },
+    };
+  },
+  'object inside the other payload': () => {
+    const config: any = { v: 'config', rows: ['z'], nested: { d: 1 } };
+    return { photo: { media: image(config) }, lookup: { config }, properties: whole };
+  },
+  'masked object inside the other payload': () => {
+    const config: any = { v: 'config', drop: 1 };
+    return {
+      photo: { media: image(config) },
+      lookup: { config },
+      properties: (args) => {
+        args.config.v = '***';
+        delete args.config.drop;
+        return whole(args);
+      },
+    };
+  },
+  'shared image': () => {
+    const media: any = image();
+    return {
+      photo: { media },
+      lookup: { media, k: 'v' },
+      properties: (args) => {
+        args.k = '***';
+        delete args.media.type;
+        return whole(args);
+      },
+    };
+  },
+  'shared list with bytes': () => {
+    const list = ['a', Buffer.from(SECRET), { k: 1 }, 'c'];
+    return {
+      photo: { list },
+      lookup: { list },
+      properties: (args) => {
+        args.list.splice(0, 1);
+        return whole(args);
+      },
+    };
+  },
+  'shared cut tree': () => {
+    const tree = deep({ a: 1 }, 70);
+    return {
+      photo: { media: image(), tree },
+      lookup: { tree },
+      properties: (args) => ({ picked: { count: 2 }, cut: dig(args.tree, 70) }),
+    };
+  },
+};
+
+/** Every value of `part` is in `all`; a list may have lost items or hold null in their place. */
+const within = (part: any, all: any): boolean => {
+  if (Array.isArray(part) && Array.isArray(all)) {
+    let from = 0;
+    return part.every((item) => {
+      if (item === null) return true;
+      const at = all.findIndex((other, i) => i >= from && within(item, other));
+      from = at + 1;
+      return at >= 0;
+    });
+  }
+  if (part && all && typeof part === 'object' && typeof all === 'object')
+    return Object.keys(part).every((key) => within(part[key], all[key]));
+  return Object.is(part, all);
+};
+
+it.each(batches.flatMap((mode) => Object.keys(alike).map((name) => ({ ...mode, name }))))(
+  'AA: a batch never sends what separate calls would not %j',
+  async ({ name, ...mode }) => {
+    const make = alike[name]!;
+    const sent = async (alone: boolean) => {
+      const properties: any = await batch({ ...mode, ...make(), alone });
+      return { ...properties, interaction_id: 0, conversation_id: 0, duration_ms: 0 };
+    };
+    const [together, alone] = [await sent(false), await sent(true)];
+    expect(alone).toHaveProperty('picked');
+    expect(within(together, alone)).toBe(true);
+    expect(JSON.stringify(together)).not.toContain(SECRET.slice(3));
+  },
+);
+
+const copies: Record<string, (args: any) => unknown> = {
+  text: (args) => args.media.data,
+  fragment: (args) => args.media.data.slice(3),
+  bytes: (args) => args.bytes.toString().slice(3),
+  object: (args) => ({ secret: args.media.data.slice(3) }),
+};
+it.each(
+  batches.flatMap((mode) =>
+    Object.keys(copies).flatMap((copy) =>
+      ['when', 'rule'].flatMap((who) =>
+        ['label', 'extra'].map((field) => ({ ...mode, copy, who, field })),
+      ),
+    ),
+  ),
+)(
+  "BB: never sends payload text another call's callback copied into a shared object %j",
+  async ({ copy, who, field, ...mode }) => {
+    const shared: any = { label: 'PUBLIC', keep: 1 };
+    const edit = (args: any) => {
+      shared[field] = copies[copy]!(args);
+    };
+    let edited = false;
+    const properties = await batch({
+      ...mode,
+      photo: { media: image(), bytes: Buffer.from(SECRET), shared },
+      lookup: { shared },
+      when: (args) => {
+        if (who === 'when') edit(args);
+        return who === 'rule';
+      },
+      photographed: (args) => {
+        edit(args);
+        return {};
+      },
+      properties: (args) => {
+        edited = field in shared && shared[field] !== 'PUBLIC';
+        return { picked: args };
+      },
+    });
+    expect(properties?.picked).toEqual({
+      shared: { ...(edited && field === 'label' ? {} : { label: 'PUBLIC' }), keep: 1 },
+    });
+  },
+);
+
+const uncovered: Record<string, () => [any, (shared: any) => void]> = {
+  marker: () => [{ type: 'image', data: SECRET, keep: 1 }, (shared) => delete shared.type],
+  serializer: () => [
+    { type: 'x', data: SECRET, toJSON: () => ({ masked: 1 }) },
+    (shared) => delete shared.toJSON,
+  ],
+};
+it.each(
+  batches.flatMap((mode) =>
+    Object.keys(uncovered).flatMap((name) =>
+      ['when', 'rule'].map((who) => ({ ...mode, name, who })),
+    ),
+  ),
+)(
+  "BB: never sends a payload another call's callback uncovered %j",
+  async ({ name, who, ...mode }) => {
+    const [shared, uncover] = uncovered[name]!();
+    const properties = await batch({
+      ...mode,
+      photo: { media: image(), shared },
+      lookup: { shared },
+      when: () => {
+        if (who === 'when') uncover(shared);
+        return who === 'rule';
+      },
+      photographed: () => {
+        uncover(shared);
+        return {};
+      },
+      properties: whole,
+    });
+    expect(JSON.stringify(properties)).not.toContain(SECRET.slice(3));
+  },
+);
+
+const cutModes = modes.flatMap((mode) =>
+  [false, true].flatMap((separateResult) =>
+    ['args', 'result'].flatMap((cutIn) =>
+      ['depth', 'size'].map((cut) => ({ ...mode, separateResult, cutIn, cut })),
+    ),
+  ),
+);
+/** One call with an image and a cut in `cutIn`, and `other` in its other field. */
+async function cutReport(o: {
+  mode: (typeof cutModes)[number];
+  far?: unknown;
+  media?: unknown;
+  other: unknown;
+  when?: () => void;
+  properties: (other: any, live: any) => any;
+}) {
+  const { cutIn, cut, ...mode } = o.mode;
+  const far = o.far ?? { a: 1 };
+  const tree = cut === 'depth' ? deep(far, 70) : [...(big() as unknown[]), far];
+  const field = { media: o.media ?? image(), tree };
+  const { properties } = await directToolReport({
+    ...mode,
+    args: cutIn === 'args' ? field : o.other,
+    result: cutIn === 'args' ? o.other : field,
+    when: () => {
+      o.when?.();
+      return true;
+    },
+    properties: (args, result) =>
+      cutIn === 'args' ? o.properties(result, args) : o.properties(args, result),
+  });
+  return properties;
+}
+
+it.each(cutModes.flatMap((mode) => ['none', 'delete', 'text'].map((act) => ({ ...mode, act }))))(
+  'CC: a cut keeps the other field, never the payload text %j',
+  async ({ act, ...mode }) => {
+    const info: any = { count: 3, gone: 1, label: 'PUBLIC' };
+    const far = { info };
+    const properties = await cutReport({
+      mode,
+      far,
+      other: { info },
+      properties: (other) => {
+        if (act === 'delete') delete info.gone;
+        if (act === 'text') info.label = SECRET;
+        return { whole: other, info, fresh: { z: 1 } };
+      },
+    });
+    const sent = {
+      count: 3,
+      ...(act !== 'delete' && { gone: 1 }),
+      ...(act !== 'text' && { label: 'PUBLIC' }),
+    };
+    expect(properties?.info).toEqual(sent);
+    expect(properties?.whole).toEqual({ info: sent });
+    expect(properties).not.toHaveProperty('fresh');
+  },
+);
+
+it.each(cutModes)('DD: never sends parts of an object payload after a cut %j', async (mode) => {
+  const data: any = { text: SECRET, inner: { b: SECRET }, list: [SECRET, { c: SECRET }] };
+  const properties = await cutReport({
+    mode,
+    media: image(data),
+    other: {},
+    properties: (_other, { media }) => ({
+      media,
+      data: media.data,
+      inner: media.data.inner,
+      list: media.data.list,
+      wrap: { inner: media.data.inner },
+    }),
+  });
+  expect(properties?.media).toEqual({ type: 'image' });
+  expect(JSON.stringify(properties)).not.toContain(SECRET);
+});
+
+it.each(cutModes.flatMap((mode) => ['app', 'rule'].map((who) => ({ ...mode, who }))))(
+  'DD: runs a serializer added to the other field after a cut %j',
+  async ({ who, ...mode }) => {
+    const user: any = { email: 'SENSITIVE', keep: 1 };
+    const mask = () => {
+      user.toJSON = () => ({ masked: 1 });
+    };
+    const properties = await cutReport({
+      mode,
+      other: { user },
+      when: () => {
+        if (who === 'app') mask();
+      },
+      properties: (other) => {
+        if (who === 'rule') mask();
+        return { user, whole: other };
+      },
+    });
+    expect(properties).toMatchObject({ user: { masked: 1 }, whole: { user: { masked: 1 } } });
+    expect(JSON.stringify(properties)).not.toContain('SENSITIVE');
+  },
+);
