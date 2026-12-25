@@ -1,6 +1,6 @@
 /* eslint-disable @typescript-eslint/no-explicit-any -- rules reshape live values */
 import { expect, it, vi } from 'vitest';
-import { aiInteraction } from '../src/index.ts';
+import { aiInteraction, startInteraction } from '../src/index.ts';
 import { setup } from './helpers.ts';
 import { directToolReport } from './tool-rule-properties-driver.ts';
 
@@ -580,6 +580,82 @@ it.each(modes)('reads later calls of a batch only after the first rule ran %j', 
   expect(sent.lookup?.picked).toEqual({ value: { name: 'lookup' } });
   expect(sent.photo?.picked).toEqual({ value: { name: 'photo' } });
 });
+
+const reportRoutes = [
+  'result',
+  'end',
+  'pause',
+  'pause, then result',
+  'after a pause',
+  'second call',
+];
+it.each(
+  reportRoutes.flatMap((route) =>
+    ['args', 'image', 'list'].flatMap((pick) =>
+      [false, true].flatMap((ownImage) =>
+        modes.map((mode) => ({ route, pick, ownImage, ...mode })),
+      ),
+    ),
+  ),
+)(
+  'keeps the first report of a call across later ones ($route, returns $pick, resultImage=$ownImage, capture=$capture, spans=$spans)',
+  ({ route, pick, ownImage, capture, spans }) => {
+    const choose = (args: any) =>
+      pick === 'args' ? args : pick === 'image' ? args.image : [args.image, args.user];
+    const a = setup({
+      captureContent: { default: capture, spans },
+      eventRules: {
+        tools: {
+          lookup: {
+            event: 'looked_up',
+            properties: (args: any) => {
+              delete args.image.type;
+              args.user.label = '***';
+              return { picked: choose(args) };
+            },
+          },
+        },
+      },
+    });
+    const model = { provider: 'openai', model: 'gpt-4o-mini', inputTokens: 1, outputTokens: 1 };
+    const args = { image: image(), user: row() };
+    const outcome = { result: { ok: true, ...(ownImage && { image: image() }) }, error: false };
+    const interaction = startInteraction({ userId: 'u' });
+    const call = () => interaction.recordToolCall(1, [{ id: 't', name: 'lookup', args }]);
+    if (route === 'after a pause') {
+      const track = a.track.bind(a);
+      let late = false;
+      a.track = (message) => {
+        track(message);
+        if (late || message.properties?.response_status !== 'paused') return;
+        late = true;
+        call();
+        interaction.recordToolResult('t', outcome);
+      };
+      interaction.pause();
+      interaction.resume();
+    } else {
+      interaction.recordCall(model);
+      call();
+      if (route === 'pause') interaction.recordCall({ ...model, inputTokens: 2 });
+      if (route.startsWith('pause')) {
+        interaction.pause();
+        interaction.resume();
+      }
+      if (route.endsWith('result')) interaction.recordToolResult('t', outcome);
+      if (route === 'second call')
+        interaction.recordToolCall(1, [{ id: 't', name: 'lookup', ...outcome }]);
+    }
+    interaction.end();
+    // A second `recordToolCall` reads earlier arguments as the rule left them.
+    const sent =
+      route === 'second call'
+        ? { image: { data: SECRET }, user: { ...row(), label: '***' } }
+        : { image: marker, user: row() };
+    expect(a.named('looked_up')).toHaveLength(1);
+    expect(a.named('looked_up')[0]?.properties.picked).toEqual(choose(sent));
+  },
+);
 
 // Last: configured limits outlive the test.
 it('does not read a batched call past the cap', async () => {
