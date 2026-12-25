@@ -190,12 +190,14 @@ export class PayloadRestrictions {
         mediaPayload || prior?.buffer || (byteValue && isObject(value)) || empty
           ? read(array ? Number(key) : key)
           : undefined;
+      // Not `Array.isArray`, which throws on a revoked Proxy.
+      const reference = original !== null && typeof original === 'object';
       const blob =
         empty &&
-        isObject(original) &&
+        reference &&
         !types.isProxy(original) &&
         Object.getPrototypeOf(original) === Blob.prototype;
-      if (prior?.buffer && !dropped && isObject(original) && prior.buffer.deref() === original) {
+      if (prior?.buffer && !dropped && reference && prior.buffer.deref() === original) {
         fields?.delete(key);
         continue;
       }
@@ -213,13 +215,10 @@ export class PayloadRestrictions {
           : undefined;
       positions.set(key, {
         value: preview,
-        ...(byteValue &&
-          isObject(value) &&
-          isObject(original) && { buffer: new WeakRef(original) }),
+        ...(byteValue && isObject(value) && reference && { buffer: new WeakRef(original) }),
       });
       if (mediaPayload) {
-        if (original !== null && typeof original === 'object')
-          this.#payloadContainers.add(original);
+        if (reference) this.#payloadContainers.add(original);
         if (typeof value === 'string') this.#recordString(value);
         else if (value && typeof value === 'object' && !byteValue)
           this.#objects.push(new WeakRef(value));

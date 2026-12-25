@@ -612,3 +612,102 @@ it.each(modes.flatMap((mode) => typed.map((entry) => ({ ...mode, ...entry }))))(
     expect(properties?.picked).toMatchObject({ keep: 1 });
   },
 );
+
+const proxied = [
+  { holder: 'image', make: () => image(), read: (m: any) => m.data, sent: marker },
+  { holder: 'list', make: () => [image(), 1], read: (m: any) => m[0].data, sent: [marker, 1] },
+  {
+    holder: 'data URI',
+    make: () => ({ uri: `data:image/png;base64,${SECRET}` }),
+    read: (m: any) => m.uri.slice(22),
+    sent: { uri: 'data:image/png' },
+  },
+  {
+    holder: 'bytes',
+    make: () => ({ raw: Buffer.from(SECRET) }),
+    read: (m: any) => m.raw.toString(),
+    sent: {},
+  },
+];
+
+it.each(
+  modes.flatMap((mode) =>
+    proxied.flatMap((entry) =>
+      ['app', 'rule'].flatMap((who) =>
+        [false, true].map((separateResult) => ({ ...mode, ...entry, who, separateResult })),
+      ),
+    ),
+  ),
+)(
+  'W: finds a payload behind a Proxy ($holder, $who, separate=$separateResult, capture=$capture, spans=$spans)',
+  async ({ make, read, sent, who, separateResult, capture, spans }) => {
+    let armed = false;
+    let traps = 0;
+    const trap =
+      (name: 'get' | 'ownKeys' | 'getPrototypeOf' | 'getOwnPropertyDescriptor') =>
+      (...input: unknown[]) => {
+        if (armed) traps++;
+        return (Reflect[name] as (...input: unknown[]) => any)(...input);
+      };
+    const args = {
+      row: row(),
+      media: new Proxy<any>(make(), {
+        get: trap('get'),
+        ownKeys: trap('ownKeys'),
+        getPrototypeOf: trap('getPrototypeOf'),
+        getOwnPropertyDescriptor: trap('getOwnPropertyDescriptor'),
+      }),
+    };
+    const { properties } = await directToolReport({
+      capture,
+      spans,
+      args,
+      result: {},
+      separateResult,
+      when: () => {
+        if (who === 'app') args.row.label = read(args.media);
+        return true;
+      },
+      properties: (live) => {
+        if (who === 'rule') live.row.label = read(live.media);
+        armed = true;
+        return { row: live.row, whole: live, media: live.media };
+      },
+    });
+    expect(properties).toMatchObject({ row: { keep: 1 }, media: sent });
+    expect(properties?.whole).toEqual({ row: { keep: 1 }, media: sent });
+    expect(JSON.stringify(properties)).not.toContain(SECRET);
+    expect(traps).toBe(0);
+  },
+);
+
+it.each(modes.flatMap((mode) => [{}, { type: 'Buffer', data: [1] }].map((v) => ({ ...mode, v }))))(
+  'X: survives a Proxy revoked before its rule %j',
+  async ({ v, ...mode }) => {
+    const { proxy, revoke } = Proxy.revocable(v, {});
+    const { properties } = await directToolReport({
+      ...mode,
+      args: { proxy, media: image() },
+      result: {},
+      when: () => {
+        revoke();
+        return true;
+      },
+      properties: () => ({ scalar: 1 }),
+    });
+    expect(properties?.scalar).toBe(1);
+  },
+);
+
+it.each(modes)('X: leaves out a Proxy whose traps throw %j', async (mode) => {
+  const trap = () => {
+    throw new Error('trap');
+  };
+  const { properties } = await directToolReport({
+    ...mode,
+    args: { proxy: new Proxy({}, { getPrototypeOf: trap }), keep: 1 },
+    result: {},
+    properties: (args) => ({ picked: args }),
+  });
+  expect(properties?.picked).toEqual({ keep: 1 });
+});

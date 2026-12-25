@@ -296,8 +296,8 @@ class Threw {
  */
 function propertyReads(liveRule = false): { once: ReadOnce; recall: ReadOnce } {
   const reads = new WeakMap<object, Map<string | number, unknown>>();
-  const settle = (value: unknown): unknown => {
-    if (!(liveRule && types.isProxy(value)) && value instanceof Threw) throw value.error;
+  const settle = (value: unknown, skipProxy = liveRule): unknown => {
+    if (!(skipProxy && types.isProxy(value)) && value instanceof Threw) throw value.error;
     return value;
   };
   return {
@@ -315,7 +315,8 @@ function propertyReads(liveRule = false): { once: ReadOnce; recall: ReadOnce } {
     },
     recall(owner, key, read) {
       const seen = reads.get(owner);
-      return seen?.has(key) ? settle(seen.get(key)) : read();
+      // `instanceof` runs a Proxy's trap, and throws on one revoked since.
+      return seen?.has(key) ? settle(seen.get(key), true) : read();
     },
   };
 }
@@ -593,14 +594,14 @@ export function captureValue<T = unknown>(
     if (!payloads || !payloadRecords) return;
     for (const [value, output, cut] of payloadRecords) {
       originals?.set(output.value as object, value);
-      if (!types.isProxy(value))
-        payloads.record(
-          value,
-          (Array.isArray(value) ? output.json : output.value) as object,
-          (key) => recall(value, key, () => undefined),
-          cut,
-          output.value as object,
-        );
+      // From the copy alone: a Proxy is not read again.
+      payloads.record(
+        value,
+        (Array.isArray(output.json) ? output.json : output.value) as object,
+        (key) => recall(value, key, () => undefined),
+        cut,
+        output.value as object,
+      );
     }
     // Parents were recorded after their children: from the end, a payload claims its contents first.
     for (const [value, output] of payloadRecords.reverse())
@@ -884,7 +885,9 @@ export function captureValue<T = unknown>(
       if (deliveredBudget) budget.left = Math.min(budget.left, deliveredBudget.left);
       // A reused snapshot is its own proof.
       if (previous === prior && prior.value && typeof prior.value === 'object')
-        projection?.snapshots.set(prior.value, { value: prior.value });
+        projection?.snapshots.set(prior.value, {
+          value: stripShared(prior.value, projection.copies, undefined, projection.layouts),
+        });
       return delivered ? place(previous) : previous;
     }
     const entries = plain ? rule?.entries?.(value) : undefined;
