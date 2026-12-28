@@ -822,6 +822,36 @@ it.each(modes.flatMap((mode) => ['when', 'properties'].map((who) => ({ ...mode, 
   },
 );
 
+it.each(modes.flatMap((mode) => ['when', 'properties'].map((who) => ({ ...mode, who }))))(
+  'withholds an image added late as a named list property %j',
+  async ({ who, ...mode }) => {
+    const photos: any = [];
+    const move = (from: string) => {
+      if (from !== who) return;
+      photos[0] = photos.preview;
+      delete photos[0].type;
+    };
+    const { properties } = await directToolReport({
+      ...mode,
+      args: { photos },
+      result: 'done',
+      separateResult: true,
+      beforeResult: () => {
+        photos.preview = image();
+      },
+      when: () => {
+        move('when');
+        return true;
+      },
+      properties: () => {
+        move('properties');
+        return { picked: photos };
+      },
+    });
+    expect(properties?.picked).toEqual([]);
+  },
+);
+
 const large: Record<string, () => unknown> = {
   Map: () => new Map(Array.from({ length: 1_000_000 }, (_, i) => [i, i])),
   Set: () => new Set(Array.from({ length: 1_000_000 }, (_, i) => i)),

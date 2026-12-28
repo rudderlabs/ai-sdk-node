@@ -31,12 +31,8 @@ export function livePayload(...values: unknown[]): boolean {
     if (over(size)) return true;
     if (types.isMap(value)) Map.prototype.forEach.call(value, (v, k) => [v, k].forEach(add));
     if (types.isSet(value)) Set.prototype.forEach.call(value, add);
-    if (Array.isArray(value)) {
-      // By index, as capture reads it: `Object.keys` skips a non-enumerable one.
-      for (let i = 0; i < size; i++) add(ownRuleEntry(value, i));
-      continue;
-    }
-    const keys = Object.keys(value);
+    // Capture reads a list by index, enumerable or not.
+    const keys = Array.isArray(value) ? Object.getOwnPropertyNames(value) : Object.keys(value);
     if (over(keys.length)) return true;
     const entries = keys.map((key): [string, unknown] => [key, ownRuleEntry(value, key)]);
     const kept = stripMarkedPayload(keys, ownRuleEntry(value, 'type'), entries);
