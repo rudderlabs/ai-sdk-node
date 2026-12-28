@@ -396,59 +396,64 @@ describe('OpenAI Agents SDK', () => {
     },
   );
 
-  it('calls a stream iterator return() only when the consumer closes early', async () => {
-    setup({ emitLlmCalls: true });
-    let returns = 0;
-    class FinishedStreamModel implements Model {
-      async getResponse() {
-        return response('finished', [assistantMessage('done')]);
-      }
-      getStreamedResponse(): AsyncIterable<StreamEvent> {
-        let sent = false;
-        return {
-          [Symbol.asyncIterator]: () => ({
-            next: () => {
-              if (sent) return Promise.resolve({ done: true as const, value: undefined });
-              sent = true;
-              return Promise.resolve({
-                done: false as const,
-                value: {
-                  type: 'response_done' as const,
-                  response: {
-                    id: 'finished',
-                    output: [assistantMessage('done')],
-                    usage: {
-                      requests: 1,
-                      inputTokens: 10,
-                      outputTokens: 4,
-                      totalTokens: 14,
-                      inputTokensDetails: [],
-                      outputTokensDetails: [],
+  it.each([false, true])(
+    'calls a stream iterator return() only when the consumer closes early (frozen stream: %s)',
+    async (frozen) => {
+      const maybeFrozen = <T>(value: T) => (frozen ? Object.freeze(value) : value);
+      setup({ emitLlmCalls: true });
+      let returns = 0;
+      class FinishedStreamModel implements Model {
+        async getResponse() {
+          return response('finished', [assistantMessage('done')]);
+        }
+        getStreamedResponse(): AsyncIterable<StreamEvent> {
+          let sent = false;
+          return maybeFrozen({
+            [Symbol.asyncIterator]: () =>
+              maybeFrozen({
+                next: () => {
+                  if (sent) return Promise.resolve({ done: true as const, value: undefined });
+                  sent = true;
+                  return Promise.resolve({
+                    done: false as const,
+                    value: {
+                      type: 'response_done' as const,
+                      response: {
+                        id: 'finished',
+                        output: [assistantMessage('done')],
+                        usage: {
+                          requests: 1,
+                          inputTokens: 10,
+                          outputTokens: 4,
+                          totalTokens: 14,
+                          inputTokensDetails: [],
+                          outputTokensDetails: [],
+                        },
+                      },
                     },
-                  },
+                  });
                 },
-              });
-            },
-            // Cancelling a request that already completed fails, like some custom models.
-            return: () => {
-              returns += 1;
-              return Promise.reject(new Error('request already completed'));
-            },
-          }),
-        };
+                // Cancelling a request that already completed fails, like some custom models.
+                return: () => {
+                  returns += 1;
+                  return Promise.reject(new Error('request already completed'));
+                },
+              }),
+          });
+        }
       }
-    }
-    const agent = new Agent({ name: 'triage', model: new FinishedStreamModel() });
-    const result = await trackedRunStreamed(
-      new Runner({ tracingDisabled: true }),
-      agent,
-      'hello',
-      {},
-      tracking,
-    );
-    await expect(result.completed).resolves.toBeUndefined();
-    expect(returns).toBe(0);
-  });
+      const agent = new Agent({ name: 'triage', model: new FinishedStreamModel() });
+      const result = await trackedRunStreamed(
+        new Runner({ tracingDisabled: true }),
+        agent,
+        'hello',
+        {},
+        tracking,
+      );
+      await expect(result.completed).resolves.toBeUndefined();
+      expect(returns).toBe(0);
+    },
+  );
 
   it.each(['immutable', 'observation throws'] as const)(
     'falls back without throwing when %s',
@@ -1298,6 +1303,206 @@ describe('OpenAI Agents SDK', () => {
       ]),
     });
   });
+
+  it('puts token usage on model-call spans only, never on run or turn spans', async () => {
+    const analytics = setup({ emitSpans: true });
+    setTraceProcessors([registerOpenAIAgentsTracing()]);
+    const scripted = (...contents: object[]) =>
+      aisdk(
+        new MockLanguageModelV4({
+          modelId: 'gpt-test',
+          doGenerate: contents.map((content) => ({
+            content: [content],
+            finishReason: { unified: 'stop', raw: 'stop' },
+            usage: {
+              inputTokens: { total: 10, noCache: 10, cacheRead: 0, cacheWrite: 0 },
+              outputTokens: { total: 4, text: 4, reasoning: 0 },
+            },
+            warnings: [],
+          })) as never,
+        }),
+      ) as Model;
+    const answer = { type: 'text', text: 'done' };
+    const call = { type: 'tool-call', toolCallId: 'c1', toolName: 'ask_orders' };
+    const specialist = new Agent({ name: 'orders', model: scripted(answer) });
+    const agent = new Agent({
+      name: 'triage',
+      model: scripted({ ...call, input: '{"input":"hi"}' }, answer),
+      tools: [specialist.asTool({ toolName: 'ask_orders', toolDescription: 'Ask orders' })],
+    });
+
+    await trackedRun(new Runner({ tracingDisabled: false }), agent, 'help', {}, tracking);
+
+    const spans = analytics
+      .named('ai_otel_span')
+      .map((e) => e.properties.gen_ai as Record<string, unknown>);
+    const usage = (operation: string) =>
+      spans
+        .filter((s) => s.operation_name === operation)
+        .map((s) => [s.input_tokens, s.output_tokens]);
+    expect(usage('chat')).toEqual([
+      [10, 4],
+      [10, 4],
+      [10, 4],
+    ]);
+    expect(usage('invoke_agent').length).toBeGreaterThan(0);
+    expect(usage('invoke_agent').flat().filter(Boolean)).toEqual([]);
+    expect(analytics.response()).toMatchObject({ llm_call_count: 3, total_input_tokens: 30 });
+  });
+
+  it('keeps token usage in the trace without sensitive trace data', async () => {
+    const analytics = setup({ emitSpans: true });
+    setTraceProcessors([registerOpenAIAgentsTracing()]);
+    const openAIClient = new OpenAI({ apiKey: 'test', baseURL: llm.openaiBaseUrl });
+    const modelProvider = new OpenAIProvider({ openAIClient, useResponses: true });
+    const plain = new Runner({
+      modelProvider,
+      tracingDisabled: false,
+      traceIncludeSensitiveData: false,
+    });
+
+    await trackedRun(plain, new Agent({ name: 'a', model: 'gpt-test' }), 'help', {}, tracking);
+
+    const tokens = Object.fromEntries(
+      analytics
+        .named('ai_otel_span')
+        .map((e) => [
+          e.properties.span_name,
+          (e.properties.gen_ai as Record<string, unknown>).input_tokens,
+        ]),
+    );
+    // Older versions put usage on the response span here too.
+    expect(tokens.response ?? tokens['Agent workflow']).toBe(
+      analytics.response().total_input_tokens,
+    );
+  });
+
+  it.each([
+    'tool',
+    'guardrail',
+    'instructions',
+    'direct call',
+    'scoped direct call',
+    'direct call, model resolved in the callback',
+  ])('keeps run totals when only another model call reports usage: %s', async (place) => {
+    const analytics = setup({ emitSpans: true });
+    setTraceProcessors([registerOpenAIAgentsTracing()]);
+    const openAIClient = new OpenAI({ apiKey: 'test', baseURL: llm.openaiBaseUrl });
+    const traced = await new OpenAIProvider({ openAIClient }).getModel('gpt-test');
+    const specialist = new Agent({ name: 'orders', model: traced });
+    // ScriptedModel creates no model-call spans.
+    const model = new ScriptedModel([
+      ...(place === 'tool'
+        ? [response('resp-n1', [functionCall('ask_orders', '{"input":"hi"}', { callId: 'c1' })])]
+        : []),
+      response('resp-n2', [assistantMessage('done')]),
+    ]);
+    const nested = runner(model);
+    const check = {
+      name: 'check',
+      execute: async () => {
+        await nested.run(specialist, 'hi');
+        return { outputInfo: {}, tripwireTriggered: false };
+      },
+    };
+    const direct = async () => {
+      const helper = place.includes('resolved')
+        ? await new OpenAIProvider({ openAIClient }).getModel('gpt-test')
+        : traced;
+      await helper.getResponse({
+        input: 'hi',
+        modelSettings: {},
+        tools: [],
+        outputType: 'text',
+        handoffs: [],
+        tracing: true,
+      });
+      return 'Help';
+    };
+    const agent = new Agent({
+      name: 'triage',
+      ...(place === 'tool' && {
+        tools: [specialist.asTool({ toolName: 'ask_orders', toolDescription: 'Ask orders' })],
+      }),
+      ...(place === 'guardrail' && { inputGuardrails: [check] }),
+      ...(place === 'instructions' && {
+        instructions: async () => (await nested.run(specialist, 'hi')).finalOutput ?? '',
+      }),
+      ...(place.startsWith('direct call') && { instructions: direct }),
+      ...(place === 'scoped direct call' && {
+        instructions: () => aiInteraction({ userId: 'helper' }, direct),
+      }),
+    });
+
+    await trackedRun(nested, agent, 'help', {}, tracking);
+
+    const inputs = (name: string) =>
+      analytics
+        .named('ai_otel_span')
+        .filter((e) => e.properties.span_name === name)
+        .map((e) => (e.properties.gen_ai as Record<string, unknown>).input_tokens);
+    expect(inputs('response').filter(Boolean)).toHaveLength(1);
+    // Older versions have no run span.
+    if (inputs('Agent workflow').length)
+      expect(inputs('Agent workflow').filter(Boolean)).toHaveLength(1);
+  });
+
+  it('leaves direct calls to a custom model as they are', async () => {
+    setup();
+    class Custom implements Model {
+      async getResponse(..._args: unknown[]) {
+        return response('resp-c', [assistantMessage('done')]);
+      }
+      async *getStreamedResponse(..._args: unknown[]): AsyncGenerator<never, never> {
+        try {
+          yield 'first' as never;
+        } catch (error) {
+          yield error as never;
+        }
+        return 'last' as never;
+      }
+    }
+    const helper = new Custom();
+    const direct = async () => {
+      expect((await helper.getResponse()).responseId).toBe('resp-c');
+      const stream = helper.getStreamedResponse();
+      expect(stream[Symbol.asyncIterator]()).toBe(stream);
+      expect(await stream.next()).toEqual({ done: false, value: 'first' });
+      expect(await stream.throw('oops')).toEqual({ done: false, value: 'oops' });
+      expect(await stream.return('end' as never)).toEqual({ done: true, value: 'end' });
+      return 'Help';
+    };
+    const agent = new Agent({ name: 'triage', model: new Custom(), instructions: direct });
+
+    const result = await trackedRun(new Runner(), agent, 'help', {}, tracking);
+
+    expect(result.finalOutput).toBe('done');
+    await direct();
+  });
+
+  it.each([false, true])(
+    'reports usage once with a provider of ready-made models (streamed: %s)',
+    async (stream) => {
+      const analytics = setup({ emitSpans: true });
+      setTraceProcessors([registerOpenAIAgentsTracing()]);
+      const openAIClient = new OpenAI({ apiKey: 'test', baseURL: llm.openaiBaseUrl });
+      const model = await new OpenAIProvider({ openAIClient }).getModel('gpt-test');
+      const ready = new Runner({ modelProvider: { getModel: () => model } });
+      const agent = new Agent({ name: 'triage', model: 'gpt-test' });
+
+      if (stream) {
+        const result = await trackedRunStreamed(ready, agent, 'help', {}, tracking);
+        for await (const _ of result);
+        await result.completed;
+      } else await trackedRun(ready, agent, 'help', {}, tracking);
+
+      const withUsage = analytics
+        .named('ai_otel_span')
+        .filter((e) => (e.properties.gen_ai as Record<string, unknown>).input_tokens)
+        .map((e) => e.properties.span_name);
+      expect(withUsage).toEqual(['response']);
+    },
+  );
 
   it('maps guardrail trips and provider errors to run status', async () => {
     const analytics = setup();

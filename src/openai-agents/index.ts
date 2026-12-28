@@ -176,6 +176,8 @@ interface RunTracking {
 type AnyAgent = Agent<any, any>;
 const runs = new AsyncLocalStorage<RunTracking>();
 const modelCalls = new AsyncLocalStorage<ModelCall>();
+// Whether the app, not a runner, made the model call in progress. Unset for classes we can't patch.
+const appCalls = new AsyncLocalStorage<boolean>();
 // App listeners can launch work that outlives synchronous event dispatch. Its async resources
 // retain this mark; the runner's continuation resumes outside it.
 const listeners = new AsyncLocalStorage<boolean>();
@@ -389,6 +391,35 @@ function observeModelSpans(): void {
   });
 }
 
+/** Make a model call with its caller noted. Only a runner sets `_internal`; a call made inside another belongs to that one's caller. */
+function noteCaller<T>(request: ModelRequest | undefined, send: () => T): T {
+  if (!runs.getStore()) return send();
+  const internal = (request as { _internal?: unknown } | undefined)?._internal;
+  return appCalls.run(appCalls.getStore() ?? !internal, send);
+}
+
+/** The model's own stream, with the caller noted in each step: its span starts on the first `next()`. */
+function noteStreamCaller<T extends object>(stream: T, byApp: boolean): T {
+  const noted: T = new Proxy(stream, {
+    get(target, key) {
+      const value: unknown = Reflect.get(target, key, target);
+      const own = Reflect.getOwnPropertyDescriptor(target, key);
+      // A proxy must return a frozen object's own methods as they are.
+      const fixed = own && !own.configurable && !own.writable;
+      if (typeof value !== 'function' || fixed) return value;
+      return (...args: unknown[]) => {
+        const result: unknown = appCalls.run(
+          byApp,
+          () => Reflect.apply(value, target, args) as unknown,
+        );
+        if (key !== Symbol.asyncIterator) return result;
+        return result === target ? noted : noteStreamCaller(result as object, byApp);
+      };
+    },
+  });
+  return noted;
+}
+
 function newModelCall(model: Model, run: RunTracking): ModelCall | undefined {
   if (!run.models.has(model)) return undefined;
   // An override may delegate to an already patched superclass method on this same instance.
@@ -464,16 +495,17 @@ function observeModel(model: Model, run?: RunTracking): Model {
     'getResponse',
     (original) =>
       function (this: Model, request) {
+        const send = () => noteCaller(request, () => original.call(this, request));
         // Not a call of the run when an interaction the app activated inside it owns it.
         const active = owningRun();
-        if (!active || active.interaction.ended) return original.call(this, request);
+        if (!active || active.interaction.ended) return send();
         const call = observeSafely(this, 'getResponse observation', () =>
           newModelCall(this, active),
         );
-        if (!call) return original.call(this, request);
+        if (!call) return send();
         return modelCalls.run(call, async () => {
           try {
-            const response = await original.call(this, request);
+            const response = await send();
             observeSafely(this, 'getResponse completion', () =>
               completeModelCall(call, response as unknown as Record<string, unknown>),
             );
@@ -492,12 +524,18 @@ function observeModel(model: Model, run?: RunTracking): Model {
     'getStreamedResponse',
     (original) =>
       function (this: Model, request) {
+        const send = (sent = request) =>
+          noteCaller(sent, () => {
+            const stream = original.call(this, sent);
+            const byApp = appCalls.getStore();
+            return byApp === undefined ? stream : noteStreamCaller(stream, byApp);
+          });
         const active = owningRun();
-        if (!active || active.interaction.ended) return original.call(this, request);
+        if (!active || active.interaction.ended) return send();
         const call = observeSafely(this, 'getStreamedResponse observation', () =>
           newModelCall(this, active),
         );
-        if (!call) return original.call(this, request);
+        if (!call) return send();
         // A disabled adapter stream needs a NoopSpan to retain its model name without exporting data.
         const observedRequest = observeSafely(
           this,
@@ -507,8 +545,8 @@ function observeModel(model: Model, run?: RunTracking): Model {
               ? { ...request, tracing: 'enabled_without_data' }
               : request,
         );
-        if (!observedRequest) return original.call(this, request);
-        const iterable = modelCalls.run(call, () => original.call(this, observedRequest));
+        if (!observedRequest) return send();
+        const iterable = modelCalls.run(call, () => send(observedRequest));
         return async function* (this: Model) {
           const iterator = iterable[Symbol.asyncIterator]();
           // Like for await: return() only when the consumer closes early, never after the
@@ -585,8 +623,8 @@ async function observeKnownClasses(): Promise<void> {
     'run',
     (original) =>
       function (this: Runner, ...args: unknown[]): ReturnType<typeof original> {
-        // eslint-disable-next-line @typescript-eslint/no-unsafe-return -- Reflect.apply cannot type an overloaded method.
-        const start = (): ReturnType<typeof original> => Reflect.apply(original, this, args);
+        const start = () =>
+          appCalls.exit(() => Reflect.apply(original, this, args) as ReturnType<typeof original>);
         const run = runs.getStore();
         if (!run || run.finished) return start();
         if (this === run.runner && !run.invoked) {
@@ -1135,6 +1173,10 @@ interface SpanNode {
   scoped?: boolean | undefined;
   /** App listener work can outlive the run and its trace. */
   listener?: boolean | undefined;
+  /** Started by the app in the tracked run's own callback, not by the runner's model call. */
+  appCall?: boolean | undefined;
+  /** A model call of this span's own run reported its token usage. */
+  callUsage?: boolean;
 }
 
 // Processors are awaited sequentially by Agents, so their callbacks cannot capture
@@ -1544,6 +1586,7 @@ export class RudderStackAgentsTraceProcessor implements TracingProcessor {
         interaction,
         run: runs.getStore(),
         call,
+        appCall: appCalls.getStore(),
         joined: joins,
         scoped,
         listener: origin?.listener ?? listeners.getStore(),
@@ -1723,7 +1766,24 @@ export class RudderStackAgentsTraceProcessor implements TracingProcessor {
     const data = span.spanData as unknown as Record<string, unknown>;
     const raw =
       data.type === 'response' ? object(data._response) : object((data.output as unknown[])?.[0]);
-    const usage = object(raw?.usage) ?? object(data.usage);
+    let usage = object(raw?.usage) ?? object(data.usage);
+    // Task and turn spans carry totals that include sub-agents. They repeat what their run's model
+    // calls reported, and are kept only when none did (without sensitive trace data, for example).
+    if (data.type === 'generation' || data.type === 'response') {
+      let above = usage && !node.appCall ? this.#spans.get(node.parentId ?? '') : undefined;
+      // Stop at a tool call or guardrail, or once the run's own task span is marked: a nested run's
+      // usage says nothing about its parent's own calls.
+      while (
+        above &&
+        !['function', 'guardrail'].includes(above.type) &&
+        !above.callUsage &&
+        !(node.scoped && !above.scoped)
+      ) {
+        above.callUsage = true;
+        if (above.type === 'task') break;
+        above = this.#spans.get(above.parentId ?? '');
+      }
+    } else if (node.callUsage) usage = undefined;
     node.span.setAttributes({
       ...(usage
         ? {
