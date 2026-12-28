@@ -1723,7 +1723,11 @@ export class RudderStackAgentsTraceProcessor implements TracingProcessor {
     const data = span.spanData as unknown as Record<string, unknown>;
     const raw =
       data.type === 'response' ? object(data._response) : object((data.output as unknown[])?.[0]);
-    const usage = object(raw?.usage) ?? object(data.usage);
+    // Task and turn spans carry totals that include sub-agents: only model calls report usage.
+    const usage =
+      data.type === 'generation' || data.type === 'response'
+        ? (object(raw?.usage) ?? object(data.usage))
+        : undefined;
     node.span.setAttributes({
       ...(usage
         ? {

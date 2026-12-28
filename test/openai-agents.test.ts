@@ -1299,6 +1299,52 @@ describe('OpenAI Agents SDK', () => {
     });
   });
 
+  it('puts token usage on model-call spans only, never on run or turn spans', async () => {
+    const analytics = setup({ emitSpans: true });
+    setTraceProcessors([registerOpenAIAgentsTracing()]);
+    const scripted = (...contents: object[]) =>
+      aisdk(
+        new MockLanguageModelV4({
+          modelId: 'gpt-test',
+          doGenerate: contents.map((content) => ({
+            content: [content],
+            finishReason: { unified: 'stop', raw: 'stop' },
+            usage: {
+              inputTokens: { total: 10, noCache: 10, cacheRead: 0, cacheWrite: 0 },
+              outputTokens: { total: 4, text: 4, reasoning: 0 },
+            },
+            warnings: [],
+          })) as never,
+        }),
+      ) as Model;
+    const answer = { type: 'text', text: 'done' };
+    const call = { type: 'tool-call', toolCallId: 'c1', toolName: 'ask_orders' };
+    const specialist = new Agent({ name: 'orders', model: scripted(answer) });
+    const agent = new Agent({
+      name: 'triage',
+      model: scripted({ ...call, input: '{"input":"hi"}' }, answer),
+      tools: [specialist.asTool({ toolName: 'ask_orders', toolDescription: 'Ask orders' })],
+    });
+
+    await trackedRun(new Runner({ tracingDisabled: false }), agent, 'help', {}, tracking);
+
+    const spans = analytics
+      .named('ai_otel_span')
+      .map((e) => e.properties.gen_ai as Record<string, unknown>);
+    const usage = (operation: string) =>
+      spans
+        .filter((s) => s.operation_name === operation)
+        .map((s) => [s.input_tokens, s.output_tokens]);
+    expect(usage('chat')).toEqual([
+      [10, 4],
+      [10, 4],
+      [10, 4],
+    ]);
+    expect(usage('invoke_agent').length).toBeGreaterThan(0);
+    expect(usage('invoke_agent').flat().filter(Boolean)).toEqual([]);
+    expect(analytics.response()).toMatchObject({ llm_call_count: 3, total_input_tokens: 30 });
+  });
+
   it('maps guardrail trips and provider errors to run status', async () => {
     const analytics = setup();
     const blocked = new Agent({
