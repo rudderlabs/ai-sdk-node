@@ -1135,6 +1135,8 @@ interface SpanNode {
   scoped?: boolean | undefined;
   /** App listener work can outlive the run and its trace. */
   listener?: boolean | undefined;
+  /** Started by the app in the tracked run's own callback, not by the runner's model call. */
+  appCall?: boolean;
   /** A model call of this span's own run reported its token usage. */
   callUsage?: boolean;
 }
@@ -1546,6 +1548,8 @@ export class RudderStackAgentsTraceProcessor implements TracingProcessor {
         interaction,
         run: runs.getStore(),
         call,
+        // Models are observed in tracked runs only.
+        appCall: owningRun() !== undefined && !plainRuns.getStore() && !call,
         joined: joins,
         scoped,
         listener: origin?.listener ?? listeners.getStore(),
@@ -1729,10 +1733,15 @@ export class RudderStackAgentsTraceProcessor implements TracingProcessor {
     // Task and turn spans carry totals that include sub-agents. They repeat what their run's model
     // calls reported, and are kept only when none did (without sensitive trace data, for example).
     if (data.type === 'generation' || data.type === 'response') {
-      let above = usage && this.#spans.get(node.parentId ?? '');
+      let above = usage && !node.appCall ? this.#spans.get(node.parentId ?? '') : undefined;
       // Stop at a tool call or guardrail, or once the run's own task span is marked: a nested run's
       // usage says nothing about its parent's own calls.
-      while (above && !['function', 'guardrail'].includes(above.type) && !above.callUsage) {
+      while (
+        above &&
+        !['function', 'guardrail'].includes(above.type) &&
+        !above.callUsage &&
+        !(node.scoped && !above.scoped)
+      ) {
         above.callUsage = true;
         if (above.type === 'task') break;
         above = this.#spans.get(above.parentId ?? '');

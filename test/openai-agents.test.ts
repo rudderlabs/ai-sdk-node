@@ -1372,8 +1372,8 @@ describe('OpenAI Agents SDK', () => {
     );
   });
 
-  it.each(['tool', 'guardrail', 'instructions callback'])(
-    'keeps run totals when only an agent in the %s reports usage',
+  it.each(['tool', 'guardrail', 'instructions', 'direct call', 'scoped direct call'])(
+    'keeps run totals when only another model call reports usage: %s',
     async (place) => {
       const analytics = setup({ emitSpans: true });
       setTraceProcessors([registerOpenAIAgentsTracing()]);
@@ -1395,14 +1395,29 @@ describe('OpenAI Agents SDK', () => {
           return { outputInfo: {}, tripwireTriggered: false };
         },
       };
+      const direct = async () => {
+        await traced.getResponse({
+          input: 'hi',
+          modelSettings: {},
+          tools: [],
+          outputType: 'text',
+          handoffs: [],
+          tracing: true,
+        });
+        return 'Help';
+      };
       const agent = new Agent({
         name: 'triage',
         ...(place === 'tool' && {
           tools: [specialist.asTool({ toolName: 'ask_orders', toolDescription: 'Ask orders' })],
         }),
         ...(place === 'guardrail' && { inputGuardrails: [check] }),
-        ...(place === 'instructions callback' && {
+        ...(place === 'instructions' && {
           instructions: async () => (await nested.run(specialist, 'hi')).finalOutput ?? '',
+        }),
+        ...(place === 'direct call' && { instructions: direct }),
+        ...(place === 'scoped direct call' && {
+          instructions: () => aiInteraction({ userId: 'helper' }, direct),
         }),
       });
 
