@@ -1345,7 +1345,7 @@ describe('OpenAI Agents SDK', () => {
     expect(analytics.response()).toMatchObject({ llm_call_count: 3, total_input_tokens: 30 });
   });
 
-  it('keeps run totals on spans when model-call spans have no usage', async () => {
+  it('keeps token usage in the trace without sensitive trace data', async () => {
     const analytics = setup({ emitSpans: true });
     setTraceProcessors([registerOpenAIAgentsTracing()]);
     const openAIClient = new OpenAI({ apiKey: 'test', baseURL: llm.openaiBaseUrl });
@@ -1366,10 +1366,8 @@ describe('OpenAI Agents SDK', () => {
           (e.properties.gen_ai as Record<string, unknown>).input_tokens,
         ]),
     );
-    expect(tokens.response).toBeUndefined();
-    // Older versions have no run span.
-    if ('Agent workflow' in tokens)
-      expect(tokens['Agent workflow']).toBe(analytics.response().total_input_tokens);
+    // Older versions put usage on the response span here too.
+    expect(tokens.response ?? tokens['Agent workflow']).toBe(analytics.response().total_input_tokens);
   });
 
   it('maps guardrail trips and provider errors to run status', async () => {
