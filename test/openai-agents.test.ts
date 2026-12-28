@@ -1372,66 +1372,97 @@ describe('OpenAI Agents SDK', () => {
     );
   });
 
-  it.each(['tool', 'guardrail', 'instructions', 'direct call', 'scoped direct call'])(
-    'keeps run totals when only another model call reports usage: %s',
-    async (place) => {
+  it.each([
+    'tool',
+    'guardrail',
+    'instructions',
+    'direct call',
+    'scoped direct call',
+    'direct call, model resolved in the callback',
+  ])('keeps run totals when only another model call reports usage: %s', async (place) => {
+    const analytics = setup({ emitSpans: true });
+    setTraceProcessors([registerOpenAIAgentsTracing()]);
+    const openAIClient = new OpenAI({ apiKey: 'test', baseURL: llm.openaiBaseUrl });
+    const traced = await new OpenAIProvider({ openAIClient }).getModel('gpt-test');
+    const specialist = new Agent({ name: 'orders', model: traced });
+    // ScriptedModel creates no model-call spans.
+    const model = new ScriptedModel([
+      ...(place === 'tool'
+        ? [response('resp-n1', [functionCall('ask_orders', '{"input":"hi"}', { callId: 'c1' })])]
+        : []),
+      response('resp-n2', [assistantMessage('done')]),
+    ]);
+    const nested = runner(model);
+    const check = {
+      name: 'check',
+      execute: async () => {
+        await nested.run(specialist, 'hi');
+        return { outputInfo: {}, tripwireTriggered: false };
+      },
+    };
+    const direct = async () => {
+      const helper = place.includes('resolved')
+        ? await new OpenAIProvider({ openAIClient }).getModel('gpt-test')
+        : traced;
+      await helper.getResponse({
+        input: 'hi',
+        modelSettings: {},
+        tools: [],
+        outputType: 'text',
+        handoffs: [],
+        tracing: true,
+      });
+      return 'Help';
+    };
+    const agent = new Agent({
+      name: 'triage',
+      ...(place === 'tool' && {
+        tools: [specialist.asTool({ toolName: 'ask_orders', toolDescription: 'Ask orders' })],
+      }),
+      ...(place === 'guardrail' && { inputGuardrails: [check] }),
+      ...(place === 'instructions' && {
+        instructions: async () => (await nested.run(specialist, 'hi')).finalOutput ?? '',
+      }),
+      ...(place.startsWith('direct call') && { instructions: direct }),
+      ...(place === 'scoped direct call' && {
+        instructions: () => aiInteraction({ userId: 'helper' }, direct),
+      }),
+    });
+
+    await trackedRun(nested, agent, 'help', {}, tracking);
+
+    const inputs = (name: string) =>
+      analytics
+        .named('ai_otel_span')
+        .filter((e) => e.properties.span_name === name)
+        .map((e) => (e.properties.gen_ai as Record<string, unknown>).input_tokens);
+    expect(inputs('response').filter(Boolean)).toHaveLength(1);
+    // Older versions have no run span.
+    if (inputs('Agent workflow').length)
+      expect(inputs('Agent workflow').filter(Boolean)).toHaveLength(1);
+  });
+
+  it.each([false, true])(
+    'reports usage once with a provider of ready-made models (streamed: %s)',
+    async (stream) => {
       const analytics = setup({ emitSpans: true });
       setTraceProcessors([registerOpenAIAgentsTracing()]);
       const openAIClient = new OpenAI({ apiKey: 'test', baseURL: llm.openaiBaseUrl });
-      const traced = await new OpenAIProvider({ openAIClient }).getModel('gpt-test');
-      const specialist = new Agent({ name: 'orders', model: traced });
-      // ScriptedModel creates no model-call spans.
-      const model = new ScriptedModel([
-        ...(place === 'tool'
-          ? [response('resp-n1', [functionCall('ask_orders', '{"input":"hi"}', { callId: 'c1' })])]
-          : []),
-        response('resp-n2', [assistantMessage('done')]),
-      ]);
-      const nested = runner(model);
-      const check = {
-        name: 'check',
-        execute: async () => {
-          await nested.run(specialist, 'hi');
-          return { outputInfo: {}, tripwireTriggered: false };
-        },
-      };
-      const direct = async () => {
-        await traced.getResponse({
-          input: 'hi',
-          modelSettings: {},
-          tools: [],
-          outputType: 'text',
-          handoffs: [],
-          tracing: true,
-        });
-        return 'Help';
-      };
-      const agent = new Agent({
-        name: 'triage',
-        ...(place === 'tool' && {
-          tools: [specialist.asTool({ toolName: 'ask_orders', toolDescription: 'Ask orders' })],
-        }),
-        ...(place === 'guardrail' && { inputGuardrails: [check] }),
-        ...(place === 'instructions' && {
-          instructions: async () => (await nested.run(specialist, 'hi')).finalOutput ?? '',
-        }),
-        ...(place === 'direct call' && { instructions: direct }),
-        ...(place === 'scoped direct call' && {
-          instructions: () => aiInteraction({ userId: 'helper' }, direct),
-        }),
-      });
+      const model = await new OpenAIProvider({ openAIClient }).getModel('gpt-test');
+      const ready = new Runner({ modelProvider: { getModel: () => model } });
+      const agent = new Agent({ name: 'triage', model: 'gpt-test' });
 
-      await trackedRun(nested, agent, 'help', {}, tracking);
+      if (stream) {
+        const result = await trackedRunStreamed(ready, agent, 'help', {}, tracking);
+        for await (const _ of result);
+        await result.completed;
+      } else await trackedRun(ready, agent, 'help', {}, tracking);
 
-      const inputs = (name: string) =>
-        analytics
-          .named('ai_otel_span')
-          .filter((e) => e.properties.span_name === name)
-          .map((e) => (e.properties.gen_ai as Record<string, unknown>).input_tokens);
-      expect(inputs('response').filter(Boolean)).toHaveLength(1);
-      // Older versions have no run span.
-      if (inputs('Agent workflow').length)
-        expect(inputs('Agent workflow').filter(Boolean)).toHaveLength(1);
+      const withUsage = analytics
+        .named('ai_otel_span')
+        .filter((e) => (e.properties.gen_ai as Record<string, unknown>).input_tokens)
+        .map((e) => e.properties.span_name);
+      expect(withUsage).toEqual(['response']);
     },
   );
 
