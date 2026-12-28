@@ -1442,6 +1442,39 @@ describe('OpenAI Agents SDK', () => {
       expect(inputs('Agent workflow').filter(Boolean)).toHaveLength(1);
   });
 
+  it('leaves direct calls to a custom model as they are', async () => {
+    setup();
+    class Custom implements Model {
+      async getResponse(..._args: unknown[]) {
+        return response('resp-c', [assistantMessage('done')]);
+      }
+      async *getStreamedResponse(..._args: unknown[]): AsyncGenerator<never, never> {
+        try {
+          yield 'first' as never;
+        } catch (error) {
+          yield error as never;
+        }
+        return 'last' as never;
+      }
+    }
+    const helper = new Custom();
+    const direct = async () => {
+      expect((await helper.getResponse()).responseId).toBe('resp-c');
+      const stream = helper.getStreamedResponse();
+      expect(stream[Symbol.asyncIterator]()).toBe(stream);
+      expect(await stream.next()).toEqual({ done: false, value: 'first' });
+      expect(await stream.throw('oops')).toEqual({ done: false, value: 'oops' });
+      expect(await stream.return('end' as never)).toEqual({ done: true, value: 'end' });
+      return 'Help';
+    };
+    const agent = new Agent({ name: 'triage', model: new Custom(), instructions: direct });
+
+    const result = await trackedRun(new Runner(), agent, 'help', {}, tracking);
+
+    expect(result.finalOutput).toBe('done');
+    await direct();
+  });
+
   it.each([false, true])(
     'reports usage once with a provider of ready-made models (streamed: %s)',
     async (stream) => {

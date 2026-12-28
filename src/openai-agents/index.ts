@@ -391,26 +391,30 @@ function observeModelSpans(): void {
   });
 }
 
-/** Only a runner sets `_internal`. A request made inside another one belongs to whoever made that. */
-function madeByApp(request: ModelRequest): boolean {
-  return appCalls.getStore() ?? !(request as { _internal?: unknown })._internal;
+/** Make a model call with its caller noted. Only a runner sets `_internal`; a call made inside another belongs to that one's caller. */
+function noteCaller<T>(request: ModelRequest | undefined, send: () => T): T {
+  if (!runs.getStore()) return send();
+  const internal = (request as { _internal?: unknown } | undefined)?._internal;
+  return appCalls.run(appCalls.getStore() ?? !internal, send);
 }
 
-/** Iterate with the caller noted: a streamed call starts its span on the first `next()`. */
-function noteCaller<T>(request: ModelRequest, start: () => AsyncIterable<T>): AsyncIterable<T> {
-  if (!runs.getStore()) return start();
-  const byApp = madeByApp(request);
-  const iterable = appCalls.run(byApp, start);
-  return {
-    [Symbol.asyncIterator]() {
-      const iterator = iterable[Symbol.asyncIterator]();
-      return {
-        next: () => appCalls.run(byApp, () => iterator.next()),
-        return: async (value?: unknown) =>
-          (await appCalls.run(byApp, () => iterator.return?.(value))) ?? { done: true, value },
+/** The model's own stream, with the caller noted in each step: its span starts on the first `next()`. */
+function noteStreamCaller<T extends object>(stream: T, byApp: boolean): T {
+  const noted: T = new Proxy(stream, {
+    get(target, key) {
+      const value: unknown = Reflect.get(target, key, target);
+      if (typeof value !== 'function') return value;
+      return (...args: unknown[]) => {
+        const result: unknown = appCalls.run(
+          byApp,
+          () => Reflect.apply(value, target, args) as unknown,
+        );
+        if (key !== Symbol.asyncIterator) return result;
+        return result === target ? noted : noteStreamCaller(result as object, byApp);
       };
     },
-  };
+  });
+  return noted;
 }
 
 function newModelCall(model: Model, run: RunTracking): ModelCall | undefined {
@@ -488,7 +492,7 @@ function observeModel(model: Model, run?: RunTracking): Model {
     'getResponse',
     (original) =>
       function (this: Model, request) {
-        const send = () => appCalls.run(madeByApp(request), () => original.call(this, request));
+        const send = () => noteCaller(request, () => original.call(this, request));
         // Not a call of the run when an interaction the app activated inside it owns it.
         const active = owningRun();
         if (!active || active.interaction.ended) return send();
@@ -517,7 +521,12 @@ function observeModel(model: Model, run?: RunTracking): Model {
     'getStreamedResponse',
     (original) =>
       function (this: Model, request) {
-        const send = (sent = request) => noteCaller(sent, () => original.call(this, sent));
+        const send = (sent = request) =>
+          noteCaller(sent, () => {
+            const stream = original.call(this, sent);
+            const byApp = appCalls.getStore();
+            return byApp === undefined ? stream : noteStreamCaller(stream, byApp);
+          });
         const active = owningRun();
         if (!active || active.interaction.ended) return send();
         const call = observeSafely(this, 'getStreamedResponse observation', () =>
