@@ -4,6 +4,15 @@ const isObject = (v: unknown): v is Record<string, unknown> =>
   v !== null && typeof v === 'object' && !Array.isArray(v);
 
 const DATA_URI = /^data:([a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+)?(;[^,]*)?,/i;
+const uriPreview = (match: RegExpExecArray): string => `data:${match[1] ?? ''}`;
+
+export function dataUriRestriction(
+  value: unknown,
+): { preview: string; payload: string } | undefined {
+  if (typeof value !== 'string') return undefined;
+  const match = DATA_URI.exec(value);
+  return match ? { preview: uriPreview(match), payload: value.slice(match[0].length) } : undefined;
+}
 const PAYLOAD_KEYS = new Set(['data', 'bytes', 'base64', 'b64_json']);
 const MEDIA_KEYS = new Set(['mime_type', 'mimeType', 'media_type', 'mediaType', 'source_type']);
 const MEDIA_TYPES = new Set([
@@ -20,14 +29,16 @@ const MEDIA_TYPES = new Set([
   'input_image',
   'input_file',
 ]);
+const hasMediaType = (type: unknown): boolean => typeof type === 'string' && MEDIA_TYPES.has(type);
+
+const isByte = (value: unknown): value is number =>
+  Number.isInteger(value) && (value as number) >= 0 && (value as number) <= 255;
 
 /** Native byte buffers and the serialized `{ type: 'Buffer', data: [...] }` shape. */
 function isBytes(v: unknown): boolean {
   if (v instanceof ArrayBuffer || ArrayBuffer.isView(v)) return true;
   if (!isObject(v)) return false;
-  const byte = (n: unknown): boolean =>
-    Number.isInteger(n) && (n as number) >= 0 && (n as number) <= 255;
-  return v.type === 'Buffer' && Array.isArray(v.data) && v.data.every(byte);
+  return v.type === 'Buffer' && Array.isArray(v.data) && v.data.every(isByte);
 }
 
 /**
@@ -36,31 +47,79 @@ function isBytes(v: unknown): boolean {
  * `mime_type`, `mimeType`, `media_type`, `mediaType` or `source_type` key, or a media
  * `type`) loses its `data`, `bytes`, `base64` and `b64_json` keys.
  */
-function stripNormal(value: unknown, shared?: Map<object, unknown>): unknown {
+function stripNormal(
+  value: unknown,
+  shared?: Map<object, unknown>,
+  origins?: WeakMap<object, object>,
+): unknown {
   if (typeof value === 'string') {
     const uri = DATA_URI.exec(value);
-    return uri ? `data:${uri[1] ?? ''}` : value;
+    return uri ? uriPreview(uri) : value;
   }
   if (!Array.isArray(value) && !isObject(value)) return value;
   // With a cache, each distinct container is stripped once and its output reused at every place.
   const known = shared?.get(value);
   if (known !== undefined) return known;
   const media = !Array.isArray(value) && isMedia(value);
-  const out = Array.isArray(value)
-    ? value.filter((v) => !isBytes(v)).map((v) => stripNormal(v, shared))
+  const out: object = Array.isArray(value)
+    ? value.filter((v) => !isBytes(v)).map((v) => stripNormal(v, shared, origins))
     : Object.fromEntries(
         Object.entries(value)
           .filter(([k, v]) => !isBytes(v) && !(media && PAYLOAD_KEYS.has(k)))
-          .map(([k, v]) => [k, stripNormal(v, shared)]),
+          .map(([k, v]) => [k, stripNormal(v, shared, origins)]),
       );
   shared?.set(value, out);
+  if (origins) origins.set(out, origins.get(value) ?? value);
   return out;
 }
 
 /** An object whose keys mark it as media, as {@link stripNormal} reads them. */
 const isMedia = (value: Record<string, unknown>, kind: unknown = value.type): boolean =>
-  Object.keys(value).some((k) => MEDIA_KEYS.has(k)) ||
-  (typeof kind === 'string' && MEDIA_TYPES.has(kind));
+  hasMediaMarker(Object.keys(value), kind);
+
+export function hasMediaMarker(keys: Iterable<string>, kind: unknown): boolean {
+  if (hasMediaType(kind)) return true;
+  for (const key of keys) if (MEDIA_KEYS.has(key)) return true;
+  return false;
+}
+
+export const stripMarkedPayload = (
+  keys: Iterable<string>,
+  kind: unknown,
+  kept: Array<[string, unknown]>,
+): Array<[string, unknown]> =>
+  kind === 'Buffer' || hasMediaMarker(keys, kind)
+    ? kept.filter(([key]) => !PAYLOAD_KEYS.has(key))
+    : kept;
+
+export function stripReportedPayload(
+  seed: unknown,
+  entries: Array<[string, unknown]>,
+  knownMedia = false,
+): Array<[string, unknown]> {
+  if (!isObject(seed)) return entries;
+  const type = seed.type;
+  let strip = knownMedia || isBytes(seed) || hasMediaType(type);
+  if (!strip)
+    for (const key of MEDIA_KEYS)
+      if ((strip = Object.prototype.propertyIsEnumerable.call(seed, key))) break;
+  return strip ? entries.filter(([key]) => !PAYLOAD_KEYS.has(key)) : entries;
+}
+
+/** Copies whose payload capture left out while copying, so none shows in them. */
+export const payloadTaken = new WeakSet<object>();
+
+/** Whether a captured copy holds a payload that stripping removes. */
+export function holdsPayload(value: unknown, seen = new Set<object>()): boolean {
+  if (typeof value === 'string') return DATA_URI.test(value);
+  if (value === null || typeof value !== 'object' || seen.has(value)) return false;
+  if (isBytes(value) || payloadTaken.has(value)) return true;
+  seen.add(value);
+  const media = isObject(value) && isMedia(value);
+  return Object.entries(value).some(
+    ([key, item]) => (media && PAYLOAD_KEYS.has(key)) || holdsPayload(item, seen),
+  );
+}
 
 /** A media or `Buffer`-typed object the budget cut: its marker may be among the values left out, so its payload goes too. */
 export const cutMedia = (
@@ -75,9 +134,7 @@ export const cutMedia = (
   } catch {
     kind = undefined;
   }
-  return isMedia(original as Record<string, unknown>, kind) || kind === 'Buffer'
-    ? kept.filter(([k]) => !PAYLOAD_KEYS.has(k))
-    : kept;
+  return stripMarkedPayload(Object.keys(original), kind, kept);
 };
 
 export const MAX_DEPTH = 64;
@@ -399,6 +456,7 @@ export function plain(
   path: object[] = [],
   preserveBigint = false,
   budget = new Budget(),
+  origins?: WeakMap<object, object>,
 ): unknown {
   switch (typeof value) {
     case 'bigint':
@@ -420,7 +478,7 @@ export function plain(
     if (Array.isArray(value) || value instanceof Set) {
       const out: unknown[] = [];
       const add = (v: unknown): void => {
-        const p = plain(v, path, preserveBigint, budget);
+        const p = plain(v, path, preserveBigint, budget, origins);
         if (p !== undefined) out.push(p);
         // JSON array positions survive unsupported leaves; only cycles/depth edges disappear.
         else if (['undefined', 'function', 'symbol'].includes(typeof v)) out.push(null);
@@ -437,35 +495,47 @@ export function plain(
           if (!budget.take()) break;
           add(v);
         }
+      origins?.set(out, value);
       return out;
     }
     const out: Array<[string, unknown]> = [];
     const visit = (k: string, read: () => unknown): void => {
-      const p = plain(read(), path, preserveBigint, budget);
+      const p = plain(read(), path, preserveBigint, budget, origins);
       if (p !== undefined) out.push([k, p]);
     };
+    let kept = out;
     if (value instanceof Map) {
       for (const [k, v] of value) {
         if (!budget.take()) break;
         if (!['string', 'number', 'boolean', 'bigint'].includes(typeof k)) continue;
         visit(String(k), () => v);
       }
-      return Object.fromEntries(out);
+    } else {
+      for (const k of Object.keys(value)) {
+        if (!budget.take()) {
+          kept = cutMedia(value, out);
+          break;
+        }
+        visit(k, () => (value as Record<string, unknown>)[k]);
+      }
     }
-    for (const k of Object.keys(value)) {
-      if (!budget.take()) return Object.fromEntries(cutMedia(value, out));
-      visit(k, () => (value as Record<string, unknown>)[k]);
-    }
-    return Object.fromEntries(out);
+    const normalized = Object.fromEntries(kept);
+    origins?.set(normalized, value);
+    return normalized;
   } finally {
     path.pop();
   }
 }
 
 /** Safe shared container policy; byte leaves and cyclic edges are omitted. */
-export function stripBinary(value: unknown, budget = new Budget(), path: object[] = []): unknown {
-  const normal = plain(value, path, true, budget);
-  return isBytes(normal) ? undefined : stripNormal(normal);
+export function stripBinary(
+  value: unknown,
+  budget = new Budget(),
+  path: object[] = [],
+  origins?: WeakMap<object, object>,
+): unknown {
+  const normal = plain(value, path, true, budget, origins);
+  return isBytes(normal) ? undefined : stripNormal(normal, undefined, origins);
 }
 
 /**

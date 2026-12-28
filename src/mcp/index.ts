@@ -1,11 +1,19 @@
 import {
+  canObserveTransportWrites,
   observeTransportWrites,
   withWriteObservation,
   waitsForBatch,
   type DeliveredMessage,
 } from './write-observer.js';
-import { captureValue, hasSerializer, type TopLevel } from '../core/capture-value.js';
+import {
+  captureValue,
+  hasSerializer,
+  type ResolveRule,
+  type TopLevel,
+} from '../core/capture-value.js';
 import { stripBinary } from '../core/normalize.js';
+import { plainRuleValue } from '../core/rule-value.js';
+import { recordHandler } from './rule-properties.js';
 /**
  * MCP server integration: `@rudderstack/ai/mcp`.
  *
@@ -613,6 +621,17 @@ interface WriteObserver extends DeliveredMessage {
   claimed?: boolean;
 }
 
+type DeclaredBuilder = (
+  resolve: (value: unknown) => unknown,
+  delivered?: Json,
+  observed?: {
+    resolve: ResolveRule;
+    result: Json;
+    serialized: boolean | undefined;
+    aliases: ReadonlyArray<readonly [object, unknown]>;
+  },
+) => (() => void) | undefined;
+
 function completionProperty(value: object, key: string): PropertyDescriptor | undefined {
   return safe(() => Object.getOwnPropertyDescriptor(value, key), 'mcp');
 }
@@ -638,10 +657,6 @@ function completionEligible(message: Json, method: string): boolean | undefined 
   return isError?.value === true;
 }
 
-/**
- * Pairs `original` and its data-property descendants with their delivered JSON, stopping at a
- * value's own serializer, so a rule property selecting one reuses what the client received.
- */
 /**
  * The fields a result's status signals and error text read (`content[].type` and `text`,
  * `structuredContent`'s cursors, `nextCursor`, an error's `message`), taken from the whole value
@@ -723,10 +738,19 @@ function deliveredAliases(
   }
 }
 
-function completionCopy(message: Json, rpc = false): Json | undefined {
+const copiedBytes = new WeakSet<object>();
+const bytePlaceholder = new Uint8Array();
+const dateRuleSnapshots = new WeakMap<DeliveredMessage, Json>();
+
+function completionCopy(
+  message: Json,
+  rpc = false,
+  onDateSnapshot?: (snapshot: Json) => void,
+): Json | undefined {
   return safe(() => {
     const seen = new Map<object, unknown>();
     let exotic = false;
+    let copiedDate = false;
     const copy = (value: unknown, only?: readonly PropertyKey[]): unknown => {
       if (typeof value === 'bigint') exotic = true;
       // Functions are walked too: JSON.stringify calls a function's toJSON.
@@ -735,6 +759,15 @@ function completionCopy(message: Json, rpc = false): Json | undefined {
       if (types.isProxy(value) || types.isBoxedPrimitive(value)) {
         exotic = true;
         return undefined;
+      }
+      if (
+        onDateSnapshot &&
+        types.isDate(value) &&
+        Object.getPrototypeOf(value) === Date.prototype &&
+        Reflect.ownKeys(value).length === 0
+      ) {
+        copiedDate = true;
+        return Date.prototype.toJSON.call(value);
       }
       if (seen.has(value)) return seen.get(value);
       for (
@@ -754,6 +787,7 @@ function completionCopy(message: Json, rpc = false): Json | undefined {
       }
       const array = Array.isArray(value);
       const out: Json = array ? [] : {};
+      if (ArrayBuffer.isView(value) || value instanceof ArrayBuffer) copiedBytes.add(out);
       seen.set(value, typeof value === 'function' ? undefined : out);
       for (const key of Reflect.ownKeys(value)) {
         if (only && !only.includes(key)) continue;
@@ -782,7 +816,10 @@ function completionCopy(message: Json, rpc = false): Json | undefined {
       return typeof value === 'function' ? undefined : out;
     };
     const result = copy(message) as Json;
-    return exotic ? undefined : result;
+    if (exotic) return undefined;
+    if (!copiedDate) return result;
+    onDateSnapshot?.(result);
+    return undefined;
   }, 'mcp');
 }
 
@@ -1871,10 +1908,19 @@ class Connection {
       this.held.set(pending.ctx, earlier ? earlier.then(() => released) : released);
       const observer: WriteObserver = {
         id: responseId,
-        snapshot: (message) =>
-          completionEligible(message, pending.method) === undefined
-            ? undefined
-            : completionCopy(message, true),
+        snapshot: (message) => {
+          dateRuleSnapshots.delete(observer);
+          if (completionEligible(message, pending.method) === undefined) return undefined;
+          return completionCopy(
+            message,
+            true,
+            pending.method === 'tools/call' && this.options.rules.get(pending.name)?.properties
+              ? (snapshot) => {
+                  if (isObject(snapshot.result)) dateRuleSnapshots.set(observer, snapshot.result);
+                }
+              : undefined,
+          );
+        },
         settle: undefined,
         others: this.observations,
       };
@@ -1975,9 +2021,7 @@ class Connection {
           classifyToolError(this.options, pending.name, result) ??
           (invalid.length ? 'invalid_request' : 'api_error');
       }
-      let declaredBuilder:
-        | ((resolve: (value: unknown) => unknown, delivered?: Json) => (() => void) | undefined)
-        | undefined;
+      let declaredBuilder: DeclaredBuilder | undefined;
       if (pending.method === 'tools/call')
         this.declaredEvent(
           pending,
@@ -1989,12 +2033,15 @@ class Connection {
             declaredBuilder = build;
           },
         );
-      const finish = (resolve: (value: unknown) => unknown, delivered?: Json): void => {
-        const declared = declaredBuilder?.(resolve, delivered);
+      const finish = (...args: Parameters<DeclaredBuilder>): void => {
+        const build = declaredBuilder;
         declaredBuilder = undefined;
+        const declared = build?.(...args);
         this.finish(pending, props, undefined, status, declared ?? (() => undefined));
       };
       return (written, delivered) => {
+        const dateSnapshot = delivered && dateRuleSnapshots.get(delivered);
+        if (delivered) dateRuleSnapshots.delete(delivered);
         const capture = () => {
           if (!written) {
             // Base emits failed-response accounting after a failed write, but no result is captured.
@@ -2028,7 +2075,7 @@ class Connection {
           captureValue(
             // No eager copy: only a rule's inputs resolve the result (`resolve(captured)` below).
             undefined,
-            (_unused, resolve, size, _failed, top) => {
+            (_unused, resolve, size, _failed, top, resolveRule) => {
               // Sizing walks the result in document order, so each serializer is first called as the
               // copy's walk would have; the signals and the error text then reuse those outputs.
               const bytes = error ? undefined : size(captured);
@@ -2048,9 +2095,18 @@ class Connection {
                   'error_message',
                   errorMessage(error ? { error: shown } : { result: shown }),
                 );
+              const wireResult = wire && isObject(wire.result) ? wire.result : undefined;
+              const ruleSnapshot = delivered?.serialized === undefined ? dateSnapshot : undefined;
+              const ruleResult = ruleSnapshot ?? wireResult;
               finish(
-                (value) => (value === result ? resolve(captured) : resolve(value)),
-                wire && isObject(wire.result) ? wire.result : undefined,
+                (value) => resolve(value === result ? captured : value),
+                wireResult,
+                ruleResult && {
+                  resolve: resolveRule,
+                  result: ruleResult,
+                  serialized: ruleSnapshot ? false : delivered?.serialized,
+                  aliases,
+                },
               );
             },
             aliases,
@@ -2238,18 +2294,20 @@ class Connection {
     status: 'success' | 'error',
     prepare = false,
     resolve: (value: unknown) => unknown = (value) => value,
-    defer?: (
-      build: (resolve: (value: unknown) => unknown, delivered?: Json) => (() => void) | undefined,
-    ) => void,
+    defer?: (build: DeclaredBuilder) => void,
   ): (() => void) | undefined {
     const rule = pending.registered ? this.options.rules.get(pending.name) : undefined;
     if (!rule) return;
-    const value: unknown =
-      result === undefined
-        ? undefined
-        : result.structuredContent !== undefined
-          ? result.structuredContent
-          : toolResultValue(result.content);
+    let value: unknown;
+    let projection = false;
+    const observe = rule.properties && defer && canObserveTransportWrites(this.transport);
+    if (result?.structuredContent !== undefined) value = result.structuredContent;
+    else if (result !== undefined) {
+      const content: unknown = result.content;
+      value = toolResultValue(content);
+      projection = !!observe && value !== content && plainRuleValue(value);
+    }
+    let handler = observe ? recordHandler(result, value, projection) : undefined;
     try {
       if (rule.when && !rule.when(pending.args, value)) return;
     } catch (err) {
@@ -2262,13 +2320,20 @@ class Connection {
         const output = rule.properties(pending.args, value);
         if (isObject(output)) extra = output;
       } catch (err) {
+        handler = undefined;
         debugError(`mcp tool rule properties() threw; sending without them (${pending.name})`, err);
       }
     }
-    const build = (resolve: (value: unknown) => unknown, delivered?: Json): (() => void) => {
-      if (delivered && !isObject(value)) {
-        const deliveredValue: unknown =
-          delivered.structuredContent ?? toolResultValue(delivered.content);
+    const placable = handler?.freeze();
+    const build: DeclaredBuilder = (resolve, delivered, observed) => {
+      if (
+        delivered &&
+        (observed && handler ? value === null || typeof value !== 'object' : !isObject(value))
+      ) {
+        const deliveredValue: unknown = safe(() => {
+          const structured: unknown = delivered.structuredContent;
+          return structured ?? toolResultValue(delivered.content);
+        }, 'mcp');
         extra = Object.fromEntries(
           Object.entries(extra).map(([key, property]) => [
             key,
@@ -2276,7 +2341,59 @@ class Connection {
           ]),
         );
       }
-      const resolved = stripBinary(resolve(extra));
+      let resolved: unknown;
+      if (handler && observed) {
+        if (placable) {
+          let projected: { value: unknown } | undefined;
+          const deliveredProjection = (): unknown => {
+            if (projected) return projected.value;
+            const result = observed.result;
+            if (observed.serialized === undefined) {
+              projected = { value: undefined };
+              if (types.isProxy(result)) return undefined;
+              const prototype: unknown = Object.getPrototypeOf(result);
+              if (prototype !== Object.prototype && prototype !== null) return undefined;
+              const structured = Object.getOwnPropertyDescriptor(result, 'structuredContent');
+              if (structured && !('value' in structured)) return undefined;
+              const content = Object.getOwnPropertyDescriptor(result, 'content');
+              const candidate: unknown = structured?.value ?? content?.value;
+              if (!Array.isArray(candidate) && !(types.isProxy(value) && isObject(candidate)))
+                return undefined;
+              const copy = completionCopy({ value: candidate });
+              if (copy) {
+                projected.value =
+                  structured?.value != null ? copy.value : toolResultValue(copy.value);
+              }
+              return projected.value;
+            }
+            projected = { value: result.structuredContent ?? toolResultValue(result.content) };
+            return projected.value;
+          };
+          resolved = captureValue(
+            undefined,
+            (_unused, _resolve, _size, _failed, _top, resolveRule) =>
+              handler.capture(
+                extra,
+                (value, budget, depth) =>
+                  resolveRule(
+                    value,
+                    {
+                      replacement: (source) =>
+                        copiedBytes.has(source) ? { value: bytePlaceholder } : undefined,
+                    },
+                    budget,
+                    depth,
+                  ),
+                observed.resolve,
+                new WeakSet(observed.aliases.map(([source]) => source)),
+                observed.result,
+                observed.serialized,
+                deliveredProjection,
+                !!delivered,
+              ),
+          );
+        }
+      } else resolved = stripBinary(resolve(extra));
       const captured = isObject(resolved) ? resolved : {};
       const p = this.cleanDeclared(
         guardEventProperties(captured, this.capture(), OWNED),
@@ -2662,6 +2779,7 @@ function hookTransport(wrapped: Wrapped, transport: McpTransportLike, started: b
     }
   };
   const hookOnMessage = () => {
+    if (!types.isProxy(transport)) safe(() => observeTransportWrites(transport), 'mcp');
     const onclose = transport.onclose;
     transport.onclose = () => {
       safe(() => conn.closed());

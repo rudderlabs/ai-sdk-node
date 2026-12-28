@@ -238,7 +238,7 @@ it.each(
       );
       if (kind === 'tool-error') expect(classified).toEqual(original);
       expect(a.one('lookup_done').properties.delivered).toEqual(
-        kind === 'tool-result' ? { public: 'CLIENT_VISIBLE' } : 'CLIENT_VISIBLE',
+        kind === 'tool-result' ? undefined : 'CLIENT_VISIBLE',
       );
     }
   } finally {
