@@ -403,7 +403,10 @@ function noteStreamCaller<T extends object>(stream: T, byApp: boolean): T {
   const noted: T = new Proxy(stream, {
     get(target, key) {
       const value: unknown = Reflect.get(target, key, target);
-      if (typeof value !== 'function') return value;
+      const own = Reflect.getOwnPropertyDescriptor(target, key);
+      // A proxy must return a frozen object's own methods as they are.
+      const fixed = own && !own.configurable && !own.writable;
+      if (typeof value !== 'function' || fixed) return value;
       return (...args: unknown[]) => {
         const result: unknown = appCalls.run(
           byApp,
