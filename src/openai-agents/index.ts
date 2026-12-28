@@ -1730,8 +1730,8 @@ export class RudderStackAgentsTraceProcessor implements TracingProcessor {
     // calls reported, and are kept only when none did (without sensitive trace data, for example).
     if (data.type === 'generation' || data.type === 'response') {
       let above = usage && this.#spans.get(node.parentId ?? '');
-      // Stop at a tool call: a nested run's usage says nothing about its parent's own calls.
-      while (above && above.type !== 'function' && !above.callUsage) {
+      // Stop at a tool call or guardrail: a nested run's usage says nothing about its parent's own calls.
+      while (above && !['function', 'guardrail'].includes(above.type) && !above.callUsage) {
         above.callUsage = true;
         above = this.#spans.get(above.parentId ?? '');
       }
