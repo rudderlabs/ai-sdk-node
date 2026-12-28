@@ -1367,7 +1367,35 @@ describe('OpenAI Agents SDK', () => {
         ]),
     );
     // Older versions put usage on the response span here too.
-    expect(tokens.response ?? tokens['Agent workflow']).toBe(analytics.response().total_input_tokens);
+    expect(tokens.response ?? tokens['Agent workflow']).toBe(
+      analytics.response().total_input_tokens,
+    );
+  });
+
+  it('keeps run totals when only a sub-agent reports usage on its spans', async () => {
+    const analytics = setup({ emitSpans: true });
+    setTraceProcessors([registerOpenAIAgentsTracing()]);
+    const openAIClient = new OpenAI({ apiKey: 'test', baseURL: llm.openaiBaseUrl });
+    const traced = await new OpenAIProvider({ openAIClient }).getModel('gpt-test');
+    const specialist = new Agent({ name: 'orders', model: traced });
+    // ScriptedModel creates no model-call spans.
+    const model = new ScriptedModel([
+      response('resp-n1', [functionCall('ask_orders', '{"input":"hi"}', { callId: 'c1' })]),
+      response('resp-n2', [assistantMessage('done')]),
+    ]);
+    const tools = [specialist.asTool({ toolName: 'ask_orders', toolDescription: 'Ask orders' })];
+
+    await trackedRun(runner(model), new Agent({ name: 'triage', tools }), 'help', {}, tracking);
+
+    const inputs = (name: string) =>
+      analytics
+        .named('ai_otel_span')
+        .filter((e) => e.properties.span_name === name)
+        .map((e) => (e.properties.gen_ai as Record<string, unknown>).input_tokens);
+    expect(inputs('response').filter(Boolean)).toHaveLength(1);
+    // Older versions have no run span.
+    if (inputs('Agent workflow').length)
+      expect(inputs('Agent workflow')).toContain(analytics.response().total_input_tokens);
   });
 
   it('maps guardrail trips and provider errors to run status', async () => {
