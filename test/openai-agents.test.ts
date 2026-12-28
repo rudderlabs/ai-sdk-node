@@ -1372,8 +1372,8 @@ describe('OpenAI Agents SDK', () => {
     );
   });
 
-  it.each(['tool', 'guardrail'])(
-    'keeps run totals when only an agent in a %s reports usage',
+  it.each(['tool', 'guardrail', 'instructions callback'])(
+    'keeps run totals when only an agent in the %s reports usage',
     async (place) => {
       const analytics = setup({ emitSpans: true });
       setTraceProcessors([registerOpenAIAgentsTracing()]);
@@ -1397,11 +1397,13 @@ describe('OpenAI Agents SDK', () => {
       };
       const agent = new Agent({
         name: 'triage',
-        ...(place === 'tool'
-          ? {
-              tools: [specialist.asTool({ toolName: 'ask_orders', toolDescription: 'Ask orders' })],
-            }
-          : { inputGuardrails: [check] }),
+        ...(place === 'tool' && {
+          tools: [specialist.asTool({ toolName: 'ask_orders', toolDescription: 'Ask orders' })],
+        }),
+        ...(place === 'guardrail' && { inputGuardrails: [check] }),
+        ...(place === 'instructions callback' && {
+          instructions: async () => (await nested.run(specialist, 'hi')).finalOutput ?? '',
+        }),
       });
 
       await trackedRun(nested, agent, 'help', {}, tracking);
@@ -1414,7 +1416,7 @@ describe('OpenAI Agents SDK', () => {
       expect(inputs('response').filter(Boolean)).toHaveLength(1);
       // Older versions have no run span.
       if (inputs('Agent workflow').length)
-        expect(inputs('Agent workflow').filter(Boolean)).not.toHaveLength(0);
+        expect(inputs('Agent workflow').filter(Boolean)).toHaveLength(1);
     },
   );
 
