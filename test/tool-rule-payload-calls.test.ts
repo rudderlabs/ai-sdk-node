@@ -624,11 +624,10 @@ it.each(shapes)(
         if (!secondFirst) report('second');
       },
     });
-    // Before the image is captured, a rule still sends live values, stripped.
-    const live = { ...row(), image: marker };
-    expect(second?.whole).toEqual({ shared: secondFirst ? live : row() });
-    // A batch shares its saved copies, so the later report of `shared` is the one sent.
-    expect(second?.picked).toEqual(secondFirst || mode.together ? live : row());
+    expect(second?.whole).toEqual({ shared: row() });
+    // A batch shares its saved copies, so a later report of `shared` is the one sent.
+    const recaptured = mode.together && !secondFirst;
+    expect(second?.picked).toEqual(recaptured ? { ...row(), image: marker } : row());
   },
 );
 
@@ -655,6 +654,206 @@ it.each(shapes)(
     expect(second?.whole).toEqual({ shared: row() });
   },
 );
+
+it.each(modes.flatMap((mode) => ['args', 'result'].map((holder) => ({ ...mode, holder }))))(
+  'withholds an image added after the call was recorded %j',
+  async ({ holder, ...mode }) => {
+    const shared: any = row();
+    const pick = (args: any, result: any) => (holder === 'args' ? args : result);
+    const { properties } = await directToolReport({
+      ...mode,
+      args: holder === 'args' ? { shared } : {},
+      result: holder === 'result' ? { shared } : 'done',
+      separateResult: true,
+      beforeResult: () => {
+        if (holder === 'args') shared.photo = image();
+      },
+      when: () => {
+        if (holder === 'result') shared.photo = image();
+        return true;
+      },
+      properties: (args, result) => {
+        delete shared.photo.type;
+        return { picked: pick(args, result).shared, whole: pick(args, result) };
+      },
+    });
+    expect(properties?.picked).toEqual(row());
+    expect(properties?.whole).toEqual({ shared: row() });
+  },
+);
+
+it.each(shapes)(
+  'withholds an image added to an object two recorded calls share %j',
+  ({ secondFirst, ...mode }) => {
+    const shared: any = row();
+    const rule = (args: any) => {
+      delete args.shared.photo.type;
+      return { picked: args.shared, whole: args };
+    };
+    const sent = twoCalls({
+      ...mode,
+      first: { shared },
+      second: { shared },
+      firstRule: rule,
+      secondRule: rule,
+      settle: (report) => {
+        shared.photo = image();
+        report(secondFirst ? 'second' : 'first');
+        report(secondFirst ? 'first' : 'second');
+      },
+    });
+    for (const properties of [sent.first, sent.second])
+      expect(properties).toMatchObject({ picked: row(), whole: { shared: row() } });
+    expect(JSON.stringify(sent)).not.toContain(SECRET);
+  },
+);
+
+it.each(modes.flatMap((mode) => ['rejects', 'throws'].map((how) => ({ ...mode, how }))))(
+  'withholds an image a rejected call held after it was recorded %j',
+  ({ how, ...mode }) => {
+    const a = setup({
+      captureContent: { default: mode.capture, spans: mode.spans },
+      eventRules: {
+        tools: {
+          photo: {
+            event: 'photographed',
+            when: () => {
+              if (how === 'throws') throw new Error('rule failed');
+              return false;
+            },
+          },
+          lookup: { event: 'looked_up', properties: (args: any) => ({ picked: args.shared }) },
+        },
+      },
+    });
+    const shared: any = row();
+    const interaction = startInteraction({ userId: 'u' });
+    for (const [id, name] of [
+      ['p', 'photo'],
+      ['l', 'lookup'],
+    ])
+      interaction.recordToolCall(1, [{ id, name, args: { shared } }]);
+    shared.photo = image();
+    interaction.recordToolResult('p', { result: {}, error: false });
+    delete shared.photo.type;
+    interaction.recordToolResult('l', { result: {}, error: false });
+    interaction.end();
+    expect(a.named('photographed')).toHaveLength(0);
+    expect(a.named('looked_up')[0]?.properties.picked).toEqual(row());
+  },
+);
+
+it.each(modes)('looks for a late payload without running app code %j', async (mode) => {
+  const ran = vi.fn();
+  const run = (): any => {
+    ran();
+    return image();
+  };
+  const traps = Object.fromEntries(
+    ['get', 'ownKeys', 'getPrototypeOf', 'getOwnPropertyDescriptor', 'has'].map((name) => [
+      name,
+      (...input: unknown[]) => {
+        ran();
+        return (Reflect as any)[name](...input);
+      },
+    ]),
+  );
+  const args: any = { user: row() };
+  const { properties } = await directToolReport({
+    ...mode,
+    args,
+    result: {},
+    separateResult: true,
+    beforeResult: () => {
+      Object.defineProperty(args, 'getter', { get: run, enumerable: true });
+      args.proxy = new Proxy(image(), traps);
+      args.serializer = { toJSON: run };
+      args.iterable = { [Symbol.iterator]: run };
+      args.box = new (class Box {
+        get photo() {
+          return run();
+        }
+      })();
+      args.pairs = new (class extends Map<string, string> {
+        override forEach = run;
+        override entries = run;
+      })([['photo', 'none']]);
+    },
+    properties: (live) => {
+      live.user.label = '***';
+      return { picked: live.user };
+    },
+  });
+  expect(ran).not.toHaveBeenCalled();
+  // What it cannot look into does not count as a payload, so the edit is sent.
+  expect(properties?.picked).toEqual({ ...row(), label: '***' });
+});
+
+const holders: Record<string, (photo: unknown) => unknown> = {
+  Map: (photo) => new Map([['photo', photo]]),
+  'Map key': (photo) => new Map([[photo, 1]]),
+  Set: (photo) => new Set([photo]),
+  'plain object with a toJSON field': (photo) => ({ photo, toJSON: 'text' }),
+  'class instance': (photo) =>
+    new (class Box {
+      photo = photo;
+    })(),
+};
+it.each(modes.flatMap((mode) => Object.keys(holders).map((holder) => ({ ...mode, holder }))))(
+  'sends saved copies once a holder gains an image after recording %j',
+  async ({ holder, ...mode }) => {
+    const shared: any = row();
+    const args: any = { shared };
+    const { properties } = await directToolReport({
+      ...mode,
+      args,
+      result: {},
+      separateResult: true,
+      beforeResult: () => {
+        shared.photo = undefined;
+        args.holder = holders[holder]!(image());
+      },
+      properties: (live) => {
+        live.shared.label = SECRET;
+        return { picked: live.shared };
+      },
+    });
+    expect(properties?.picked).toEqual(row());
+  },
+);
+
+it.each(modes.flatMap((mode) => ['args', 'result'].map((field) => ({ ...mode, field }))))(
+  'withholds a late image whose marker when() removes %j',
+  async ({ field, ...mode }) => {
+    const shared: any = row();
+    const { properties } = await directToolReport({
+      ...mode,
+      args: { shared },
+      result: field === 'result' ? { shared } : 'done',
+      separateResult: true,
+      beforeResult: () => {
+        shared.photo = image();
+      },
+      when: () => delete shared.photo.type,
+      properties: (args) => ({ picked: args.shared, whole: args }),
+    });
+    expect(JSON.stringify(properties)).not.toContain(SECRET);
+    expect(properties?.whole).toMatchObject({ shared: row() });
+  },
+);
+
+it.each(modes)('sends saved copies when a call has too many values to check %j', async (mode) => {
+  const { properties } = await directToolReport({
+    ...mode,
+    args: { user: row(), list: Array<string>(200_000).fill('p') },
+    result: {},
+    properties: (live) => {
+      live.user.label = '***';
+      return { picked: live.user };
+    },
+  });
+  expect(properties?.picked).toEqual(row());
+});
 
 it.each(modes)('serializes a value of a batch under the key it is first sent as %j', (mode) => {
   const toJSON = vi.fn((key: string) => key.toUpperCase());

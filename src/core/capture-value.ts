@@ -2,6 +2,7 @@ import { types } from 'node:util';
 import {
   Budget,
   cutMedia,
+  dataUriRestriction,
   MAX_DEPTH,
   MAX_NODES,
   payloadTaken,
@@ -10,7 +11,29 @@ import {
   stripReportedPayload,
   stripShared,
 } from './normalize.js';
-import { plainRuleValue, ruleAccessor } from './rule-value.js';
+import { ownRuleEntry, plainRuleValue, ruleAccessor } from './rule-value.js';
+
+/** Whether app values hold a payload now, or too much to check. Skips what needs app code to read. */
+export function livePayload(...values: unknown[]): boolean {
+  const queue = values.map((value) => ({ value, depth: 0 }));
+  const seen = new Set<unknown>();
+  for (const { value, depth } of queue) {
+    if (dataUriRestriction(value) || ArrayBuffer.isView(value) || types.isAnyArrayBuffer(value))
+      return true;
+    if (depth >= MAX_DEPTH || seen.has(value) || !plainRuleValue(value, true)) continue;
+    seen.add(value);
+    const add = (item: unknown): unknown => queue.push({ value: item, depth: depth + 1 });
+    if (types.isMap(value)) Map.prototype.forEach.call(value, (v, k) => [v, k].forEach(add));
+    if (types.isSet(value)) Set.prototype.forEach.call(value, add);
+    const keys = Object.keys(value);
+    if (queue.length + keys.length > values.length * MAX_NODES) return true;
+    const entries = keys.map((key): [string, unknown] => [key, ownRuleEntry(value, key)]);
+    const kept = stripMarkedPayload(keys, ownRuleEntry(value, 'type'), entries);
+    if (kept.length < keys.length) return true;
+    for (const [, item] of entries) add(item);
+  }
+  return false;
+}
 
 export interface RuleWalk {
   seeds?: WeakMap<object, unknown> | undefined;

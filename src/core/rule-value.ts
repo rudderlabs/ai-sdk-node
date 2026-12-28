@@ -12,22 +12,23 @@ export function ruleSerializer(value: object): PropertyDescriptor | undefined {
   return undefined;
 }
 
-export function plainRuleValue(value: unknown): value is object {
+/** With `anyKind`, any object whose own data can be read without app code. */
+export function plainRuleValue(value: unknown, anyKind = false): value is object {
   if (value === null || typeof value !== 'object' || types.isProxy(value)) return false;
+  const toJSON = ruleSerializer(value);
+  if (toJSON && (!('value' in toJSON) || typeof toJSON.value === 'function')) return false;
+  if (anyKind) return true;
   const array = Array.isArray(value);
   const prototype: object | null = Object.getPrototypeOf(value) as object | null;
   if (array ? prototype !== Array.prototype : prototype !== Object.prototype && prototype !== null)
     return false;
-  if (
+  return !(
     ArrayBuffer.isView(value) ||
     types.isArrayBuffer(value) ||
     types.isMap(value) ||
     types.isSet(value) ||
     types.isBoxedPrimitive(value)
-  )
-    return false;
-  const descriptor = ruleSerializer(value);
-  return !descriptor || ('value' in descriptor && typeof descriptor.value !== 'function');
+  );
 }
 
 export function ownRuleEntry(value: object, key: string | number): unknown {

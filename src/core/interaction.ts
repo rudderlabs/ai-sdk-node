@@ -1,4 +1,4 @@
-import { captureValue, serializerRunning, type ResolveRule } from './capture-value.js';
+import { captureValue, livePayload, serializerRunning, type ResolveRule } from './capture-value.js';
 import { BoundedMap, BoundedSet } from './bounded.js';
 import { skippedSpanCalls, validSpanSource, type SpanSource } from './span-call-rules.js';
 import { finishWrapperSpan, newTraceId, type WrapperSpan } from './span.js';
@@ -3631,15 +3631,16 @@ export class Interaction {
       if (tool.outputFailure && tool.errorType === 'api_error') outcome.error_type = 'api_error';
       const { args, result } = tool;
       try {
-        if (rule?.when && !rule.when(args, result)) {
-          outcome.suppressed = true;
-          return outcome;
+        if (rule?.when) {
+          this.#payloadSeen ||= livePayload(args, result); // `when` may drop its marker
+          outcome.suppressed = !rule.when(args, result);
         }
       } catch (err) {
         reportError('user_callback', 'eventRules.when', err);
         outcome.suppressed = true;
-        return outcome;
       }
+      this.#payloadSeen ||= livePayload(args, result);
+      if (outcome.suppressed) return outcome;
       if (rule?.properties) {
         try {
           const extra = rule.properties(args, result);
