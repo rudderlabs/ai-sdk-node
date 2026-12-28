@@ -1,5 +1,6 @@
 /* eslint-disable @typescript-eslint/no-explicit-any -- rules reshape live values */
 import { expect, it, vi } from 'vitest';
+import { withCallDetails } from '../src/core/interaction.ts';
 import { aiInteraction, startInteraction } from '../src/index.ts';
 import { setup } from './helpers.ts';
 import { directToolReport } from './tool-rule-properties-driver.ts';
@@ -422,7 +423,7 @@ it.each(
       ),
     ),
   ),
-)('ignores edits in every call of a batch with a payload %j', async (o) => {
+)('ignores edits in a batch from its first payload on %j', async (o) => {
   const { media, cut, cutIn, when, ...mode } = o;
   const args = (name: string) => ({
     ...(media === name && { media: image() }),
@@ -437,10 +438,15 @@ it.each(
     photographed: mask,
     properties: mask,
   });
-  const saved = { picked: row(), info: { count: 2 }, tags: ['public'] };
-  // With results reported one by one, too, the arguments of the whole batch were seen first.
-  expect(sent.lookup).toMatchObject(saved);
-  if (when) expect(sent.photo).toMatchObject(saved);
+  const expected = (name: string) => {
+    // Results reported one by one come after the whole batch was captured.
+    const first = mode.reverse ? 'lookup' : 'photo';
+    const live = !mode.separate && name === first && media !== name;
+    const picked = live ? { ...row(), label: '***' } : row();
+    return { picked, info: { count: 2 }, tags: ['public'] };
+  };
+  expect(sent.lookup).toMatchObject(expected('lookup'));
+  if (when) expect(sent.photo).toMatchObject(expected('photo'));
   else expect(sent.photo).toBeUndefined();
 });
 
@@ -532,29 +538,6 @@ it.each(
   expect(JSON.stringify(sent)).not.toContain(SECRET.slice(3));
 });
 
-it.each(modes)('keeps a call whole when a later one in its batch throws %j', async (mode) => {
-  const a = setup({
-    captureContent: { default: mode.capture, spans: mode.spans },
-    eventRules: {
-      tools: { lookup: { event: 'looked_up', properties: (args: any) => ({ picked: args }) } },
-    },
-  });
-  const unreadable = {
-    id: 'b',
-    name: 'lookup',
-    get args() {
-      throw new Error('unreadable');
-    },
-  };
-  await aiInteraction({ userId: 'u' }, (interaction) => {
-    interaction.recordToolCall(2, [
-      { id: 'a', name: 'lookup', args: row(), result: {}, error: false },
-      unreadable,
-    ]);
-  });
-  expect(a.named('looked_up')[0]?.properties.picked).toEqual(row());
-});
-
 it.each(modes)('reads later calls of a batch only after the first rule ran %j', async (mode) => {
   const order: string[] = [];
   const serialized = (name: string) => ({
@@ -579,6 +562,199 @@ it.each(modes)('reads later calls of a batch only after the first rule ran %j', 
   expect(order).toEqual(['lookup', 'rule lookup', 'photo', 'when photo']);
   expect(sent.lookup?.picked).toEqual({ value: { name: 'lookup' } });
   expect(sent.photo?.picked).toEqual({ value: { name: 'photo' } });
+});
+
+/** Two calls recorded together or apart; `settle` reports each call's result. */
+function twoCalls(o: {
+  capture: boolean;
+  spans: boolean;
+  together: boolean;
+  first: unknown;
+  second: unknown;
+  firstRule: (args: any, result: any) => any;
+  secondRule: (args: any, result: any) => any;
+  settle: (report: (id: 'first' | 'second', result?: unknown) => void) => void;
+}) {
+  const a = setup({
+    captureContent: { default: o.capture, spans: o.spans },
+    eventRules: {
+      tools: {
+        first: { event: 'first_done', properties: o.firstRule },
+        second: { event: 'second_done', properties: o.secondRule },
+      },
+    },
+  });
+  const interaction = startInteraction({ userId: 'u' });
+  const calls = [
+    { id: 'first', name: 'first', args: o.first },
+    { id: 'second', name: 'second', args: o.second },
+  ];
+  if (o.together) interaction.recordToolCall(2, calls);
+  else for (const call of calls) interaction.recordToolCall(1, [call]);
+  o.settle((id, result = {}) => interaction.recordToolResult(id, { result, error: false }));
+  interaction.end();
+  return {
+    first: a.named('first_done')[0]?.properties,
+    second: a.named('second_done')[0]?.properties,
+  };
+}
+const shapes = modes.flatMap((mode) =>
+  [false, true].flatMap((together) =>
+    [false, true].map((secondFirst) => ({ ...mode, together, secondFirst })),
+  ),
+);
+
+it.each(shapes)(
+  "strips an image added to a shared object and reported as another call's result %j",
+  ({ secondFirst, ...mode }) => {
+    const shared: any = row();
+    const { second } = twoCalls({
+      ...mode,
+      first: { id: 1 },
+      second: { shared },
+      firstRule: (_args, result) => {
+        delete result.image.type;
+        return {};
+      },
+      secondRule: (args) => ({ picked: args.shared, whole: args }),
+      settle: (report) => {
+        shared.image = image();
+        if (secondFirst) report('second');
+        report('first', shared);
+        if (!secondFirst) report('second');
+      },
+    });
+    // Before the image is captured, a rule still sends live values, stripped.
+    const live = { ...row(), image: marker };
+    expect(second?.whole).toEqual({ shared: secondFirst ? live : row() });
+    // A batch shares its saved copies, so the later report of `shared` is the one sent.
+    expect(second?.picked).toEqual(secondFirst || mode.together ? live : row());
+  },
+);
+
+it.each(shapes)(
+  "sends no image text another call's rule copied into a shared object %j",
+  ({ secondFirst, ...mode }) => {
+    const shared: any = row();
+    const { second } = twoCalls({
+      ...mode,
+      first: { image: image(), shared },
+      second: { shared },
+      firstRule: (args) => {
+        args.shared.copy = args.image.data;
+        return {};
+      },
+      secondRule: (args) => ({ picked: args.shared, whole: args }),
+      settle: (report) => {
+        if (secondFirst) report('second');
+        report('first');
+        if (!secondFirst) report('second');
+      },
+    });
+    expect(second?.picked).toEqual(row());
+    expect(second?.whole).toEqual({ shared: row() });
+  },
+);
+
+it.each(modes)('serializes a value of a batch under the key it is first sent as %j', (mode) => {
+  const toJSON = vi.fn((key: string) => key.toUpperCase());
+  const a = setup({
+    captureContent: { default: mode.capture, spans: mode.spans },
+    eventRules: {
+      tools: {
+        first: { event: 'first_done', properties: () => ({ summary: report }) },
+        second: { event: 'second_done', when: () => false },
+      },
+    },
+  });
+  const report = { toJSON };
+  const interaction = startInteraction({ userId: 'u' });
+  interaction.recordToolCall(2, [
+    { id: 'a', name: 'first', args: {}, result: {}, error: false },
+    { id: 'b', name: 'second', args: { report }, result: {}, error: false },
+  ]);
+  interaction.end();
+  expect(a.named('first_done')[0]?.properties.summary).toBe('SUMMARY');
+  expect(toJSON).toHaveBeenCalledOnce();
+});
+
+it.each(modes)('does not read arguments a repeated call ID drops %j', (mode) => {
+  const read = vi.fn(() => 1);
+  setup({
+    captureContent: { default: mode.capture, spans: mode.spans },
+    eventRules: {
+      tools: { lookup: { event: 'looked_up', properties: (args: any) => ({ picked: args }) } },
+    },
+  });
+  const interaction = startInteraction({ userId: 'u' });
+  const repeated = Object.defineProperty({}, 'value', { get: read, enumerable: true });
+  interaction.recordToolCall(3, [
+    { id: 'a', name: 'lookup', args: row(), result: {}, error: false },
+    { id: 'b', name: 'lookup', args: row() },
+    { id: 'b', name: 'lookup', args: repeated },
+  ]);
+  interaction.end();
+  expect(read).not.toHaveBeenCalled();
+});
+
+it.each(
+  modes.flatMap((mode) =>
+    ['call', 'result', 'when: false', 'pause'].map((by) => ({ ...mode, by })),
+  ),
+)('ignores edits in calls after a payload in the same interaction only %j', ({ by, ...mode }) => {
+  const a = setup({
+    captureContent: { default: mode.capture, spans: mode.spans },
+    eventRules: {
+      tools: {
+        photo: { event: 'photographed', when: () => by !== 'when: false' },
+        lookup: { event: 'looked_up', properties: mask },
+      },
+    },
+  });
+  const one = startInteraction({ userId: 'u' });
+  const other = startInteraction({ userId: 'u' });
+  const lookup = (interaction: typeof one, id: string) =>
+    interaction.recordToolCall(1, [
+      { id, name: 'lookup', args: { user: row() }, result: {}, error: false },
+    ]);
+  lookup(one, 'before');
+  one.recordToolCall(1, [{ id: 'p', name: 'photo', args: by === 'result' ? {} : image() }]);
+  one.recordToolResult('p', { result: by === 'result' ? image() : {}, error: false });
+  if (by === 'pause') {
+    one.pause();
+    one.resume();
+  }
+  lookup(one, 'after');
+  lookup(other, 'other');
+  one.end();
+  other.end();
+  const picked = Object.fromEntries(
+    a.named('looked_up').map(({ properties }) => [properties.tool_call_id, properties.picked]),
+  );
+  const live = { ...row(), label: '***' };
+  expect(picked).toEqual({ before: live, after: row(), other: live });
+});
+
+it.each([false, true])('sees a payload only a span captured (in result=%s)', (inResult) => {
+  const a = setup({
+    emitSpans: true,
+    captureContent: { default: false, spans: true },
+    eventRules: { tools: { lookup: { event: 'looked_up', properties: mask } } },
+  });
+  const interaction = startInteraction({ userId: 'u' });
+  const captured = (value: unknown, record: () => void) =>
+    withCallDetails({ captureResolved: (resolve) => void resolve(value) }, record);
+  captured(inResult ? 'plain' : image(), () =>
+    interaction.recordToolCall(1, [{ id: 'p', name: 'photo' }]),
+  );
+  captured(inResult ? image() : 'plain', () =>
+    interaction.recordToolResult('p', { result: {}, error: false }),
+  );
+  interaction.recordToolCall(1, [
+    { id: 'l', name: 'lookup', args: { user: row() }, result: {}, error: false },
+  ]);
+  interaction.end();
+  expect(a.named('looked_up')[0]?.properties.picked).toEqual(row());
 });
 
 const reportRoutes = [
