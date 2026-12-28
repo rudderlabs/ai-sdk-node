@@ -1345,6 +1345,33 @@ describe('OpenAI Agents SDK', () => {
     expect(analytics.response()).toMatchObject({ llm_call_count: 3, total_input_tokens: 30 });
   });
 
+  it('keeps run totals on spans when model-call spans have no usage', async () => {
+    const analytics = setup({ emitSpans: true });
+    setTraceProcessors([registerOpenAIAgentsTracing()]);
+    const openAIClient = new OpenAI({ apiKey: 'test', baseURL: llm.openaiBaseUrl });
+    const modelProvider = new OpenAIProvider({ openAIClient, useResponses: true });
+    const plain = new Runner({
+      modelProvider,
+      tracingDisabled: false,
+      traceIncludeSensitiveData: false,
+    });
+
+    await trackedRun(plain, new Agent({ name: 'a', model: 'gpt-test' }), 'help', {}, tracking);
+
+    const tokens = Object.fromEntries(
+      analytics
+        .named('ai_otel_span')
+        .map((e) => [
+          e.properties.span_name,
+          (e.properties.gen_ai as Record<string, unknown>).input_tokens,
+        ]),
+    );
+    expect(tokens.response).toBeUndefined();
+    // Older versions have no run span.
+    if ('Agent workflow' in tokens)
+      expect(tokens['Agent workflow']).toBe(analytics.response().total_input_tokens);
+  });
+
   it('maps guardrail trips and provider errors to run status', async () => {
     const analytics = setup();
     const blocked = new Agent({
