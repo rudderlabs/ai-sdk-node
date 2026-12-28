@@ -757,6 +757,56 @@ it.each([false, true])('sees a payload only a span captured (in result=%s)', (in
   expect(a.named('looked_up')[0]?.properties.picked).toEqual(row());
 });
 
+it.each(
+  modes.flatMap((mode) =>
+    ['mask', 'delete', 'uncover'].flatMap((edit) =>
+      [false, true].map((own) => ({ ...mode, edit, own })),
+    ),
+  ),
+)(
+  'reads arguments of an earlier report as the rule left them when a second one settles the call %j',
+  ({ edit, own, ...mode }) => {
+    const a = setup({
+      captureContent: { default: mode.capture, spans: mode.spans },
+      eventRules: {
+        tools: {
+          lookup: {
+            event: 'looked_up',
+            properties: (args: any) => {
+              if (edit === 'mask') args.shared.label = '***';
+              if (edit === 'delete') delete args.shared.label;
+              if (edit === 'uncover') delete args.shared.image.type;
+              return { picked: args.shared, whole: args };
+            },
+          },
+        },
+      },
+    });
+    const interaction = startInteraction({ userId: 'u' });
+    // An unrelated call's payload: rules after it are resolved as before this series.
+    interaction.recordToolCall(1, [
+      { id: 'p', name: 'lookup', args: { shared: { image: image() } } },
+    ]);
+    const shared: any = row();
+    interaction.recordToolCall(1, [{ id: 'l', name: 'lookup', args: { shared } }]);
+    if (edit === 'uncover') shared.image = image();
+    interaction.recordToolCall(1, [
+      { id: 'l', name: 'lookup', result: own ? { image: image() } : {}, error: false },
+    ]);
+    const sent = {
+      mask: { ...row(), label: '***' },
+      delete: { keep: 1 },
+      uncover: { ...row(), image: { data: SECRET } },
+    }[edit];
+    const properties = a
+      .named('looked_up')
+      .find((event) => event.properties.tool_call_id === 'l')?.properties;
+    expect(properties?.picked).toEqual(sent);
+    expect(properties?.whole).toEqual({ shared: sent });
+    interaction.end();
+  },
+);
+
 const reportRoutes = [
   'result',
   'end',
