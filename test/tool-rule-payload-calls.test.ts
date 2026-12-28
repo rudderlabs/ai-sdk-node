@@ -789,6 +789,72 @@ it.each(modes)('looks for a late payload without running app code %j', async (mo
   expect(properties?.picked).toEqual({ ...row(), label: '***' });
 });
 
+it.each(modes.flatMap((mode) => ['when', 'properties'].map((who) => ({ ...mode, who }))))(
+  'withholds an image defined late at a non-enumerable index %j',
+  async ({ who, ...mode }) => {
+    const photos: any[] = [];
+    const ran = vi.fn();
+    const drop = (from: string) => {
+      if (from === who) delete photos[0].type;
+      return true;
+    };
+    const { properties } = await directToolReport({
+      ...mode,
+      args: { photos },
+      result: 'done',
+      separateResult: true,
+      beforeResult: () => {
+        Object.defineProperty(photos, 0, { value: image() });
+        Object.defineProperty(photos, 1, { get: ran, configurable: true });
+      },
+      when: () => {
+        expect(ran).not.toHaveBeenCalled();
+        photos.length = 1;
+        return drop('when');
+      },
+      properties: () => {
+        drop('properties');
+        return { picked: photos };
+      },
+    });
+    expect(ran).not.toHaveBeenCalled();
+    expect(properties?.picked).toEqual([]);
+  },
+);
+
+const large: Record<string, () => unknown> = {
+  Map: () => new Map(Array.from({ length: 1_000_000 }, (_, i) => [i, i])),
+  Set: () => new Set(Array.from({ length: 1_000_000 }, (_, i) => i)),
+  array: () => Array<number>(1_000_000).fill(1),
+  object: () => Object.fromEntries(Array.from({ length: 1_000_000 }, (_, i) => [`k${i}`, i])),
+};
+it.each(modes.flatMap((mode) => Object.keys(large).map((kind) => ({ ...mode, kind }))))(
+  'checks a large late value without copying it %j',
+  async ({ kind, ...mode }) => {
+    const args: any = { user: row() };
+    let before = 0;
+    let used = 0;
+    await directToolReport({
+      ...mode,
+      args,
+      result: 'done',
+      separateResult: true,
+      beforeResult: () => {
+        args.late = large[kind]!();
+        global.gc!();
+        before = process.memoryUsage().heapUsed;
+      },
+      when: () => {
+        used = process.memoryUsage().heapUsed - before;
+        return false;
+      },
+      properties: () => ({}),
+    });
+    // A plain object has no native size, so its key list is built, as capture builds it.
+    expect(used / 2 ** 20).toBeLessThan(kind === 'object' ? 24 : 2);
+  },
+);
+
 const holders: Record<string, (photo: unknown) => unknown> = {
   Map: (photo) => new Map([['photo', photo]]),
   'Map key': (photo) => new Map([[photo, 1]]),

@@ -17,16 +17,27 @@ import { ownRuleEntry, plainRuleValue, ruleAccessor } from './rule-value.js';
 export function livePayload(...values: unknown[]): boolean {
   const queue = values.map((value) => ({ value, depth: 0 }));
   const seen = new Set<unknown>();
+  const over = (more: number): boolean => queue.length + more > values.length * MAX_NODES;
   for (const { value, depth } of queue) {
     if (dataUriRestriction(value) || ArrayBuffer.isView(value) || types.isAnyArrayBuffer(value))
       return true;
     if (depth >= MAX_DEPTH || seen.has(value) || !plainRuleValue(value, true)) continue;
     seen.add(value);
     const add = (item: unknown): unknown => queue.push({ value: item, depth: depth + 1 });
+    // The native size is checked first, so nothing large is queued.
+    let size = Array.isArray(value) ? value.length : 0;
+    if (types.isMap(value)) size = 2 * Reflect.get(Map.prototype, 'size', value);
+    if (types.isSet(value)) size = Reflect.get(Set.prototype, 'size', value);
+    if (over(size)) return true;
     if (types.isMap(value)) Map.prototype.forEach.call(value, (v, k) => [v, k].forEach(add));
     if (types.isSet(value)) Set.prototype.forEach.call(value, add);
+    if (Array.isArray(value)) {
+      // By index, as capture reads it: `Object.keys` skips a non-enumerable one.
+      for (let i = 0; i < size; i++) add(ownRuleEntry(value, i));
+      continue;
+    }
     const keys = Object.keys(value);
-    if (queue.length + keys.length > values.length * MAX_NODES) return true;
+    if (over(keys.length)) return true;
     const entries = keys.map((key): [string, unknown] => [key, ownRuleEntry(value, key)]);
     const kept = stripMarkedPayload(keys, ownRuleEntry(value, 'type'), entries);
     if (kept.length < keys.length) return true;
